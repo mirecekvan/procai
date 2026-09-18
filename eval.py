@@ -30,6 +30,8 @@ def main():
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--seqlen", type=int, default=128)
     ap.add_argument("--threads", type=int, default=None)
+    ap.add_argument("--device", default="cpu",
+                    help="eval device: cpu (default, inference stays CPU) or cuda")
     args = ap.parse_args()
 
     nproc = os.cpu_count() or 16
@@ -40,7 +42,9 @@ def main():
     from procai.cachev import has_split, split_paths
     from procai.torch_model import model_from_ckpt
 
-    model, ck = model_from_ckpt(args.ckpt)
+    model, ck = model_from_ckpt(args.ckpt, map_location=args.device)
+    model.to(args.device)
+    dev = torch.device(args.device)
     vocab = model.E.num_embeddings
     print(f"ckpt step={ck.get('step')}, cfg={ck['cfg']}, params={model.n_params()/1e6:.1f}M")
 
@@ -59,7 +63,9 @@ def main():
     with torch.no_grad():
         for _ in range(args.batches):
             starts = rng.integers(0, N - args.seqlen - 1, size=args.batch)
-            b = torch.tensor(onp.stack([val[s:s + args.seqlen] for s in starts]), dtype=torch.long)
+            b = torch.tensor(
+                onp.stack([val[s:s + args.seqlen] for s in starts]), dtype=torch.long,
+                device=dev)
             logits = model(b[:, :-1])
             loss = F.cross_entropy(logits.reshape(-1, vocab), b[:, 1:].reshape(-1))
             tot += loss.item() * args.batch
@@ -74,7 +80,7 @@ def main():
     t0 = time.time()
     with torch.no_grad():
         for _ in range(50):
-            w = torch.tensor([out[-128:]], dtype=torch.long)
+            w = torch.tensor([out[-128:]], dtype=torch.long, device=dev)
             logits = model(w)[0, -1]
             out.append(int(torch.argmax(logits)))
     dt = time.time() - t0

@@ -124,18 +124,19 @@ _ROPE_CACHE = {}
 ROPE_MAX = 8192
 
 
-def _rope_table(dh, need, device, base=10000.0):
-    """Cached cos/sin rows [need, dh/2]. The table is computed once per
-    (dh, device) up to ROPE_MAX and sliced afterwards - generation never
-    recomputes trigonometry."""
-    key = (dh, str(device))
+def _rope_table(dh, need, device, dtype=None, base=10000.0):
+    """Cached cos/sin rows [need, dh/2] in the COMPUTE dtype (bf16 on CUDA:
+    fp32 table would upcast q/k and disable SDPA flash). Computed once per
+    (dh, device, dtype) up to ROPE_MAX, sliced afterwards."""
+    key = (dh, str(device), str(dtype or "f32"))
     hit = _ROPE_CACHE.get(key)
     if hit is None:
         inv = 1.0 / (base ** (torch.arange(0, dh, 2, device=device).float() / dh))
         pos = torch.arange(ROPE_MAX, device=device).float()
         ang = torch.outer(pos, inv)
-        hit = (torch.cos(ang), torch.sin(ang))
-        if len(_ROPE_CACHE) < 8:
+        dt = torch.bfloat16 if str(dtype) == "torch.bfloat16" else torch.float32
+        hit = (torch.cos(ang).to(dt), torch.sin(ang).to(dt))
+        if len(_ROPE_CACHE) < 16:
             _ROPE_CACHE[key] = hit
     return hit[0][:need], hit[1][:need]
 
@@ -170,7 +171,7 @@ class SlidingWindowAttn(nn.Module):
         B, T, D = x.shape
         qkv = self.Wqkv(x).view(B, T, 3, self.heads, self.dh).transpose(1, 3)
         q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
-        cos, sin = _rope_table(self.dh, T, x.device)
+        cos, sin = _rope_table(self.dh, T, x.device, q.dtype)
         q, k = _rope_apply(q, cos, sin), _rope_apply(k, cos, sin)
         i = torch.arange(T, device=x.device)
         mask = (i.view(1, 1, T, 1) >= i.view(1, 1, 1, T)) & \
@@ -188,7 +189,7 @@ class SlidingWindowAttn(nn.Module):
         q, k = q.unsqueeze(2), k.unsqueeze(2)  # [B,H,1,Dh]
         v = v.unsqueeze(2)
         pos = 0 if st is None or not isinstance(st, dict) else st.get("pos", 0)
-        cos, sin = _rope_table(self.dh, pos + 1, x.device)
+        cos, sin = _rope_table(self.dh, pos + 1, x.device, q.dtype)
         q = _rope_apply(q, cos[pos:pos + 1].unsqueeze(0), sin[pos:pos + 1].unsqueeze(0))
         k = _rope_apply(k, cos[pos:pos + 1].unsqueeze(0), sin[pos:pos + 1].unsqueeze(0))
         if st is None or "k" not in st:
@@ -343,6 +344,11 @@ class ProcLMv2(ProcLM):
             nn.init.normal_(self.U.weight, std=0.02)
 
     # forward_step inherited from ProcLM (exact streaming for both block types)
+
+
+def model_device(model):
+    """Device of model parameters (train on cuda, chat on cpu - shared code)."""
+    return next(model.parameters()).device
 
 
 def cosine_lr(step, total, base, floor=0.1):

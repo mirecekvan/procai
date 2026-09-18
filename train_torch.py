@@ -1,11 +1,12 @@
-"""Train ProcAI on torch CPU (float32, primary path).
+"""Train ProcAI (primary path).
 
+Training runs on CUDA (bf16 mixed precision, fp32 master weights).
+CPU inference stays in chat.py / eval.py --device cpu.
 Usage:
   .venv/bin/python train_torch.py --resume --steps 2000            # continue from ckpt
-  .venv/bin/python train_torch.py --data hq --mb 80 --steps 3000   # quality phase
+  .venv/bin/python train_torch.py --data_path data/mix_big.txt --steps 60000 --hybrid  # v3
 
-CPU reserve: defaults to (nproc - 4) threads so the machine stays usable
-during training. Override with --threads.
+CPU threads default to 8 on CUDA (data-side ops only).
 """
 import argparse
 import math
@@ -22,7 +23,7 @@ import torch.nn.functional as F
 from procai.bpe import BPETokenizer
 from procai.cachev import has_split, load_split, split_paths
 from procai.data import ensure_fineweb_edu, ensure_best_dataset
-from procai.torch_model import ProcLM, ProcLMv2, cosine_lr, cfg_key
+from procai.torch_model import ProcLM, ProcLMv2, cosine_lr, cfg_key, model_device
 
 
 def sample_preview(model, tok, prompt="The history of science shows that ", n=60, temp=0.7):
@@ -40,23 +41,31 @@ def sample_preview(model, tok, prompt="The history of science shows that ", n=60
 
 
 @torch.no_grad()
-def val_loss(model, ids, vocab, batch=16, seqlen=128, batches=20, tail=None):
+def val_loss(model, ids, vocab, batch=16, seqlen=128, batches=20, tail=None,
+             bf16_cuda=True):
     """Val on a FROZEN val array (same batches every call -> comparable).
 
     ids must be the frozen val split (separate file, see procai.cachev).
     Legacy fallback: tail=<n> slices the last n tokens (comparable only
     while the underlying file never changes).
+    bf16_cuda: autocast val on CUDA (same numbers within noise, 2x less val
+    activation memory); CPU val stays fp32 for exact comparability.
     """
     model.eval()
+    dev = model_device(model)
+    use_bf16 = bf16_cuda and dev.type == "cuda"
     val = ids[len(ids) - tail:] if tail else ids
     rng = onp.random.default_rng(999)
     N = len(val)
     tot = 0.0
     for _ in range(batches):
         starts = rng.integers(0, N - seqlen - 1, size=batch)
-        b = torch.tensor(onp.stack([val[s:s + seqlen] for s in starts]), dtype=torch.long)
-        logits = model(b[:, :-1])
-        tot += F.cross_entropy(logits.reshape(-1, vocab), b[:, 1:].reshape(-1)).item()
+        b = torch.tensor(onp.stack([val[s:s + seqlen] for s in starts]), dtype=torch.long,
+                         device=dev)
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=use_bf16):
+            logits = model(b[:, :-1])
+            tot += F.cross_entropy(logits.float().reshape(-1, vocab),
+                                   b[:, 1:].reshape(-1)).item()
     model.train()
     return tot / batches
 
@@ -95,9 +104,8 @@ def main():
                     help="muon: orthogonalized momentum for hidden linears + AdamW for E/U/norms/conv; "
                          "lion: sign(momentum), 1 state (half memory); sophia: Hessian-lite")
     ap.add_argument("--bf16", action="store_true",
-                    help="mixed precision: matmuls in bf16, master weights + loss + VAL in fp32. "
-                         "MEASURED 2.3x SLOWER on CPUs without AVX512-BF16 (this machine) - "
-                         "kept only for hardware that has it. VAL/preview always stay fp32.")
+                    help="mixed precision on CPU (NOT recommended: measured 2.3x slower "
+                         "without AVX512-BF16). On CUDA it is auto-enabled.")
     ap.add_argument("--muon_lr", type=float, default=0.02)
     ap.add_argument("--ns_steps", type=int, default=3,
                     help="Newton-Schulz iterations in Muon (validated: 3 beats 5 on "
@@ -140,7 +148,10 @@ def main():
                     help="honest val loss every N steps (20 fixed batches, ~7s)")
     ap.add_argument("--val_batches", type=int, default=20)
     ap.add_argument("--threads", type=int, default=None,
-                    help="torch threads, default = nproc-4 (reserve for PC)")
+                    help="torch CPU threads (default: nproc-4 on CPU; 8 on CUDA for "
+                         "data-side ops)")
+    ap.add_argument("--device", default="cuda",
+                    help="training device: cuda (default, required) or cpu")
     ap.add_argument("--cache_prefix", type=str, default=None,
                     help="explicit token-cache prefix (e.g. data/mix_big_bpe_mix8000); "
                          "uses PREFIX_train.npy/_val.npy frozen split when present")
@@ -149,9 +160,18 @@ def main():
     args = ap.parse_args()
 
     nproc = os.cpu_count() or 16
-    threads = args.threads or max(4, nproc - 4)
-    torch.set_num_threads(threads)
-    torch.set_num_interop_threads(min(2, max(1, threads // 6)))
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise SystemExit("ERROR: --device cuda but torch has no CUDA (install cu126 build)")
+    device = torch.device(args.device)
+    if args.device == "cuda":
+        torch.set_num_threads(args.threads or 8)
+        args.bf16 = True  # Ampere+ bf16 tensor cores: free speed, no quality loss
+        print(f"CUDA: {torch.cuda.get_device_name(0)} "
+              f"(cc {torch.cuda.get_device_capability(0)}), bf16 auto-ON")
+    else:
+        threads = args.threads or max(4, nproc - 4)
+        torch.set_num_threads(threads)
+    torch.set_num_interop_threads(min(2, max(1, torch.get_num_threads() // 6)))
 
     # dataset presets (explicit --mb/--min_score win over preset)
     if args.data_path:
@@ -173,7 +193,8 @@ def main():
         mb, score = args.mb or 30, args.min_score or 3
         data_path = ensure_fineweb_edu(target_mb=mb, min_score=score)
 
-    print(f"torch {torch.__version__}, threads={torch.get_num_threads()} (nproc={nproc}, reserve={nproc - threads})")
+    print(f"torch {torch.__version__}, device={args.device}, "
+          f"cpu_threads={torch.get_num_threads()} (nproc={nproc})")
     os.makedirs("checkpoints", exist_ok=True)
     if args.make_bpe:
         from procai.bpe import ensure_bpe
@@ -238,15 +259,19 @@ def main():
         print(f"MTP: {args.mtp} extra heads ({args.mtp_style}), "
               f"params: {model.n_params()/1e6:.1f}M")
     raw_model = model  # state_dict always via raw (compile adds _orig_mod. prefix)
+    raw_model.to(device)
+    dev_type = "cuda" if args.device == "cuda" else "cpu"
     if args.compile:
         print("compiling model with inductor (takes minutes, one time)...", flush=True)
         t0c = time.time()
         # NOTE: inductor specializes on shapes -> warm up with the exact train
-        # shape. Preview/val deliberately run on raw_model (varying shapes).
+        # shape, under the same autocast the steps use (else it recompiles).
+        # Preview/val deliberately run on raw_model (varying shapes).
         model = torch.compile(raw_model)
-        _d = torch.zeros(args.batch, args.seqlen - 1, dtype=torch.long)
-        with torch.no_grad():
-            model(_d)
+        with torch.autocast(dev_type, dtype=torch.bfloat16, enabled=args.bf16):
+            _d = torch.zeros(args.batch, args.seqlen - 1, dtype=torch.long, device=device)
+            with torch.no_grad():
+                model(_d)
         print(f"  compiled in {time.time()-t0c:.0f}s", flush=True)
     if args.optim == "muon":
         from procai.muon import Muon, split_params
@@ -265,7 +290,7 @@ def main():
         soph_opt = SophiaH(raw_model.parameters(), lr=args.lr)
         opts = [("sophia", soph_opt, args.lr)]
     else:
-        opts = [("adam", make_adam(model.parameters(), lr=args.lr), args.lr)]
+        opts = [("adam", make_adam(raw_model.parameters(), lr=args.lr), args.lr)]
     N = len(ids)
     start = 1
     if args.resume:
@@ -289,6 +314,11 @@ def main():
                     opts[-1][1].load_state_dict(ck["opt"])  # adam part (or full adamw)
                     if args.optim == "muon" and ck.get("muon"):
                         opts[0][1].load_state_dict(ck["muon"])
+                    for _, o, _ in opts:  # opt states (momentum/variance) to device
+                        for s in o.state.values():
+                            for t in s.values() if isinstance(s, dict) else [s]:
+                                if torch.is_tensor(t):
+                                    t.data = t.data.to(device)
                     print("loaded optimizer state")
                 except Exception as e:
                     print(f"opt state incompatible ({e}), fresh optimizer")
@@ -343,7 +373,7 @@ def main():
         """Keep the hardest fraction of sequences (no-grad scoring forward)."""
         if args.surprise_keep >= 1.0 or mb.shape[0] < 2:
             return mb
-        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=args.bf16):
+        with torch.autocast(dev_type, dtype=torch.bfloat16, enabled=args.bf16):
             with torch.no_grad():
                 lg = model(mb[:, :-1])
                 per = F.cross_entropy(
@@ -355,7 +385,7 @@ def main():
 
     def micro_loss(mb):
         """Loss for one micro-batch (no backward, no zero_grad)."""
-        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=args.bf16):
+        with torch.autocast(dev_type, dtype=torch.bfloat16, enabled=args.bf16):
             if args.mtp:
                 outs = model.forward_mtp(mb[:, :-1], extra=args.mtp)
                 loss, w = 0.0, 1.0
@@ -363,32 +393,27 @@ def main():
                     tgt = mb[:, 1 + k:]
                     if args.loss_ignore_first:
                         kk = args.loss_ignore_first
-                        loss = loss + w * F.cross_entropy(
-                            lg.float()[:, kk:].reshape(-1, tok.vocab_size),
-                            tgt[:, kk:].reshape(-1))
-                    else:
-                        loss = loss + w * F.cross_entropy(
-                            lg.float().reshape(-1, tok.vocab_size), tgt.reshape(-1))
+                        lg, tgt = lg[:, kk:], tgt[:, kk:]
+                    loss = loss + w * F.cross_entropy(
+                        lg.float().reshape(-1, tok.vocab_size), tgt.reshape(-1))
                     w *= 0.5
                 return loss
             logits = model(mb[:, :-1])
             tgt = mb[:, 1:]
             k = args.loss_ignore_first
             if k:
-                logits, tgt = logits.float()[:, k:], tgt[:, k:]
-            else:
-                logits = logits.float()
+                logits, tgt = logits[:, k:], tgt[:, k:]
             if args.ce_chunks > 1:
                 tot, n = 0.0, 0
                 for chunk in logits.split(logits.shape[1] // args.ce_chunks + 1, dim=1):
                     j = n // mb.shape[0]
                     tc = tgt[:, j:j + chunk.shape[1]]
                     tot = tot + F.cross_entropy(
-                        chunk.reshape(-1, tok.vocab_size), tc.reshape(-1),
+                        chunk.float().reshape(-1, tok.vocab_size), tc.reshape(-1),
                         reduction="sum")
                     n += tc.numel()
                 return tot / max(1, n)
-            return F.cross_entropy(logits.reshape(-1, tok.vocab_size), tgt.reshape(-1))
+            return F.cross_entropy(logits.float().reshape(-1, tok.vocab_size), tgt.reshape(-1))
 
     t0 = time.time()
     print(f"precision: {'bf16-mixed (fp32 master, fp32 VAL)' if args.bf16 else 'fp32'}")
@@ -396,7 +421,8 @@ def main():
     for step in range(start, args.steps + 1):
         set_lrs(step)
         starts = rng.integers(0, N - args.seqlen - 1, size=args.batch)
-        b = torch.tensor(onp.stack([ids[s:s + args.seqlen] for s in starts]), dtype=torch.long)
+        b = torch.tensor(onp.stack([ids[s:s + args.seqlen] for s in starts]), dtype=torch.long,
+                         device=device)
         zero_grads()
         loss = 0.0
         micros = list(b.split((args.batch + accum - 1) // accum))
@@ -405,7 +431,7 @@ def main():
         for mb in micros:
             loss = loss + micro_loss(mb) / max(1, len(micros))
         loss.backward()
-        gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        gnorm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
         step_opts()
         if step % 10 == 0 or step == 1:
             print(f"step {step}/{args.steps} loss={loss.item():.3f} gnorm={float(gnorm):.2f} lr={opts[0][1].param_groups[0]['lr']:.1e} ({time.time()-t0:.0f}s)", flush=True)
