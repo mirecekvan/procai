@@ -1,0 +1,13 @@
+{
+ "txt": "/home/mirecek/Projekty/AI/procai/data/mix_v2.jsonl",
+ "val_pct": 2,
+ "boundary": "\n\n",
+ "docs_train": 494472,
+ "docs_val": 10137,
+ "tokens_train": 682656166,
+ "tokens_val": 13981412,
+ "dtype": "int32",
+ "max_tokens": 600000000,
+ "workers": 14,
+ "created": "2026-09-18 14:20:33"
+}
