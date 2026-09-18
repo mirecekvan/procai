@@ -119,6 +119,10 @@ def main():
     ap.add_argument("--mtp_style", default="split", choices=["tied", "split"],
                     help="tied: zero new params (interference risk). split: per-head "
                          "Linear adapter + shared unembedding (own capacity, cheap).")
+    ap.add_argument("--surprise_keep", type=float, default=1.0,
+                    help="train only on the hardest fraction of sequences per batch "
+                         "(no-grad selection forward + full step on kept subset). "
+                         "1.0 = off. Logged train loss is on the KEPT (harder) subset.")
     ap.add_argument("--accum", type=int, default=1,
                     help="gradient accumulation over batch splits (OOM guard: same "
                          "effective batch with N x less peak activation memory).")
@@ -332,6 +336,23 @@ def main():
         for _, o, _ in opts:
             o.step()
 
+    if args.mtp and args.surprise_keep < 1.0:
+        print("note: --surprise_keep ignored under --mtp (main-head-only design)")
+
+    def surprise_subset(mb):
+        """Keep the hardest fraction of sequences (no-grad scoring forward)."""
+        if args.surprise_keep >= 1.0 or mb.shape[0] < 2:
+            return mb
+        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=args.bf16):
+            with torch.no_grad():
+                lg = model(mb[:, :-1])
+                per = F.cross_entropy(
+                    lg.float().reshape(-1, tok.vocab_size), mb[:, 1:].reshape(-1),
+                    reduction="none").view(mb.shape[0], -1).mean(1)
+        k = max(1, int(mb.shape[0] * args.surprise_keep))
+        keep = torch.topk(per, k, sorted=False).indices
+        return mb[keep]
+
     def micro_loss(mb):
         """Loss for one micro-batch (no backward, no zero_grad)."""
         with torch.autocast("cpu", dtype=torch.bfloat16, enabled=args.bf16):
@@ -379,8 +400,10 @@ def main():
         zero_grads()
         loss = 0.0
         micros = list(b.split((args.batch + accum - 1) // accum))
+        if args.surprise_keep < 1.0 and not args.mtp:
+            micros = [m for m in (surprise_subset(mb) for mb in micros) if m.shape[0] > 0]
         for mb in micros:
-            loss = loss + micro_loss(mb) / len(micros)
+            loss = loss + micro_loss(mb) / max(1, len(micros))
         loss.backward()
         gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         step_opts()
