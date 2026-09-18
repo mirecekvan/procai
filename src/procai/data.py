@@ -1,5 +1,6 @@
 """Data: FineWeb-Edu HQ + top-tier mix (DCLM / Nemotron-CC / Cosmopedia)."""
 import hashlib
+import json
 import os
 
 FINEWEB_EDU = "HuggingFaceFW/fineweb-edu"
@@ -98,17 +99,23 @@ def _doc_text(doc):
     return ""
 
 
-def ensure_mix_dataset(path="data/mix_best.txt", target_mb=100, parts=None):
+def ensure_mix_dataset(path="data/mix_best.txt", target_mb=100, parts=None,
+                       keep_newlines=False, fmt="txt", min_len=800):
     """Best-quality mix (FinePhrase ranking): DCLM + Cosmopedia configs +
     a slice of FineWeb-Edu HQ (keeps some in-distribution text so a switch
     mid-training doesn't spike). Streaming, round-robin, shared quality
-    filters: min_len=800, whitespace collapse, exact dedup.
+    filters: min_len, whitespace collapse, exact dedup.
     parts: ((hf_id, config, cap_mb), ...) - caps may exceed target_mb; the
     first sources to deliver win, dead streams are simply skipped.
     (Nemotron-CC omitted: gated on the Hub. DCLM ranks #1 anyway.)
     Extended part form: (hf_id, config, cap_mb, (field, value)) keeps only
     docs with doc[field] == value (e.g. ('language', 'python')).
     config may be a dict -> passed as **kw (e.g. {'data_dir': ...}).
+    keep_newlines: for code - preserve \n and indentation (only strip trailing
+    spaces and collapse 3+ blank lines). Default collapses all whitespace,
+    which destroys Python indentation.
+    fmt="jsonl": one JSON doc per line (required with keep_newlines, since
+    code contains blank lines that would break \\n\\n splitting).
     Needs: pip install datasets.
     """
     if parts is None:
@@ -176,16 +183,33 @@ def ensure_mix_dataset(path="data/mix_best.txt", target_mb=100, parts=None):
                             continue
                     except (TypeError, ValueError):
                         pass
-                text = " ".join(_doc_text(doc).strip().split())
-                if len(text) < 800:
+                raw_text = _doc_text(doc).strip()
+                if keep_newlines:
+                    lines = [ln.rstrip() for ln in raw_text.split("\n")]
+                    text, blanks = [], 0
+                    for ln in lines:
+                        if ln.strip():
+                            blanks = 0
+                            text.append(ln)
+                        elif blanks < 1:
+                            blanks += 1
+                            text.append("")
+                    text = "\n".join(text).strip()
+                else:
+                    text = " ".join(raw_text.split())
+                if len(text) < min_len:
                     continue
                 h = _doc_hash(text)
                 if h in seen:
                     continue
                 seen.add(h)
                 hf.write(h + "\n")
-                f.write(text + "\n\n")
-                got[pi] += len(text) + 2
+                if fmt == "jsonl":
+                    f.write(json.dumps({"text": text}) + "\n")
+                    got[pi] += len(text) + 2
+                else:
+                    f.write(text + "\n\n")
+                    got[pi] += len(text) + 2
                 kept += 1
                 if kept % 500 == 0:
                     print(f"  kept {kept} docs, {(sum(got)+have)/1e6:.1f}/{target_mb} MB {got}",

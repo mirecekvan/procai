@@ -7,15 +7,26 @@ def sample_next(logits_1d, temp=0.8, top_k=40, top_p=0.0, rep_penalty=1.0, seen=
     """logits_1d: [V] torch tensor. Returns int token id."""
     l = logits_1d.float() / max(temp, 1e-6)
     if rep_penalty != 1.0 and seen:
-        for t in set(seen):
-            if 0 <= t < l.numel():
-                l[t] = l[t] / rep_penalty if l[t] > 0 else l[t] * rep_penalty
+        seen = torch.as_tensor(list(set(seen)), dtype=torch.long)
+        seen = seen[(seen >= 0) & (seen < l.numel())]
+        vals = l[seen]
+        l[seen] = torch.where(vals > 0, vals / rep_penalty, vals * rep_penalty)
     if top_k and top_k < l.numel():
         v, ix = torch.topk(l, top_k)
-        m = torch.full_like(l, float("-inf"))
-        m[ix] = v
-        l = m
-    if top_p and 0.0 < top_p < 1.0:
+        if top_p and 0.0 < top_p < 1.0:
+            order = torch.argsort(v, descending=True)
+            sv = v[order]
+            cp = torch.cumsum(torch.softmax(sv, -1), -1)
+            k = int((cp > top_p).nonzero()[0]) + 1 if (cp > top_p).any() else top_k
+            keep = ix[order[:k]]
+            m = torch.full_like(l, float("-inf"))
+            m[keep] = l[keep]
+            l = m
+        else:
+            m = torch.full_like(l, float("-inf"))
+            m[ix] = v
+            l = m
+    elif top_p and 0.0 < top_p < 1.0:
         sv, six = torch.sort(l, descending=True)
         cp = torch.cumsum(torch.softmax(sv, -1), -1)
         cut = (cp > top_p).nonzero()
