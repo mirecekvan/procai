@@ -1,0 +1,5 @@
+{"ts": "2026-09-16 18:12", "ckpt": "checkpoints/procai_L12_mix.pt", "step": 24000, "cfg": [8000, 512, 12], "hits": 5, "total": 45, "by_kind": {"arith": [2, 8], "arith2": [0, 6], "fact": [2, 14], "seq": [1, 10], "common": [0, 7]}}
+{"ts": "2026-09-16 18:13", "ckpt": "checkpoints/procai_L12_mix_best.pt", "step": 19700, "cfg": [8000, 512, 12], "hits": 3, "total": 45, "by_kind": {"arith": [0, 8], "arith2": [0, 6], "fact": [1, 14], "seq": [2, 10], "common": [0, 7]}}
+{"ts": "2026-09-17 19:58", "ckpt": "/tmp/opencode/eval_current.pt", "step": 54800, "cfg": [8000, 512, 12], "hits": 4, "total": 45, "by_kind": {"arith": [0, 8], "arith2": [0, 6], "fact": [3, 14], "seq": [0, 10], "common": [1, 7]}}
+{"ts": "2026-09-17 21:09", "ckpt": "checkpoints/procai_L12_big.pt", "step": 56100, "cfg": [8000, 512, 12], "hits": 2, "total": 45, "by_kind": {"arith": [0, 8], "arith2": [0, 6], "fact": [1, 14], "seq": [0, 10], "common": [1, 7]}}
+{"ts": "2026-09-17 21:22", "ckpt": "checkpoints/procai_L12_big.pt", "step": 56100, "cfg": [8000, 512, 12], "hits": 3, "total": 53, "by_kind": {"arith": [0, 8], "arith2": [0, 6], "fact": [1, 14], "seq": [0, 10], "common": [1, 7], "recall": [1, 8]}}

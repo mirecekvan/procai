@@ -1,0 +1,11 @@
+{
+ "txt": "/home/mirecek/Projekty/AI/procai/data/mix_big.txt",
+ "txt_chars": 1500006815,
+ "val_pct": 2,
+ "docs_train": 315884,
+ "docs_val": 6421,
+ "tokens_train": 373767860,
+ "tokens_val": 7586701,
+ "dtype": "int32",
+ "created": "2026-09-16 18:26:10"
+}
