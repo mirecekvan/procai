@@ -81,9 +81,11 @@ TASKS = [
 
 @torch.no_grad()
 def greedy_continue(model, tok, prompt, n=12, ctx=128):
+    from procai.torch_model import model_device
+    dev = model_device(model)
     out = tok.encode(prompt)
     for _ in range(n):
-        w = torch.tensor([out[-ctx:]], dtype=torch.long)
+        w = torch.tensor([out[-ctx:]], dtype=torch.long, device=dev)
         out.append(int(model(w)[0, -1].argmax()))
     return tok.decode(out)[len(prompt):]
 
