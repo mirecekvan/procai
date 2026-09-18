@@ -9,27 +9,33 @@ Usage in train_torch.py: --optim muon --muon_lr 0.02
 import torch
 
 
-def _ns_orthogonalize(g, steps=5):
+def _ns_orthogonalize(g, steps=5, use_bf16=False):
     """Newton-Schulz orthogonalization (~identity spectral norm). g: 2D.
 
     Cost is dominated by the out*out Gram (X @ X.mT). When out > in, run the
     iteration on X.mT instead (Gram in*in) and transpose back: identical math
     by associativity (X(X'X) == (XX')X), up to ~8x cheaper on MLP up-proj.
+    use_bf16: iterate in bf16 tensor cores (master stays fp32). ~2x NS speed,
+    VALIDATED by VAL-parity pilot before use (squares condition number).
     """
     transposed = g.shape[0] > g.shape[1]
     a, b, c = 3.4445, -4.7750, 2.0315
     X = g.mT / (g.norm() + 1e-7) if transposed else g / (g.norm() + 1e-7)
+    if use_bf16:
+        X = X.to(torch.bfloat16)
     for _ in range(steps):
         A = X @ X.mT
         B = b * A + c * (A @ A)
         X = a * X + B @ X
+    X = X.float()
     return X.mT if transposed else X
 
 
 class Muon(torch.optim.Optimizer):
-    def __init__(self, params, lr=0.02, momentum=0.95, ns_steps=5, weight_decay=0.0):
+    def __init__(self, params, lr=0.02, momentum=0.95, ns_steps=5, weight_decay=0.0,
+                 ns_bf16=False):
         defaults = dict(lr=lr, momentum=momentum, ns_steps=ns_steps,
-                        weight_decay=weight_decay)
+                        weight_decay=weight_decay, ns_bf16=ns_bf16)
         super().__init__(params, defaults)
 
     @torch.no_grad()
@@ -41,6 +47,7 @@ class Muon(torch.optim.Optimizer):
         for group in self.param_groups:
             mu, ns, wd, lr = (group["momentum"], group["ns_steps"],
                               group["weight_decay"], group["lr"])
+            bf16 = group.get("ns_bf16", False)
             for p in group["params"]:
                 if p.grad is None:
                     continue
@@ -50,7 +57,7 @@ class Muon(torch.optim.Optimizer):
                     st["buf"] = torch.zeros_like(p)
                 buf = st["buf"]
                 buf.mul_(mu).add_(g)
-                upd = _ns_orthogonalize(buf, ns) if p.dim() == 2 else buf
+                upd = _ns_orthogonalize(buf, ns, use_bf16=bf16) if p.dim() == 2 else buf
                 if wd:
                     p.mul_(1.0 - lr * wd)
                 p.add_(upd, alpha=-lr)

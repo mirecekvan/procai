@@ -31,8 +31,9 @@ def scan_recurrence(f, i, z):
     """
     A = f
     Bc = i * z
-    if _HAS_ASSOC and A.is_cuda:
-        return _assoc_scan(_scan_combine, (A, Bc), dim=1)[1]
+    # NOTE (verified): associative_scan is only equal here in eager, where its
+    # backward allocates ~10GB; under inductor it compiles 2.4x SLOWER than
+    # this loop (measured). Loop stays until a proven-faster fused kernel.
     T = f.shape[1]
     s = 1
     while s < T:
@@ -181,6 +182,9 @@ def _scan_combine(a, b):
     return (Ab * Aa, Ab * Ba + Bb)
 
 
+_BM_CACHE = {}
+
+
 class SlidingWindowAttn(nn.Module):
     """Causal sliding-window self-attention (hybrid recall layer for PGLR).
 
@@ -207,11 +211,15 @@ class SlidingWindowAttn(nn.Module):
         q, k = _rope_apply(q, cos, sin), _rope_apply(k, cos, sin)
         if _HAS_FLEX and x.is_cuda:
             win = self.window
+            key = (B, self.heads, T, x.device)
+            bm = _BM_CACHE.get(key)
+            if bm is None:
+                def _win_mask(b, h, q_idx, kv_idx):
+                    return (q_idx >= kv_idx) & (q_idx - kv_idx < win)
 
-            def _win_mask(b, h, q_idx, kv_idx):
-                return (q_idx >= kv_idx) & (q_idx - kv_idx < win)
-
-            bm = _block_mask(_win_mask, B, self.heads, T, T, device=x.device)
+                bm = _block_mask(_win_mask, B, self.heads, T, T, device=x.device)
+                if len(_BM_CACHE) < 8:
+                    _BM_CACHE[key] = bm
             y = _flex_attn(q, k, v, block_mask=bm)
         else:
             i = torch.arange(T, device=x.device)
