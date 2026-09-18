@@ -10,14 +10,20 @@ import torch
 
 
 def _ns_orthogonalize(g, steps=5):
-    """Newton-Schulz orthogonalization (~identity spectral norm). g: 2D."""
+    """Newton-Schulz orthogonalization (~identity spectral norm). g: 2D.
+
+    Cost is dominated by the out*out Gram (X @ X.mT). When out > in, run the
+    iteration on X.mT instead (Gram in*in) and transpose back: identical math
+    by associativity (X(X'X) == (XX')X), up to ~8x cheaper on MLP up-proj.
+    """
+    transposed = g.shape[0] > g.shape[1]
     a, b, c = 3.4445, -4.7750, 2.0315
-    X = g / (g.norm() + 1e-7)
+    X = g.mT / (g.norm() + 1e-7) if transposed else g / (g.norm() + 1e-7)
     for _ in range(steps):
         A = X @ X.mT
         B = b * A + c * (A @ A)
         X = a * X + B @ X
-    return X
+    return X.mT if transposed else X
 
 
 class Muon(torch.optim.Optimizer):
