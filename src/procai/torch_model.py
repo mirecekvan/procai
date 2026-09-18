@@ -44,20 +44,30 @@ def scan_recurrence(f, i, z):
 
 
 class ProcBlock(nn.Module):
-    def __init__(self, d, mlp, k=4):
+    FORGET_BIAS = 2.0  # sigmoid(2) ~= 0.88: fresh memory half-life ~5 tokens,
+    # not ~1 (sigmoid(0) = 0.5). Same lesson as LSTM forget-bias = 1.0.
+
+    def __init__(self, d, mlp, k=4, pglr=True):
         super().__init__()
+        self.pglr = pglr
         self.n1, self.n2, self.n3, self.n4 = (RMSNorm(d) for _ in range(4))
         self.conv = nn.Conv1d(d, d, k, groups=d, padding=k - 1)
         for m in (self.n1, self.n2, self.n3, self.n4):
             nn.init.ones_(m.w)
-        self.Wf = nn.Linear(d, d, bias=False)
-        self.Wi = nn.Linear(d, d, bias=False)
-        self.Wz = nn.Linear(d, d, bias=False)
-        self.Wo = nn.Linear(d, d, bias=False)
+        if pglr:
+            self.Wf = nn.Linear(d, d, bias=True)
+            self.Wi = nn.Linear(d, d, bias=True)
+            self.Wz = nn.Linear(d, d, bias=False)
+            self.Wo = nn.Linear(d, d, bias=False)
+            for lin in (self.Wf, self.Wi, self.Wz, self.Wo):
+                nn.init.normal_(lin.weight, std=0.02)
+            nn.init.zeros_(self.Wf.bias)
+            nn.init.zeros_(self.Wi.bias)
+            self.Wf.bias.data.fill_(self.FORGET_BIAS)
         self.Wv = nn.Linear(d, d, bias=False)
         self.W1 = nn.Linear(d, mlp, bias=False)
         self.W2 = nn.Linear(mlp, d, bias=False)
-        for lin in (self.Wf, self.Wi, self.Wz, self.Wo, self.Wv, self.W1, self.W2):
+        for lin in (self.Wv, self.W1, self.W2):
             nn.init.normal_(lin.weight, std=0.02)
         nn.init.normal_(self.conv.weight, std=0.05)
         nn.init.zeros_(self.conv.bias)
@@ -154,7 +164,7 @@ class HybridBlock(ProcBlock):
     """PGLR block with the recurrence swapped for sliding-window attention."""
 
     def __init__(self, d, mlp, k=4, heads=8, window=256):
-        super().__init__(d, mlp, k)
+        super().__init__(d, mlp, k, pglr=False)
         self.attn = SlidingWindowAttn(d, heads, window)
 
     def mixer(self, hn):
@@ -179,20 +189,29 @@ class HybridBlock(ProcBlock):
 
 
 class ProcLM(nn.Module):
-    def __init__(self, vocab, d=512, layers=8, mlp=None, k=4):
+    def __init__(self, vocab, d=512, layers=8, mlp=None, k=4, tie=False):
         super().__init__()
+        self.tie = tie
         self.E = nn.Embedding(vocab, d)
         nn.init.normal_(self.E.weight, std=0.05)
         self.blocks = nn.ModuleList([ProcBlock(d, mlp or 4 * d, k) for _ in range(layers)])
         self.nout = RMSNorm(d)
-        self.U = nn.Linear(d, vocab, bias=False)
-        nn.init.normal_(self.U.weight, std=0.02)
+        if tie:
+            self.U = None  # output projection shares E.weight (saves vocab*d params)
+        else:
+            self.U = nn.Linear(d, vocab, bias=False)
+            nn.init.normal_(self.U.weight, std=0.02)
+
+    def unembed(self, x):
+        if self.U is None:
+            return F.linear(x, self.E.weight)
+        return self.U(x)
 
     def forward(self, ids):
         x = self.E(ids)
         for b in self.blocks:
             x = b(x)
-        return self.U(self.nout(x))
+        return self.unembed(self.nout(x))
 
     def forward_step(self, ids, states):
         """Streaming: ids [B] token ids, states list per block (or None).
@@ -202,7 +221,7 @@ class ProcLM(nn.Module):
         for b, st in zip(self.blocks, states if states is not None else [None] * len(self.blocks)):
             x, st2 = b.forward_step(x, st)
             new_states.append(st2)
-        return self.U(self.nout(x)), new_states
+        return self.unembed(self.nout(x)), new_states
 
     def n_params(self):
         return sum(p.numel() for p in self.parameters())
@@ -217,9 +236,11 @@ class ProcLMv2(ProcLM):
     """
 
     def __init__(self, vocab, d=512, layers=12, mlp=None, k=4,
-                 attn_at=(4, 9), heads=8, window=256):
+                 attn_at=(4, 9), heads=8, window=256, tie=False):
         nn.Module.__init__(self)
-        self.cfg_extra = {"attn_at": tuple(attn_at), "heads": heads, "window": window}
+        self.cfg_extra = {"attn_at": tuple(attn_at), "heads": heads,
+                          "window": window, "tie": tie}
+        self.tie = tie
         self.E = nn.Embedding(vocab, d)
         nn.init.normal_(self.E.weight, std=0.05)
         self.blocks = nn.ModuleList([
@@ -227,11 +248,90 @@ class ProcLMv2(ProcLM):
             else ProcBlock(d, mlp or 4 * d, k)
             for i in range(layers)])
         self.nout = RMSNorm(d)
-        self.U = nn.Linear(d, vocab, bias=False)
-        nn.init.normal_(self.U.weight, std=0.02)
+        if tie:
+            self.U = None
+        else:
+            self.U = nn.Linear(d, vocab, bias=False)
+            nn.init.normal_(self.U.weight, std=0.02)
 
     # forward_step inherited from ProcLM (exact streaming for both block types)
 
 
 def cosine_lr(step, total, base, floor=0.1):
     return base * (floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * step / total)))
+
+
+def cfg_key(cfg):
+    """Normalized arch identity for resume compat checks. Accepts legacy
+    3-tuples (vocab, d, layers) and new 4-tuples (vocab, d, layers, opts)."""
+    if len(cfg) == 3:
+        vocab, d, layers = cfg
+        return (vocab, d, layers, False, False)
+    vocab, d, layers, opts = cfg
+    return (vocab, d, layers, bool(opts.get("hybrid")), bool(opts.get("tie")))
+
+
+def model_from_ckpt(ckpt_path, map_location="cpu"):
+    """Build the right model class from ckpt cfg and load weights.
+
+    Tolerates exactly one upgrade gap: missing Wf/Wi biases (forget-bias
+    arch change). Anything else missing/unexpected raises.
+    Returns (model.eval(), ckpt_dict).
+    """
+    ck = torch.load(ckpt_path, map_location=map_location, weights_only=False)
+    cfg = ck.get("cfg", (8000, 512, 8))
+    if len(cfg) == 3:
+        vocab, d, layers = cfg
+        model = ProcLM(vocab, d=d, layers=layers)
+    else:
+        vocab, d, layers, opts = cfg
+        kw = dict(tie=opts.get("tie", False))
+        if opts.get("hybrid"):
+            model = ProcLMv2(vocab, d=d, layers=layers,
+                             attn_at=tuple(opts.get("attn_at", (4, 9))),
+                             heads=opts.get("heads", 8),
+                             window=opts.get("window", 256), **kw)
+        else:
+            model = ProcLM(vocab, d=d, layers=layers, **kw)
+    own, have = set(model.state_dict()), set(ck["sd"])
+    missing, unexpected = own - have, have - own
+    allowed = {k for k in missing if k.endswith((".Wf.bias", ".Wi.bias"))}
+    if (missing - allowed) or unexpected:
+        raise RuntimeError(
+            f"ckpt/model mismatch: missing={sorted(missing - allowed)[:5]} "
+            f"unexpected={sorted(unexpected)[:5]}")
+    if allowed:
+        print(f"note: {len(allowed)} new gate biases start fresh (forget-bias upgrade)")
+    model.load_state_dict(ck["sd"], strict=False)
+    return model.eval(), ck
+
+
+def surgery_v1_to_v2(v1_ckpt_path, attn_at=(4, 9), heads=8, window=256, tie=False,
+                     out_path=None):
+    """Warm-start a v2 (hybrid) checkpoint from a trained v1 ckpt.
+
+    Copies E, all PGLR blocks at shared positions (weights only - new gate
+    biases keep fresh forget-bias init), nout, U. Attention layers stay
+    random. Optimizer is NOT carried over (fresh start).
+    """
+    ck = torch.load(v1_ckpt_path, map_location="cpu", weights_only=False)
+    vocab, d, layers = ck["cfg"][:3]
+    model = ProcLMv2(vocab, d=d, layers=layers, attn_at=attn_at,
+                     heads=heads, window=window, tie=tie)
+    src, dst = ck["sd"], model.state_dict()
+    copied = 0
+    for k, v in src.items():
+        if k in dst and dst[k].shape == v.shape:
+            dst[k] = v
+            copied += 1
+    model.load_state_dict(dst)
+    new_ck = {"sd": dst,
+              "opt": None, "muon": None, "optim": ck.get("optim", "adamw"),
+              "cfg": (vocab, d, layers, {"hybrid": True, "attn_at": tuple(attn_at),
+                                         "heads": heads, "window": window, "tie": tie}),
+              "step": int(ck.get("step", 0)),
+              "surgery_from": v1_ckpt_path}
+    if out_path:
+        torch.save(new_ck, out_path)
+    print(f"surgery: copied {copied} tensors from {v1_ckpt_path} (step {new_ck['step']})")
+    return new_ck

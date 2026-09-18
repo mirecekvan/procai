@@ -21,7 +21,7 @@ import torch.nn.functional as F
 from procai.bpe import BPETokenizer
 from procai.cachev import has_split, load_split, split_paths
 from procai.data import ensure_fineweb_edu, ensure_best_dataset
-from procai.torch_model import ProcLM, cosine_lr
+from procai.torch_model import ProcLM, cosine_lr, cfg_key
 
 
 def sample_preview(model, tok, prompt="The history of science shows that ", n=60, temp=0.7):
@@ -77,6 +77,9 @@ def main():
     ap.add_argument("--seqlen", type=int, default=128)
     ap.add_argument("--d", type=int, default=512)
     ap.add_argument("--layers", type=int, default=8)
+    ap.add_argument("--tie", action="store_true",
+                    help="tie output projection to input embeddings (saves vocab*d "
+                         "params for depth/width; new lineage, do not mix with untied ckpts)")
     ap.add_argument("--lr", type=float, default=6e-4)
     ap.add_argument("--optim", default="adamw", choices=["adamw", "muon"],
                     help="muon: orthogonalized momentum for hidden linears + AdamW for E/U/norms/conv")
@@ -179,7 +182,7 @@ def main():
         onp.save(cache, ids)
         print(f"chars: {nchars}, vocab: {tok.vocab_size}, tokens: {len(ids)} (cached to {cache})")
 
-    model = ProcLM(tok.vocab_size, d=args.d, layers=args.layers)
+    model = ProcLM(tok.vocab_size, d=args.d, layers=args.layers, tie=args.tie)
     print(f"params: {model.n_params()/1e6:.1f}M")
     raw_model = model  # state_dict always via raw (compile adds _orig_mod. prefix)
     if args.compile:
@@ -208,8 +211,16 @@ def main():
             print(f"WARNING: --resume but {args.ckpt} missing -> training from scratch")
         else:
             ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-            if ck.get("cfg") == (tok.vocab_size, args.d, args.layers):
-                raw_model.load_state_dict(ck["sd"])
+            want = (tok.vocab_size, args.d, args.layers, {"hybrid": False, "tie": args.tie})
+            if cfg_key(ck.get("cfg", ())) == cfg_key(want):
+                own, have = set(raw_model.state_dict()), set(ck["sd"])
+                missing, unexpected = own - have, have - own
+                gap = {k for k in missing if k.endswith((".Wf.bias", ".Wi.bias"))}
+                assert not (missing - gap) and not unexpected, \
+                    f"ckpt/model mismatch: missing={sorted(missing - gap)[:5]} unexpected={sorted(unexpected)[:5]}"
+                raw_model.load_state_dict(ck["sd"], strict=False)
+                if gap:
+                    print(f"note: {len(gap)} gate biases start fresh (forget-bias upgrade)")
                 try:
                     opts[-1][1].load_state_dict(ck["opt"])  # adam part (or full adamw)
                     if args.optim == "muon" and ck.get("muon"):
@@ -228,11 +239,12 @@ def main():
     print(f"train batches rng seed={start} (N={N} tokens)")
 
     def save(step):
+        cfg = (tok.vocab_size, args.d, args.layers, {"hybrid": False, "tie": args.tie})
         torch.save({"sd": raw_model.state_dict(),
                     "opt": opts[-1][1].state_dict(),
                     "muon": opts[0][1].state_dict() if args.optim == "muon" else None,
                     "optim": args.optim,
-                    "cfg": (tok.vocab_size, args.d, args.layers), "step": step}, args.ckpt)
+                    "cfg": cfg, "step": step}, args.ckpt)
 
     def set_lrs(step):
         ramp = min(1.0, (step - start + 1) / max(1, args.warmup))
