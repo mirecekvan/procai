@@ -22,7 +22,7 @@ import torch.nn.functional as F
 from procai.bpe import BPETokenizer
 from procai.cachev import has_split, load_split, split_paths
 from procai.data import ensure_fineweb_edu, ensure_best_dataset
-from procai.torch_model import ProcLM, cosine_lr, cfg_key
+from procai.torch_model import ProcLM, ProcLMv2, cosine_lr, cfg_key
 
 
 def sample_preview(model, tok, prompt="The history of science shows that ", n=60, temp=0.7):
@@ -81,6 +81,15 @@ def main():
     ap.add_argument("--tie", action="store_true",
                     help="tie output projection to input embeddings (saves vocab*d "
                          "params for depth/width; new lineage, do not mix with untied ckpts)")
+    ap.add_argument("--hybrid", action="store_true",
+                    help="ProcLMv2: sliding-window attention recall layers at --attn_at "
+                         "(new lineage; --resume from a pure ckpt auto-does surgery: "
+                         "shared weights kept, attn fresh, optimizer fresh)")
+    ap.add_argument("--attn_at", type=str, default="4,9",
+                    help="comma-separated 0-based block positions for attention layers")
+    ap.add_argument("--heads", type=int, default=8)
+    ap.add_argument("--window", type=int, default=256,
+                    help="sliding-window size of hybrid attention layers")
     ap.add_argument("--lr", type=float, default=6e-4)
     ap.add_argument("--optim", default="adamw", choices=["adamw", "muon"],
                     help="muon: orthogonalized momentum for hidden linears + AdamW for E/U/norms/conv")
@@ -195,7 +204,13 @@ def main():
         onp.save(cache, ids)
         print(f"chars: {nchars}, vocab: {tok.vocab_size}, tokens: {len(ids)} (cached to {cache})")
 
-    model = ProcLM(tok.vocab_size, d=args.d, layers=args.layers, tie=args.tie)
+    attn_at = tuple(sorted(int(x) for x in args.attn_at.split(",") if x.strip() != ""))
+    if args.hybrid:
+        model = ProcLMv2(tok.vocab_size, d=args.d, layers=args.layers, tie=args.tie,
+                         attn_at=attn_at, heads=args.heads, window=args.window)
+        print(f"hybrid attention at blocks {attn_at} (heads={args.heads}, window={args.window})")
+    else:
+        model = ProcLM(tok.vocab_size, d=args.d, layers=args.layers, tie=args.tie)
     print(f"params: {model.n_params()/1e6:.1f}M")
     raw_model = model  # state_dict always via raw (compile adds _orig_mod. prefix)
     if args.compile:
@@ -224,7 +239,9 @@ def main():
             print(f"WARNING: --resume but {args.ckpt} missing -> training from scratch")
         else:
             ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-            want = (tok.vocab_size, args.d, args.layers, {"hybrid": False, "tie": args.tie})
+            want = (tok.vocab_size, args.d, args.layers,
+                    {"hybrid": args.hybrid, "attn_at": attn_at, "heads": args.heads,
+                     "window": args.window, "tie": args.tie})
             if cfg_key(ck.get("cfg", ())) == cfg_key(want):
                 own, have = set(raw_model.state_dict()), set(ck["sd"])
                 missing, unexpected = own - have, have - own
@@ -243,6 +260,15 @@ def main():
                     print(f"opt state incompatible ({e}), fresh optimizer")
                 start = int(ck.get("step", 0)) + 1
                 print(f"resumed from step {start-1}")
+            elif args.hybrid and cfg_key(ck.get("cfg", ()))[:3] == (tok.vocab_size, args.d, args.layers):
+                from procai.torch_model import surgery_v1_to_v2
+                print("pure ckpt + --hybrid: surgery (shared weights kept, attn fresh)")
+                new_ck = surgery_v1_to_v2(args.ckpt, attn_at=attn_at, heads=args.heads,
+                                          window=args.window, tie=args.tie)
+                raw_model.load_state_dict(new_ck["sd"])
+                print("fresh optimizer (surgery: no opt carry-over)")
+                start = int(new_ck.get("step", 0)) + 1
+                print(f"resumed from step {start-1}")
             else:
                 print("ckpt config mismatch, training from scratch")
 
@@ -252,7 +278,9 @@ def main():
     print(f"train batches rng seed={start} (N={N} tokens)")
 
     def save(step):
-        cfg = (tok.vocab_size, args.d, args.layers, {"hybrid": False, "tie": args.tie})
+        cfg = (tok.vocab_size, args.d, args.layers,
+               {"hybrid": args.hybrid, "attn_at": attn_at, "heads": args.heads,
+                "window": args.window, "tie": args.tie})
         torch.save({"sd": raw_model.state_dict(),
                     "opt": opts[-1][1].state_dict(),
                     "muon": opts[0][1].state_dict() if args.optim == "muon" else None,
