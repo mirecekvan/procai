@@ -91,8 +91,9 @@ def main():
     ap.add_argument("--window", type=int, default=256,
                     help="sliding-window size of hybrid attention layers")
     ap.add_argument("--lr", type=float, default=6e-4)
-    ap.add_argument("--optim", default="adamw", choices=["adamw", "muon"],
-                    help="muon: orthogonalized momentum for hidden linears + AdamW for E/U/norms/conv")
+    ap.add_argument("--optim", default="adamw", choices=["adamw", "muon", "lion", "sophia"],
+                    help="muon: orthogonalized momentum for hidden linears + AdamW for E/U/norms/conv; "
+                         "lion: sign(momentum), 1 state (half memory); sophia: Hessian-lite")
     ap.add_argument("--bf16", action="store_true",
                     help="mixed precision: matmuls in bf16, master weights + loss + VAL in fp32. "
                          "MEASURED 2.3x SLOWER on CPUs without AVX512-BF16 (this machine) - "
@@ -249,6 +250,15 @@ def main():
         muon_opt = Muon(mp, lr=args.muon_lr, ns_steps=args.ns_steps)
         adam_opt = torch.optim.AdamW(ap_, lr=args.lr)
         opts = [("muon", muon_opt, args.muon_lr), ("adam", adam_opt, args.lr)]
+    elif args.optim == "lion":
+        from procai.optim import Lion
+        lion_opt = Lion(raw_model.parameters(), lr=args.lr / 10)
+        print(f"lion lr={args.lr/10:.1e} (base/10 rule), 1 state")
+        opts = [("lion", lion_opt, args.lr / 10)]
+    elif args.optim == "sophia":
+        from procai.optim import SophiaH
+        soph_opt = SophiaH(raw_model.parameters(), lr=args.lr)
+        opts = [("sophia", soph_opt, args.lr)]
     else:
         opts = [("adam", torch.optim.AdamW(model.parameters(), lr=args.lr), args.lr)]
     N = len(ids)
