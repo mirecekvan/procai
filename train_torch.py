@@ -99,8 +99,9 @@ def main():
                          "MEASURED 2.3x SLOWER on CPUs without AVX512-BF16 (this machine) - "
                          "kept only for hardware that has it. VAL/preview always stay fp32.")
     ap.add_argument("--muon_lr", type=float, default=0.02)
-    ap.add_argument("--ns_steps", type=int, default=5,
-                    help="Newton-Schulz iterations in Muon (3 ~= 40%% cheaper, quality impact TBD)")
+    ap.add_argument("--ns_steps", type=int, default=3,
+                    help="Newton-Schulz iterations in Muon (validated: 3 beats 5 on "
+                         "VAL/hour after the transpose fix; 5 is literature default)")
     ap.add_argument("--warmup", type=int, default=200,
                     help="linear ramp over first N steps of the whole schedule (absolute, "
                          "not restarted on --resume)")
