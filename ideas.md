@@ -36,10 +36,9 @@ reachable in ~2 weeks on CPU. Otherwise it is poetry, not invention.
    must teach MORE: (a) multi-token prediction - PARKED (two pilots negative:
    tied -0.36, split -0.15 VAL; interference confirmed, code kept behind flag);
    (b) surprise filter - backprop only on tokens that surprise the model -
-   QUEUED NEXT; (c) optimizers: Muon implemented + 9.3x NS fix, awaiting
-   validation run; Lion + SophiaH-lite implemented, pigmy pilot negative
-   (AdamW 5.90 vs Lion 6.60 vs Sophia 7.59) - parked unless LR sweep overturns;
-   foreach-AdamW measured dead (0.2% of step); (d) fast weights - links to 1.
+   QUEUED NEXT; (c) optimizers: Muon VALIDATED (VAL 5.669 vs AdamW 5.894
+   @2000 steps, 1.17x wall time -> wins VAL/hour; ns_steps default 3);
+   Lion + SophiaH-lite pigmy pilot negative - parked; foreach dead; (d) fast weights - links to 1.
    Weakness: every step teaches too little. Metric: VAL/hour. Profile done:
    matmuls at hardware ceiling, OOM (not tok/s) is the binding constraint.
 9. **A completely new training loop (instead of backprop)** - backprop eats
