@@ -187,14 +187,25 @@ def build_split_cache(txt_path, tok, out_prefix, val_pct=2, batch_toks=1_000_000
     for side, out_npy in (("train", out_prefix + "_train.npy"),
                           ("val", out_prefix + "_val.npy")):
         idxs = sorted(i for (s, i) in counts if s == side)
-        arrs = [onp.load(counts[(side, i)][0]) for i in idxs]
-        full = onp.concatenate(arrs) if arrs else onp.zeros(0, dtype=onp.int32)
-        onp.save(out_npy, full)
+        if not idxs:
+            onp.save(out_npy, onp.zeros(0, dtype=onp.int32))
+            continue
+        total = sum(counts[(side, i)][1] for i in idxs)
+        # memmap concat: no 2x RAM peak (matters past ~1B tokens)
+        out_mm = onp.lib.format.open_memmap(out_npy, mode="w+", dtype=onp.int32,
+                                            shape=(total,))
+        off = 0
+        for i in idxs:
+            part = onp.load(counts[(side, i)][0], mmap_mode="r")
+            out_mm[off:off + len(part)] = part
+            off += len(part)
+            del part
+        out_mm.flush()
+        del out_mm
         if side == "train":
-            n_tok_t = len(full)
+            n_tok_t = total
         else:
-            n_tok_v = len(full)
-        del arrs, full
+            n_tok_v = total
     for (s, i), (out, _, _) in counts.items():
         try:
             os.remove(out)
