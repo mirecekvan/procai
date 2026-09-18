@@ -38,13 +38,10 @@ def main():
 
     from procai.bpe import BPETokenizer
     from procai.cachev import has_split, split_paths
-    from procai.torch_model import ProcLM
+    from procai.torch_model import model_from_ckpt
 
-    ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-    vocab, d, layers = ck["cfg"]
-    model = ProcLM(vocab, d=d, layers=layers)
-    model.load_state_dict(ck["sd"])
-    model.eval()
+    model, ck = model_from_ckpt(args.ckpt)
+    vocab = model.E.num_embeddings
     print(f"ckpt step={ck.get('step')}, cfg={ck['cfg']}, params={model.n_params()/1e6:.1f}M")
 
     acache = args.cache

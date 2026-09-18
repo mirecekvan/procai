@@ -121,13 +121,9 @@ def main():
     torch.set_num_threads(os.cpu_count() or 16)
     torch.set_num_interop_threads(1)
     from procai.bpe import BPETokenizer
-    from procai.torch_model import ProcLM
+    from procai.torch_model import model_from_ckpt
     tok = BPETokenizer.load(args.tok_path)
-    ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-    vocab, d, layers = ck["cfg"]
-    model = ProcLM(vocab, d=d, layers=layers)
-    model.load_state_dict(ck["sd"])
-    model.eval()
+    model, ck = model_from_ckpt(args.ckpt)
     print(f"ckpt step={ck.get('step')} cfg={ck['cfg']}")
 
     t0 = time.time()

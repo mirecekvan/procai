@@ -31,12 +31,8 @@ def load_ckpt_torch(path, threads=None):
     import torch
     torch.set_num_threads(threads or max(4, NPROC - 2))
     torch.set_num_interop_threads(1)
-    from procai.torch_model import ProcLM
-    ck = torch.load(path, map_location="cpu", weights_only=False)
-    vocab, d, layers = ck["cfg"]
-    model = ProcLM(vocab, d=d, layers=layers)
-    model.load_state_dict(ck["sd"])
-    model.eval()
+    from procai.torch_model import model_from_ckpt
+    model, ck = model_from_ckpt(path)
     print(f"torch ckpt step={ck.get('step')}, cfg={ck['cfg']}", file=sys.stderr)
     return model
 
