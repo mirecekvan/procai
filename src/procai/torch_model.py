@@ -120,11 +120,28 @@ class ProcBlock(nn.Module):
         return out, {"buf": w[:, 1:, :].detach(), "h": hh.detach()}
 
 
+def _rope_freqs(dh, T, device, base=10000.0):
+    inv = 1.0 / (base ** (torch.arange(0, dh, 2, device=device).float() / dh))
+    pos = torch.arange(T, device=device).float()
+    ang = torch.outer(pos, inv)  # [T, dh/2]
+    return torch.cos(ang), torch.sin(ang)
+
+
+def _rope_apply(x, cos, sin):
+    """x: [..., T, dh]. Rotary position embedding (absolute positions)."""
+    x1, x2 = x.chunk(2, dim=-1)
+    c = cos.view(*([1] * (x.dim() - 2)), -1, x1.shape[-1])
+    s = sin.view(*([1] * (x.dim() - 2)), -1, x1.shape[-1])
+    return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1)
+
+
 class SlidingWindowAttn(nn.Module):
     """Causal sliding-window self-attention (hybrid recall layer for PGLR).
 
     Bounded KV (<= window) -> O(1) memory/token like the recurrence, but with
     exact associative recall inside the window (the known weak spot of pure SSMs).
+    RoPE gives queries/keys absolute distance info (order + how far), which a
+    bare causal mask cannot express.
     """
 
     def __init__(self, d, heads=8, window=256):
@@ -140,6 +157,8 @@ class SlidingWindowAttn(nn.Module):
         B, T, D = x.shape
         qkv = self.Wqkv(x).view(B, T, 3, self.heads, self.dh).transpose(1, 3)
         q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
+        cos, sin = _rope_freqs(self.dh, T, x.device)
+        q, k = _rope_apply(q, cos, sin), _rope_apply(k, cos, sin)
         i = torch.arange(T, device=x.device)
         mask = (i.view(1, 1, T, 1) >= i.view(1, 1, 1, T)) & \
                (i.view(1, 1, T, 1) - i.view(1, 1, 1, T) < self.window)
@@ -147,15 +166,24 @@ class SlidingWindowAttn(nn.Module):
         return self.Wo(y.transpose(1, 2).reshape(B, T, D))
 
     def forward_step(self, x, st):
-        """One token [B,D] + KV cache (capped at window) -> (out, new cache)."""
+        """One token [B,D] + KV cache (capped at window) -> (out, new cache).
+
+        Keys are rotated at insert with their absolute position, so the
+        trimmed cache stays valid without recompute."""
         B, D = x.shape
         q, k, v = self.Wqkv(x).view(B, 3, self.heads, self.dh).unbind(dim=1)
-        q, k, v = (t.unsqueeze(2) for t in (q, k, v))  # [B,H,1,Dh]
-        if "k" not in (st if isinstance(st, dict) else {}):
-            st = {"k": k, "v": v}
+        q, k = q.unsqueeze(2), k.unsqueeze(2)  # [B,H,1,Dh]
+        v = v.unsqueeze(2)
+        pos = 0 if st is None or not isinstance(st, dict) else st.get("pos", 0)
+        cos, sin = _rope_freqs(self.dh, pos + 1, x.device)
+        q = _rope_apply(q, cos[pos:pos + 1].unsqueeze(0), sin[pos:pos + 1].unsqueeze(0))
+        k = _rope_apply(k, cos[pos:pos + 1].unsqueeze(0), sin[pos:pos + 1].unsqueeze(0))
+        if st is None or "k" not in st:
+            st = {"k": k, "v": v, "pos": pos + 1}
         else:
             st = {"k": torch.cat([st["k"], k], dim=2)[:, :, -self.window:].detach(),
-                  "v": torch.cat([st["v"], v], dim=2)[:, :, -self.window:].detach()}
+                  "v": torch.cat([st["v"], v], dim=2)[:, :, -self.window:].detach(),
+                  "pos": pos + 1}
         y = F.scaled_dot_product_attention(q, st["k"], st["v"])
         return self.Wo(y.transpose(1, 2).reshape(B, D)), st
 
@@ -212,6 +240,20 @@ class ProcLM(nn.Module):
         for b in self.blocks:
             x = b(x)
         return self.unembed(self.nout(x))
+
+    def forward_mtp(self, ids, extra=1):
+        """Multi-token prediction heads sharing one unembedding (zero new params).
+
+        ids length L -> returns [out_0..out_extra] where out_k = unembed of
+        h[:, :L-k], predicting the token k steps ahead. Train with
+        loss = CE_0 + 0.5*CE_1 + 0.25*CE_2 ... (denser signal per token).
+        """
+        x = self.E(ids)
+        for b in self.blocks:
+            x = b(x)
+        h = self.nout(x)
+        L = h.shape[1]
+        return [self.unembed(h[:, :L - k] if k else h) for k in range(extra + 1)]
 
     def forward_step(self, ids, states):
         """Streaming: ids [B] token ids, states list per block (or None).
