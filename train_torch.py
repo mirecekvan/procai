@@ -470,9 +470,12 @@ def main():
         micros = list(b.split((args.batch + accum - 1) // accum))
         if args.surprise_keep < 1.0 and not args.mtp:
             micros = [m for m in (surprise_subset(mb) for mb in micros) if m.shape[0] > 0]
+        # backward per micro (not one at the end): each graph frees before the
+        # next is built, so peak = 1 micro-batch. Same math (grads accumulate).
         for mb in micros:
-            loss = loss + micro_loss(mb) / max(1, len(micros))
-        loss.backward()
+            l = micro_loss(mb) / max(1, len(micros))
+            l.backward()
+            loss = loss + l.detach()
         gnorm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
         step_opts()
         if step % 10 == 0 or step == 1:
