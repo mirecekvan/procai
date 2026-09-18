@@ -1,5 +1,9 @@
 # ProcAI - CPU-first, non-Transformer language model
 
+**Project rule: training runs on CUDA (full GPU), inference stays CPU.**
+The model is built to be the best CPU-local model; the GPU exists only to
+make training faster. `chat.py` / `eval.py --device cpu` never touch CUDA.
+
 **Architecture:** Parallel Gated Linear Recurrence (PGLR) with local depthwise
 convolution, plus optional sliding-window attention recall layers (hybrid).
 No quadratic attention. `O(n)` time, `O(1)` memory per generated token.
