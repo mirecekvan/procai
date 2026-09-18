@@ -254,19 +254,41 @@ class ProcLM(nn.Module):
             x = b(x)
         return self.unembed(self.nout(x))
 
-    def forward_mtp(self, ids, extra=1):
-        """Multi-token prediction heads sharing one unembedding (zero new params).
+    def init_mtp(self, extra, style="split"):
+        """Pre-create MTP adapter heads (call BEFORE building optimizers).
+        style="split": per-head Linear(d, d) + shared unembedding.
+        style="tied": no new params (interference risk, kept for ablation)."""
+        import torch.nn as nn
+        self.mtp_extra = extra
+        self.mtp_style = style
+        if style == "split" and extra > 0:
+            d = self.E.embedding_dim
+            self.mtp_adapters = nn.ModuleList(
+                [nn.Linear(d, d, bias=False) for _ in range(extra)])
+            for lin in self.mtp_adapters:
+                nn.init.normal_(lin.weight, std=0.02)
+        else:
+            self.mtp_adapters = None
+        return self
 
-        ids length L -> returns [out_0..out_extra] where out_k = unembed of
-        h[:, :L-k], predicting the token k steps ahead. Train with
-        loss = CE_0 + 0.5*CE_1 + 0.25*CE_2 ... (denser signal per token).
-        """
+    def forward_mtp(self, ids, extra=None, style=None):
+        """Multi-token prediction heads. See init_mtp. Returns
+        [out_0..out_extra]; train: loss = CE_0 + 0.5*CE_1 + 0.25*CE_2 ..."""
+        extra = getattr(self, "mtp_extra", 0) if extra is None else extra
+        if style is None:
+            style = getattr(self, "mtp_style", "tied")
         x = self.E(ids)
         for b in self.blocks:
             x = b(x)
         h = self.nout(x)
         L = h.shape[1]
-        return [self.unembed(h[:, :L - k] if k else h) for k in range(extra + 1)]
+        outs = [self.unembed(h)]
+        for k in range(1, (extra or 0) + 1):
+            hk = h[:, :L - k]
+            if style == "split" and getattr(self, "mtp_adapters", None) is not None:
+                hk = self.mtp_adapters[k - 1](hk)
+            outs.append(self.unembed(hk))
+        return outs
 
     def forward_step(self, ids, states):
         """Streaming: ids [B] token ids, states list per block (or None).
