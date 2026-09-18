@@ -230,9 +230,13 @@ class HybridBlock(ProcBlock):
 
 
 class ProcLM(nn.Module):
-    def __init__(self, vocab, d=512, layers=8, mlp=None, k=4, tie=False):
+    def __init__(self, vocab, d=512, layers=8, mlp=None, k=4, tie=False,
+                 ckpt_blocks=False):
         super().__init__()
         self.tie = tie
+        self.ckpt_blocks = ckpt_blocks  # activation checkpointing per block:
+        # recompute (not store) block activations in backward. Trades ~+30%
+        # step time for ~-50% activation memory. OOM guard, default off.
         self.E = nn.Embedding(vocab, d)
         nn.init.normal_(self.E.weight, std=0.05)
         self.blocks = nn.ModuleList([ProcBlock(d, mlp or 4 * d, k) for _ in range(layers)])
@@ -250,8 +254,13 @@ class ProcLM(nn.Module):
 
     def forward(self, ids):
         x = self.E(ids)
-        for b in self.blocks:
-            x = b(x)
+        if self.ckpt_blocks:
+            from torch.utils.checkpoint import checkpoint
+            for b in self.blocks:
+                x = checkpoint(b, x, use_reentrant=False)
+        else:
+            for b in self.blocks:
+                x = b(x)
         return self.unembed(self.nout(x))
 
     def init_mtp(self, extra, style="split"):
@@ -313,11 +322,13 @@ class ProcLMv2(ProcLM):
     """
 
     def __init__(self, vocab, d=512, layers=12, mlp=None, k=4,
-                 attn_at=(4, 9), heads=8, window=256, tie=False):
+                 attn_at=(4, 9), heads=8, window=256, tie=False,
+                 ckpt_blocks=False):
         nn.Module.__init__(self)
         self.cfg_extra = {"attn_at": tuple(attn_at), "heads": heads,
                           "window": window, "tie": tie}
         self.tie = tie
+        self.ckpt_blocks = ckpt_blocks
         self.E = nn.Embedding(vocab, d)
         nn.init.normal_(self.E.weight, std=0.05)
         self.blocks = nn.ModuleList([

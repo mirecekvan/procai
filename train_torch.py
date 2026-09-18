@@ -95,8 +95,8 @@ def main():
                     help="muon: orthogonalized momentum for hidden linears + AdamW for E/U/norms/conv")
     ap.add_argument("--bf16", action="store_true",
                     help="mixed precision: matmuls in bf16, master weights + loss + VAL in fp32. "
-                         "No quality loss expected (standard practice); speed gain depends on CPU (no AVX512-BF16 here -> ~1.2-1.5x on matmuls). "
-                         "VAL/preview always stay fp32 for comparability.")
+                         "MEASURED 2.3x SLOWER on CPUs without AVX512-BF16 (this machine) - "
+                         "kept only for hardware that has it. VAL/preview always stay fp32.")
     ap.add_argument("--muon_lr", type=float, default=0.02)
     ap.add_argument("--ns_steps", type=int, default=5,
                     help="Newton-Schulz iterations in Muon (3 ~= 40%% cheaper, quality impact TBD)")
@@ -117,6 +117,16 @@ def main():
     ap.add_argument("--mtp_style", default="split", choices=["tied", "split"],
                     help="tied: zero new params (interference risk). split: per-head "
                          "Linear adapter + shared unembedding (own capacity, cheap).")
+    ap.add_argument("--accum", type=int, default=1,
+                    help="gradient accumulation over batch splits (OOM guard: same "
+                         "effective batch with N x less peak activation memory).")
+    ap.add_argument("--ce_chunks", type=int, default=1,
+                    help="split unembedding+CE over T chunks (less peak RAM at big "
+                         "vocab; 1 = off).")
+    ap.add_argument("--ckpt_blocks", action="store_true",
+                    help="activation checkpointing per block: recompute (not store) "
+                         "activations in backward. ~+20%% step time for much less "
+                         "peak activation memory. OOM guard, default off.")
     ap.add_argument("--ckpt", default="checkpoints/procai_torch.pt")
     ap.add_argument("--resume", action="store_true", help="continue from ckpt step")
     ap.add_argument("--save_every", type=int, default=100)
@@ -210,10 +220,12 @@ def main():
     attn_at = tuple(sorted(int(x) for x in args.attn_at.split(",") if x.strip() != ""))
     if args.hybrid:
         model = ProcLMv2(tok.vocab_size, d=args.d, layers=args.layers, tie=args.tie,
-                         attn_at=attn_at, heads=args.heads, window=args.window)
+                         attn_at=attn_at, heads=args.heads, window=args.window,
+                         ckpt_blocks=args.ckpt_blocks)
         print(f"hybrid attention at blocks {attn_at} (heads={args.heads}, window={args.window})")
     else:
-        model = ProcLM(tok.vocab_size, d=args.d, layers=args.layers, tie=args.tie)
+        model = ProcLM(tok.vocab_size, d=args.d, layers=args.layers, tie=args.tie,
+                       ckpt_blocks=args.ckpt_blocks)
     print(f"params: {model.n_params()/1e6:.1f}M")
     if args.mtp:
         model.init_mtp(args.mtp, args.mtp_style)
@@ -309,18 +321,14 @@ def main():
         for _, o, _ in opts:
             o.step()
 
-    t0 = time.time()
-    print(f"precision: {'bf16-mixed (fp32 master, fp32 VAL)' if args.bf16 else 'fp32'}")
-    for step in range(start, args.steps + 1):
-        set_lrs(step)
-        starts = rng.integers(0, N - args.seqlen - 1, size=args.batch)
-        b = torch.tensor(onp.stack([ids[s:s + args.seqlen] for s in starts]), dtype=torch.long)
+    def micro_loss(mb):
+        """Loss for one micro-batch (no backward, no zero_grad)."""
         with torch.autocast("cpu", dtype=torch.bfloat16, enabled=args.bf16):
             if args.mtp:
-                outs = model.forward_mtp(b[:, :-1], extra=args.mtp)
+                outs = model.forward_mtp(mb[:, :-1], extra=args.mtp)
                 loss, w = 0.0, 1.0
                 for k, lg in enumerate(outs):
-                    tgt = b[:, 1 + k:]
+                    tgt = mb[:, 1 + k:]
                     if args.loss_ignore_first:
                         kk = args.loss_ignore_first
                         loss = loss + w * F.cross_entropy(
@@ -330,15 +338,38 @@ def main():
                         loss = loss + w * F.cross_entropy(
                             lg.float().reshape(-1, tok.vocab_size), tgt.reshape(-1))
                     w *= 0.5
-            elif args.loss_ignore_first:
-                logits = model(b[:, :-1])
-                k = args.loss_ignore_first
-                loss = F.cross_entropy(logits.float()[:, k:].reshape(-1, tok.vocab_size),
-                                       b[:, 1:][:, k:].reshape(-1))
+                return loss
+            logits = model(mb[:, :-1])
+            tgt = mb[:, 1:]
+            k = args.loss_ignore_first
+            if k:
+                logits, tgt = logits.float()[:, k:], tgt[:, k:]
             else:
-                logits = model(b[:, :-1])
-                loss = F.cross_entropy(logits.float().reshape(-1, tok.vocab_size), b[:, 1:].reshape(-1))
+                logits = logits.float()
+            if args.ce_chunks > 1:
+                tot, n = 0.0, 0
+                for chunk in logits.split(logits.shape[1] // args.ce_chunks + 1, dim=1):
+                    j = n // mb.shape[0]
+                    tc = tgt[:, j:j + chunk.shape[1]]
+                    tot = tot + F.cross_entropy(
+                        chunk.reshape(-1, tok.vocab_size), tc.reshape(-1),
+                        reduction="sum")
+                    n += tc.numel()
+                return tot / max(1, n)
+            return F.cross_entropy(logits.reshape(-1, tok.vocab_size), tgt.reshape(-1))
+
+    t0 = time.time()
+    print(f"precision: {'bf16-mixed (fp32 master, fp32 VAL)' if args.bf16 else 'fp32'}")
+    accum = max(1, args.accum)
+    for step in range(start, args.steps + 1):
+        set_lrs(step)
+        starts = rng.integers(0, N - args.seqlen - 1, size=args.batch)
+        b = torch.tensor(onp.stack([ids[s:s + args.seqlen] for s in starts]), dtype=torch.long)
         zero_grads()
+        loss = 0.0
+        micros = list(b.split((args.batch + accum - 1) // accum))
+        for mb in micros:
+            loss = loss + micro_loss(mb) / len(micros)
         loss.backward()
         gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         step_opts()
