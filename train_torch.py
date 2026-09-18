@@ -8,6 +8,7 @@ CPU reserve: defaults to (nproc - 4) threads so the machine stays usable
 during training. Override with --threads.
 """
 import argparse
+import math
 import os
 import sys
 import time
@@ -91,7 +92,19 @@ def main():
     ap.add_argument("--ns_steps", type=int, default=5,
                     help="Newton-Schulz iterations in Muon (3 ~= 40%% cheaper, quality impact TBD)")
     ap.add_argument("--warmup", type=int, default=200,
-                    help="linear ramp over first N steps of this run (also re-warms after --resume)")
+                    help="linear ramp over first N steps of the whole schedule (absolute, "
+                         "not restarted on --resume)")
+    ap.add_argument("--schedule", default="cosine", choices=["cosine", "wsd"],
+                    help="cosine: decay over the run. wsd: stable LR, decay only in the "
+                         "last decay_frac of steps (resume-safe for long runs).")
+    ap.add_argument("--decay_frac", type=float, default=0.1,
+                    help="WSD: fraction of total steps used for final decay to zero")
+    ap.add_argument("--loss_ignore_first", type=int, default=0,
+                    help="ignore first K positions of each window in loss (blind "
+                         "starts without context = gradient noise). 0 = off.")
+    ap.add_argument("--mtp", type=int, default=0,
+                    help="extra future-token heads sharing one unembedding (0 = off). "
+                         "Loss = CE(t+1) + 0.5*CE(t+2) + ... denser signal per token.")
     ap.add_argument("--ckpt", default="checkpoints/procai_torch.pt")
     ap.add_argument("--resume", action="store_true", help="continue from ckpt step")
     ap.add_argument("--save_every", type=int, default=100)
@@ -247,10 +260,11 @@ def main():
                     "cfg": cfg, "step": step}, args.ckpt)
 
     def set_lrs(step):
-        ramp = min(1.0, (step - start + 1) / max(1, args.warmup))
+        ramp = min(1.0, step / max(1, args.warmup))
+        f = lr_factor(step, args.steps, args.schedule, args.decay_frac)
         for _, o, base in opts:
             for pg in o.param_groups:
-                pg["lr"] = cosine_lr(step, args.steps, base) * ramp
+                pg["lr"] = base * f * ramp
 
     def zero_grads():
         for _, o, _ in opts:
@@ -267,8 +281,28 @@ def main():
         starts = rng.integers(0, N - args.seqlen - 1, size=args.batch)
         b = torch.tensor(onp.stack([ids[s:s + args.seqlen] for s in starts]), dtype=torch.long)
         with torch.autocast("cpu", dtype=torch.bfloat16, enabled=args.bf16):
-            logits = model(b[:, :-1])
-            loss = F.cross_entropy(logits.float().reshape(-1, tok.vocab_size), b[:, 1:].reshape(-1))
+            if args.mtp:
+                outs = model.forward_mtp(b[:, :-1], extra=args.mtp)
+                loss, w = 0.0, 1.0
+                for k, lg in enumerate(outs):
+                    tgt = b[:, 1 + k:]
+                    if args.loss_ignore_first:
+                        kk = args.loss_ignore_first
+                        loss = loss + w * F.cross_entropy(
+                            lg.float()[:, kk:].reshape(-1, tok.vocab_size),
+                            tgt[:, kk:].reshape(-1))
+                    else:
+                        loss = loss + w * F.cross_entropy(
+                            lg.float().reshape(-1, tok.vocab_size), tgt.reshape(-1))
+                    w *= 0.5
+            elif args.loss_ignore_first:
+                logits = model(b[:, :-1])
+                k = args.loss_ignore_first
+                loss = F.cross_entropy(logits.float()[:, k:].reshape(-1, tok.vocab_size),
+                                       b[:, 1:][:, k:].reshape(-1))
+            else:
+                logits = model(b[:, :-1])
+                loss = F.cross_entropy(logits.float().reshape(-1, tok.vocab_size), b[:, 1:].reshape(-1))
         zero_grads()
         loss.backward()
         gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -294,6 +328,18 @@ def main():
     save(args.steps)
     print("done. saved", args.ckpt)
     print("final: " + sample_preview(raw_model, tok, n=100).replace("\n", " ")[:300])
+
+
+def lr_factor(step, total, schedule="cosine", decay_frac=0.1):
+    """Schedule multiplier (warmup handled separately, absolute from step 1 -
+    never restarted on resume)."""
+    if schedule == "wsd":
+        decay_start = total * (1 - decay_frac)
+        if step < decay_start:
+            return 1.0
+        p = (step - decay_start) / max(1, total - decay_start)
+        return 0.5 * (1 + math.cos(math.pi * p))
+    return cosine_lr(step, total, 1.0)
 
 
 if __name__ == "__main__":
