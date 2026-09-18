@@ -110,6 +110,9 @@ def main():
     ap.add_argument("--ns_steps", type=int, default=3,
                     help="Newton-Schulz iterations in Muon (validated: 3 beats 5 on "
                          "VAL/hour after the transpose fix; 5 is literature default)")
+    ap.add_argument("--ns_bf16", action="store_true",
+                    help="Muon NS iteration in bf16 tensor cores (master stays fp32). "
+                         "~2x NS speed, needs VAL-parity pilot first.")
     ap.add_argument("--warmup", type=int, default=200,
                     help="linear ramp over first N steps of the whole schedule (absolute, "
                          "not restarted on --resume)")
@@ -166,9 +169,9 @@ def main():
     if args.device == "cuda":
         torch.set_num_threads(args.threads or 8)
         args.bf16 = True  # Ampere+ bf16 tensor cores: free speed, no quality loss
-        torch.set_float32_matmul_precision("high")  # TF32 for fp32 GEMMs (Muon NS)
+        # NOTE: no reduced-precision flags on purpose (TF32/bf16-reduced would
+        # change Muon NS numerics - v3 quality must stay exact).
         torch.backends.cudnn.benchmark = True  # fixed shapes: autotune depthwise conv
-        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
         print(f"CUDA: {torch.cuda.get_device_name(0)} "
               f"(cc {torch.cuda.get_device_capability(0)}), bf16 auto-ON")
     else:
@@ -271,7 +274,10 @@ def main():
         # shape, under the same autocast the steps use (else it recompiles).
         # Preview/val deliberately run on raw_model (varying shapes).
         if args.device == "cuda":
-            model = torch.compile(raw_model, mode="max-autotune")
+            # Default inductor mode: max-autotune(-gemm) needs more SMs than a
+            # 3070 Laptop has (verified warning) and cudagraphs break on
+            # in-place Muon updates. Plain compile is the measured optimum.
+            model = torch.compile(raw_model)
         else:
             model = torch.compile(raw_model)
         with torch.autocast(dev_type, dtype=torch.bfloat16, enabled=args.bf16):
@@ -283,7 +289,8 @@ def main():
         from procai.muon import Muon, split_params
         mp, ap_ = split_params(raw_model)
         print(f"muon params: {sum(p.numel() for p in mp)/1e6:.1f}M, adam params: {sum(p.numel() for p in ap_)/1e6:.1f}M")
-        muon_opt = Muon(mp, lr=args.muon_lr, ns_steps=args.ns_steps)
+        muon_opt = Muon(mp, lr=args.muon_lr, ns_steps=args.ns_steps,
+                        ns_bf16=args.ns_bf16)
         adam_opt = make_adam(ap_, lr=args.lr)
         opts = [("muon", muon_opt, args.muon_lr), ("adam", adam_opt, args.lr)]
     elif args.optim == "lion":
@@ -392,7 +399,7 @@ def main():
 
     def zero_grads():
         for _, o, _ in opts:
-            o.zero_grad()
+            o.zero_grad(set_to_none=True)
 
     def step_opts():
         for _, o, _ in opts:
