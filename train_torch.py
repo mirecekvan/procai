@@ -1,0 +1,288 @@
+"""Train ProcAI on torch CPU (float32, primary path).
+
+Usage:
+  .venv/bin/python train_torch.py --resume --steps 2000            # continue from ckpt
+  .venv/bin/python train_torch.py --data hq --mb 80 --steps 3000   # quality phase
+
+CPU reserve: defaults to (nproc - 4) threads so the machine stays usable
+during training. Override with --threads.
+"""
+import argparse
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
+
+import numpy as onp
+import torch
+import torch.nn.functional as F
+
+from procai.bpe import BPETokenizer
+from procai.cachev import has_split, load_split, split_paths
+from procai.data import ensure_fineweb_edu, ensure_best_dataset
+from procai.torch_model import ProcLM, cosine_lr
+
+
+def sample_preview(model, tok, prompt="The history of science shows that ", n=60, temp=0.7):
+    try:
+        from procai.sample import generate_stateful as _gen
+        if not hasattr(model, "forward_step"):
+            raise AttributeError
+    except (ImportError, AttributeError):
+        from procai.sample import generate as _gen
+    was_training = model.training
+    text = _gen(model, tok, prompt, n=n, temp=temp, top_k=40, top_p=0.9,
+                rep_penalty=1.15, ctx=512)
+    model.train(was_training)
+    return text
+
+
+@torch.no_grad()
+def val_loss(model, ids, vocab, batch=16, seqlen=128, batches=20, tail=None):
+    """Val on a FROZEN val array (same batches every call -> comparable).
+
+    ids must be the frozen val split (separate file, see procai.cachev).
+    Legacy fallback: tail=<n> slices the last n tokens (comparable only
+    while the underlying file never changes).
+    """
+    model.eval()
+    val = ids[len(ids) - tail:] if tail else ids
+    rng = onp.random.default_rng(999)
+    N = len(val)
+    tot = 0.0
+    for _ in range(batches):
+        starts = rng.integers(0, N - seqlen - 1, size=batch)
+        b = torch.tensor(onp.stack([val[s:s + seqlen] for s in starts]), dtype=torch.long)
+        logits = model(b[:, :-1])
+        tot += F.cross_entropy(logits.reshape(-1, vocab), b[:, 1:].reshape(-1)).item()
+    model.train()
+    return tot / batches
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default="fineweb", choices=["fineweb", "hq", "mix"],
+                    help="fineweb: 30MB (score>=3); hq: 80MB (score>=4); mix: DCLM+Nemotron+Cosmo+FWE (top tier)")
+    ap.add_argument("--data_path", type=str, default=None,
+                    help="explicit dataset txt (e.g. data/mix_big.txt); overrides --data/--mb path")
+    ap.add_argument("--mb", type=int, default=None)
+    ap.add_argument("--min_score", type=int, default=None)
+    ap.add_argument("--tok_path", default="checkpoints/bpe_tokenizer.json",
+                    help="BPE vocab file (fresh run: checkpoints/bpe_mix8000.json + --make_bpe)")
+    ap.add_argument("--make_bpe", action="store_true",
+                    help="train BPE from the dataset file into --tok_path (no-op if vocab exists there)")
+    ap.add_argument("--steps", type=int, default=2000)
+    ap.add_argument("--batch", type=int, default=24)
+    ap.add_argument("--seqlen", type=int, default=128)
+    ap.add_argument("--d", type=int, default=512)
+    ap.add_argument("--layers", type=int, default=8)
+    ap.add_argument("--lr", type=float, default=6e-4)
+    ap.add_argument("--optim", default="adamw", choices=["adamw", "muon"],
+                    help="muon: orthogonalized momentum for hidden linears + AdamW for E/U/norms/conv")
+    ap.add_argument("--bf16", action="store_true",
+                    help="mixed precision: matmuls in bf16, master weights + loss + VAL in fp32. "
+                         "No quality loss expected (standard practice); speed gain depends on CPU (no AVX512-BF16 here -> ~1.2-1.5x on matmuls). "
+                         "VAL/preview always stay fp32 for comparability.")
+    ap.add_argument("--muon_lr", type=float, default=0.02)
+    ap.add_argument("--ns_steps", type=int, default=5,
+                    help="Newton-Schulz iterations in Muon (3 ~= 40%% cheaper, quality impact TBD)")
+    ap.add_argument("--warmup", type=int, default=200,
+                    help="linear ramp over first N steps of this run (also re-warms after --resume)")
+    ap.add_argument("--ckpt", default="checkpoints/procai_torch.pt")
+    ap.add_argument("--resume", action="store_true", help="continue from ckpt step")
+    ap.add_argument("--save_every", type=int, default=100)
+    ap.add_argument("--val_every", type=int, default=500,
+                    help="honest val loss every N steps (20 fixed batches, ~7s)")
+    ap.add_argument("--val_batches", type=int, default=20)
+    ap.add_argument("--threads", type=int, default=None,
+                    help="torch threads, default = nproc-4 (reserve for PC)")
+    ap.add_argument("--cache_prefix", type=str, default=None,
+                    help="explicit token-cache prefix (e.g. data/mix_big_bpe_mix8000); "
+                         "uses PREFIX_train.npy/_val.npy frozen split when present")
+    ap.add_argument("--compile", action="store_true",
+                    help="torch.compile model (inductor, ~6 min warmup, then ~1.5x faster steps)")
+    args = ap.parse_args()
+
+    nproc = os.cpu_count() or 16
+    threads = args.threads or max(4, nproc - 4)
+    torch.set_num_threads(threads)
+    torch.set_num_interop_threads(min(2, max(1, threads // 6)))
+
+    # dataset presets (explicit --mb/--min_score win over preset)
+    if args.data_path:
+        data_path = args.data_path
+        mb = args.mb or int(os.path.getsize(data_path) / 1e6)
+        score = 0
+        print(f"explicit data path: {data_path} ({os.path.getsize(data_path)/1e6:.0f} MB, no collection)")
+        data_base = os.path.splitext(os.path.basename(data_path))[0]
+        tok_base = os.path.splitext(os.path.basename(args.tok_path))[0]
+        cache = f"data/{data_base}_{tok_base}.npy"
+    elif args.data == "hq":
+        mb, score, path = args.mb or 80, args.min_score or 4, "data/fineweb_edu_hq.txt"
+        data_path = ensure_best_dataset(path, target_mb=mb, min_score=score)
+    elif args.data == "mix":
+        from procai.data import ensure_mix_dataset
+        mb, score = args.mb or 100, 0
+        data_path = ensure_mix_dataset(target_mb=mb)
+    else:
+        mb, score = args.mb or 30, args.min_score or 3
+        data_path = ensure_fineweb_edu(target_mb=mb, min_score=score)
+
+    print(f"torch {torch.__version__}, threads={torch.get_num_threads()} (nproc={nproc}, reserve={nproc - threads})")
+    os.makedirs("checkpoints", exist_ok=True)
+    if args.make_bpe:
+        from procai.bpe import ensure_bpe
+        ensure_bpe(data_path, save_path=args.tok_path)
+    tok = BPETokenizer.load(args.tok_path)
+    legacy_cache = None
+    if args.cache_prefix:
+        cp = args.cache_prefix
+        cache = cp if cp.endswith(".npy") else cp + ".npy"
+    elif args.data_path:
+        pass  # cache already derived from data_path above
+    elif args.data == "mix" or args.tok_path != "checkpoints/bpe_tokenizer.json":
+        data_base = os.path.splitext(os.path.basename(data_path))[0]
+        tok_base = os.path.splitext(os.path.basename(args.tok_path))[0]
+        cache = f"data/{data_base}_{tok_base}.npy"
+        legacy_cache = None
+    else:
+        cache = "data/fineweb_ids_bpe%d_s%d_%dM.npy" % (tok.vocab_size, score, mb)
+        legacy_cache = "data/fineweb_ids_bpe%d.npy" % tok.vocab_size
+    prefix = cache[:-4] if cache.endswith(".npy") else cache
+    val_ids = None
+    val_frozen = False
+    if has_split(prefix):
+        ids, val_ids, manifest = load_split(prefix)
+        val_frozen = True
+        print(f"frozen split: train={len(ids)} val={len(val_ids)} "
+              f"(docs {manifest['docs_train']}/{manifest['docs_val']}, "
+              f"built {manifest['created']})")
+    elif os.path.exists(cache):
+        ids = onp.load(cache)
+        print(f"loaded cached ids: {cache}, tokens: {len(ids)}")
+    elif args.data == "fineweb" and legacy_cache and os.path.exists(legacy_cache):
+        ids = onp.load(legacy_cache)
+        print(f"loaded cached ids: {legacy_cache}, tokens: {len(ids)}")
+    else:
+        raw = open(data_path).read()
+        # po castech: jednorazovy encode 300MB+ textu by sezral >12 GB RAM (OOM)
+        CH = 4 * 1024 * 1024
+        parts = []
+        for i in range(0, len(raw), CH):
+            parts.append(onp.array(tok.encode(raw[i:i + CH]), dtype=onp.int64))
+            if (i // CH) % 10 == 0:
+                print(f"  tokenize {i/1e6:.0f}/{len(raw)/1e6:.0f} MB", flush=True)
+        ids = onp.concatenate(parts)
+        nchars = len(raw)
+        del parts, raw
+        onp.save(cache, ids)
+        print(f"chars: {nchars}, vocab: {tok.vocab_size}, tokens: {len(ids)} (cached to {cache})")
+
+    model = ProcLM(tok.vocab_size, d=args.d, layers=args.layers)
+    print(f"params: {model.n_params()/1e6:.1f}M")
+    raw_model = model  # state_dict always via raw (compile adds _orig_mod. prefix)
+    if args.compile:
+        print("compiling model with inductor (takes minutes, one time)...", flush=True)
+        t0c = time.time()
+        # NOTE: inductor specializes on shapes -> warm up with the exact train
+        # shape. Preview/val deliberately run on raw_model (varying shapes).
+        model = torch.compile(raw_model)
+        _d = torch.zeros(args.batch, args.seqlen - 1, dtype=torch.long)
+        with torch.no_grad():
+            model(_d)
+        print(f"  compiled in {time.time()-t0c:.0f}s", flush=True)
+    if args.optim == "muon":
+        from procai.muon import Muon, split_params
+        mp, ap_ = split_params(raw_model)
+        print(f"muon params: {sum(p.numel() for p in mp)/1e6:.1f}M, adam params: {sum(p.numel() for p in ap_)/1e6:.1f}M")
+        muon_opt = Muon(mp, lr=args.muon_lr, ns_steps=args.ns_steps)
+        adam_opt = torch.optim.AdamW(ap_, lr=args.lr)
+        opts = [("muon", muon_opt, args.muon_lr), ("adam", adam_opt, args.lr)]
+    else:
+        opts = [("adam", torch.optim.AdamW(model.parameters(), lr=args.lr), args.lr)]
+    N = len(ids)
+    start = 1
+    if args.resume:
+        if not os.path.exists(args.ckpt):
+            print(f"WARNING: --resume but {args.ckpt} missing -> training from scratch")
+        else:
+            ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+            if ck.get("cfg") == (tok.vocab_size, args.d, args.layers):
+                raw_model.load_state_dict(ck["sd"])
+                try:
+                    opts[-1][1].load_state_dict(ck["opt"])  # adam part (or full adamw)
+                    if args.optim == "muon" and ck.get("muon"):
+                        opts[0][1].load_state_dict(ck["muon"])
+                    print("loaded optimizer state")
+                except Exception as e:
+                    print(f"opt state incompatible ({e}), fresh optimizer")
+                start = int(ck.get("step", 0)) + 1
+                print(f"resumed from step {start-1}")
+            else:
+                print("ckpt config mismatch, training from scratch")
+
+    # seed from start step: a resume continues with fresh batches instead of
+    # replaying the step 1..N sequence (old default_rng(0) did exactly that)
+    rng = onp.random.default_rng(start)
+    print(f"train batches rng seed={start} (N={N} tokens)")
+
+    def save(step):
+        torch.save({"sd": raw_model.state_dict(),
+                    "opt": opts[-1][1].state_dict(),
+                    "muon": opts[0][1].state_dict() if args.optim == "muon" else None,
+                    "optim": args.optim,
+                    "cfg": (tok.vocab_size, args.d, args.layers), "step": step}, args.ckpt)
+
+    def set_lrs(step):
+        ramp = min(1.0, (step - start + 1) / max(1, args.warmup))
+        for _, o, base in opts:
+            for pg in o.param_groups:
+                pg["lr"] = cosine_lr(step, args.steps, base) * ramp
+
+    def zero_grads():
+        for _, o, _ in opts:
+            o.zero_grad()
+
+    def step_opts():
+        for _, o, _ in opts:
+            o.step()
+
+    t0 = time.time()
+    print(f"precision: {'bf16-mixed (fp32 master, fp32 VAL)' if args.bf16 else 'fp32'}")
+    for step in range(start, args.steps + 1):
+        set_lrs(step)
+        starts = rng.integers(0, N - args.seqlen - 1, size=args.batch)
+        b = torch.tensor(onp.stack([ids[s:s + args.seqlen] for s in starts]), dtype=torch.long)
+        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=args.bf16):
+            logits = model(b[:, :-1])
+            loss = F.cross_entropy(logits.float().reshape(-1, tok.vocab_size), b[:, 1:].reshape(-1))
+        zero_grads()
+        loss.backward()
+        gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        step_opts()
+        if step % 10 == 0 or step == 1:
+            print(f"step {step}/{args.steps} loss={loss.item():.3f} gnorm={float(gnorm):.2f} lr={opts[0][1].param_groups[0]['lr']:.1e} ({time.time()-t0:.0f}s)", flush=True)
+        if step % args.save_every == 0:
+            save(step)
+            print("  saved", args.ckpt)
+            print("  sample: " + sample_preview(raw_model, tok).replace("\n", " ")[:220])
+        if step % args.val_every == 0:
+            if val_frozen:
+                vl = val_loss(raw_model, val_ids, tok.vocab_size, batch=args.batch,
+                              seqlen=args.seqlen, batches=args.val_batches)
+                src = "frozen val"
+            else:
+                vl = val_loss(raw_model, ids, tok.vocab_size, batch=args.batch,
+                              seqlen=args.seqlen, batches=args.val_batches,
+                              tail=512 * 1024)
+                src = "held-out tail (LEGACY, rebuild split for comparability)"
+            print(f"  VAL loss={vl:.3f} ({src}, {args.val_batches} fixed batches)", flush=True)
+
+    save(args.steps)
+    print("done. saved", args.ckpt)
+    print("final: " + sample_preview(raw_model, tok, n=100).replace("\n", " ")[:300])
+
+
+if __name__ == "__main__":
+    main()

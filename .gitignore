@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Editors / IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Machine-local large artifacts (reproducible via src/procai/data.py + cachev.py)
+data/*.txt
+data/*.npy
+data/*.sha1set
+checkpoints/*.pt
+!checkpoints/.gitkeep
+logs/*.log
+!logs/.gitkeep
+
+# Secrets (never commit tokens)
+.env
+*.token
+huggingface_token*
+
+# OS
+.DS_Store
+Thumbs.db

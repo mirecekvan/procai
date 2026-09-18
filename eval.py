@@ -1,0 +1,88 @@
+"""Honest eval: validation loss on a held-out tail + generation speed.
+Usage: .venv/bin/python eval.py [--ckpt checkpoints/procai_torch.pt] [--batches 50]
+
+Val set = frozen val split (see procai.cachev) when present, else last 512k
+tokens of the cache with a fixed seed -> comparable across ckpts.
+Caveat (legacy mode only): training samples uniformly incl. the tail region,
+so it is slightly contaminated. Still valid for relative tracking.
+"""
+import argparse
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
+
+import numpy as onp
+import torch
+import torch.nn.functional as F
+
+VAL_TOKENS = 512 * 1024
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt", default="checkpoints/procai_torch.pt")
+    ap.add_argument("--tok_path", default="checkpoints/bpe_tokenizer.json",
+                    help="tokenizer for GEN speed test (must match ckpt vocab)")
+    ap.add_argument("--cache", default="data/fineweb_ids_bpe8000_s4_80M.npy")
+    ap.add_argument("--batches", type=int, default=50)
+    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--seqlen", type=int, default=128)
+    ap.add_argument("--threads", type=int, default=None)
+    args = ap.parse_args()
+
+    nproc = os.cpu_count() or 16
+    torch.set_num_threads(args.threads or nproc)
+    torch.set_num_interop_threads(1)
+
+    from procai.bpe import BPETokenizer
+    from procai.cachev import has_split, split_paths
+    from procai.torch_model import ProcLM
+
+    ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+    vocab, d, layers = ck["cfg"]
+    model = ProcLM(vocab, d=d, layers=layers)
+    model.load_state_dict(ck["sd"])
+    model.eval()
+    print(f"ckpt step={ck.get('step')}, cfg={ck['cfg']}, params={model.n_params()/1e6:.1f}M")
+
+    acache = args.cache
+    if acache.endswith(".npy") and has_split(acache[:-4]):
+        _, va_p, _ = split_paths(acache[:-4])
+        print(f"frozen split detected: VAL from {va_p} (train contamination-free)")
+        acache = va_p
+    ids = onp.load(acache)
+    val = ids[len(ids) - VAL_TOKENS:]
+    print(f"cache tokens={len(ids)}, val tokens={len(val)}")
+    rng = onp.random.default_rng(1234)  # fixed -> same batches every run
+    N = len(val)
+    tot, n = 0.0, 0
+    t0 = time.time()
+    with torch.no_grad():
+        for _ in range(args.batches):
+            starts = rng.integers(0, N - args.seqlen - 1, size=args.batch)
+            b = torch.tensor(onp.stack([val[s:s + args.seqlen] for s in starts]), dtype=torch.long)
+            logits = model(b[:, :-1])
+            loss = F.cross_entropy(logits.reshape(-1, vocab), b[:, 1:].reshape(-1))
+            tot += loss.item() * args.batch
+            n += args.batch
+    dt = time.time() - t0
+    vl = tot / n
+    print(f"VAL loss={vl:.3f} ppl={onp.exp(vl):.1f} ({args.batches} batches, {dt:.0f}s)")
+
+    # generation speed
+    tok = BPETokenizer.load(args.tok_path)
+    out = tok.encode("The history of science shows that ")
+    t0 = time.time()
+    with torch.no_grad():
+        for _ in range(50):
+            w = torch.tensor([out[-128:]], dtype=torch.long)
+            logits = model(w)[0, -1]
+            out.append(int(torch.argmax(logits)))
+    dt = time.time() - t0
+    print(f"GEN {50/dt:.0f} tok/s (greedy, ctx<=128)")
+
+
+if __name__ == "__main__":
+    main()

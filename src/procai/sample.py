@@ -1,0 +1,60 @@
+"""Shared sampling helpers (torch): top-k + top-p (nucleus) + repetition penalty."""
+import numpy as onp
+import torch
+
+
+def sample_next(logits_1d, temp=0.8, top_k=40, top_p=0.0, rep_penalty=1.0, seen=None):
+    """logits_1d: [V] torch tensor. Returns int token id."""
+    l = logits_1d.float() / max(temp, 1e-6)
+    if rep_penalty != 1.0 and seen:
+        for t in set(seen):
+            if 0 <= t < l.numel():
+                l[t] = l[t] / rep_penalty if l[t] > 0 else l[t] * rep_penalty
+    if top_k and top_k < l.numel():
+        v, ix = torch.topk(l, top_k)
+        m = torch.full_like(l, float("-inf"))
+        m[ix] = v
+        l = m
+    if top_p and 0.0 < top_p < 1.0:
+        sv, six = torch.sort(l, descending=True)
+        cp = torch.cumsum(torch.softmax(sv, -1), -1)
+        cut = (cp > top_p).nonzero()
+        if cut.numel():
+            k = int(cut[0]) + 1
+            m = torch.full_like(l, float("-inf"))
+            m[six[:k]] = l[six[:k]]
+            l = m
+    p = torch.softmax(l, -1).numpy()
+    return int(onp.random.choice(len(p), p=p))
+
+
+@torch.no_grad()
+def generate(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
+             rep_penalty=1.0, ctx=512):
+    ids = tok.encode(prompt)
+    out = list(ids)
+    model.eval()
+    for _ in range(n):
+        w = torch.tensor([out[-ctx:]], dtype=torch.long)
+        logits = model(w)[0, -1]
+        out.append(sample_next(logits, temp, top_k, top_p, rep_penalty, out[-ctx:]))
+    return tok.decode(out)
+
+
+@torch.no_grad()
+def generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
+                      rep_penalty=1.0, ctx=512):
+    """Same math as generate(), but O(1) per token: hidden states are carried,
+    nothing is re-fed. Requires model.forward_step (ProcLM/ProcLMv2).
+    Bit-exact vs generate() up to float assoc (verified ~1e-7 on blocks)."""
+    ids = tok.encode(prompt)
+    out = list(ids)
+    model.eval()
+    states, logits = None, None
+    for t in ids:
+        logits, states = model.forward_step(torch.tensor([t], dtype=torch.long), states)
+    for _ in range(n):
+        out.append(sample_next(logits[0], temp, top_k, top_p, rep_penalty, out[-ctx:]))
+        logits, states = model.forward_step(
+            torch.tensor([out[-1]], dtype=torch.long), states)
+    return tok.decode(out)

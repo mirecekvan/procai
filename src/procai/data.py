@@ -1,0 +1,197 @@
+"""Data: FineWeb-Edu HQ + top-tier mix (DCLM / Nemotron-CC / Cosmopedia)."""
+import hashlib
+import os
+
+FINEWEB_EDU = "HuggingFaceFW/fineweb-edu"
+
+
+def _doc_hash(text):
+    """Stable content hash (Python hash() is salted per-process -> useless
+    for dedup across append-mode collection runs)."""
+    return hashlib.sha1(text.encode("utf-8", "ignore")).hexdigest()
+
+
+def _load_seen(path):
+    """Hashes collected in previous runs (sidecar file) -> dedup survives restarts."""
+    seen = set()
+    sp = path + ".sha1set"
+    if os.path.exists(sp):
+        with open(sp) as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    seen.add(line)
+        print(f"  loaded {len(seen)} known hashes from {sp}", flush=True)
+    return seen
+
+
+def ensure_fineweb_edu(path="data/fineweb_edu.txt", target_mb=30, min_score=3,
+                       min_len=800):
+    """Stream FineWeb-Edu (modern, educationally filtered web English).
+
+    Keeps only docs with quality score >= min_score until target_mb
+    of text is collected. Skips download if file already exists.
+    Quality filters: min length, whitespace normalization, exact-dedup
+    (hash of normalized text). Needs: pip install datasets
+    """
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if os.path.exists(path) and os.path.getsize(path) > target_mb * 1e6 * 0.9:
+        return path
+    from datasets import load_dataset
+    ds = load_dataset(FINEWEB_EDU, split="train", streaming=True)
+    kept, total, size = 0, 0, 0
+    target = int(target_mb * 1e6)
+    # append mode: previous run may have collected part with same filters
+    mode = "a" if os.path.exists(path) else "w"
+    seen = _load_seen(path)
+    with open(path, mode) as f, open(path + ".sha1set", mode) as hf:
+        for doc in ds:
+            total += 1
+            score = doc.get("int_score", doc.get("score", min_score))
+            try:
+                ok = float(score) >= min_score
+            except (TypeError, ValueError):
+                ok = True
+            if not ok:
+                continue
+            text = (doc.get("text") or "").strip()
+            if len(text) < min_len:  # skip stubs / navbars / thin pages
+                continue
+            text = " ".join(text.split())  # collapse boilerplate whitespace
+            if len(text) < min_len:
+                continue
+            h = _doc_hash(text)
+            if h in seen:  # exact dedup (incl. previous runs)
+                continue
+            seen.add(h)
+            hf.write(h + "\n")
+            f.write(text + "\n\n")
+            size += len(text) + 2
+            kept += 1
+            if kept % 500 == 0:
+                print(f"  kept {kept}/{total} docs, {size/1e6:.1f}/{target_mb} MB", flush=True)
+            if size >= target:
+                break
+    print(f"FineWeb-Edu -> {path}: {kept}/{total} docs, {size/1e6:.1f} MB")
+    return path
+
+
+def ensure_best_dataset(path="data/fineweb_edu_hq.txt", target_mb=80, min_score=4):
+    """Best single-source CPU-LM dataset: FineWeb-Edu, strict filters.
+
+    min_score=4 keeps only top educational value docs, min_len=800 drops
+    stubs, dedup drops copies. 80 MB ~ 20M BPE tokens, plenty for 35M model.
+    NOTE: per HF FinePhrase ablation, DCLM and Nemotron synthetic rank above
+    FineWeb-Edu-HQ. For the best mix see ensure_mix_dataset() below.
+    """
+    return ensure_fineweb_edu(path, target_mb=target_mb, min_score=min_score)
+
+
+def _doc_text(doc):
+    """First long string field (datasets use different schemas: text/content/...)."""
+    t = doc.get("text")
+    if isinstance(t, str) and len(t) > 200:
+        return t
+    for v in doc.values():
+        if isinstance(v, str) and len(v) > 200:
+            return v
+    return ""
+
+
+def ensure_mix_dataset(path="data/mix_best.txt", target_mb=100, parts=None):
+    """Best-quality mix (FinePhrase ranking): DCLM + Cosmopedia configs +
+    a slice of FineWeb-Edu HQ (keeps some in-distribution text so a switch
+    mid-training doesn't spike). Streaming, round-robin, shared quality
+    filters: min_len=800, whitespace collapse, exact dedup.
+    parts: ((hf_id, config, cap_mb), ...) - caps may exceed target_mb; the
+    first sources to deliver win, dead streams are simply skipped.
+    (Nemotron-CC omitted: gated on the Hub. DCLM ranks #1 anyway.)
+    Extended part form: (hf_id, config, cap_mb, (field, value)) keeps only
+    docs with doc[field] == value (e.g. ('language', 'python')).
+    config may be a dict -> passed as **kw (e.g. {'data_dir': ...}).
+    Needs: pip install datasets.
+    """
+    if parts is None:
+        parts = (("mlfoundations/dclm-baseline-1.0", None, 50),
+                 ("HuggingFaceTB/cosmopedia", "stories", 12),
+                 ("HuggingFaceTB/cosmopedia", "web_samples_v2", 10),
+                 ("HuggingFaceTB/cosmopedia", "khanacademy", 6),
+                 ("HuggingFaceTB/cosmopedia", "openstax", 6),
+                 ("HuggingFaceTB/cosmopedia", "stanford", 6),
+                 ("HuggingFaceTB/cosmopedia", "wikihow", 5),
+                 ("HuggingFaceTB/cosmopedia", "auto_math_text", 5),
+                 ("HuggingFaceFW/fineweb-edu", None, 15))
+    from datasets import load_dataset
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    have = os.path.getsize(path) if os.path.exists(path) else 0
+    if have > target_mb * 1e6 * 0.9:
+        return path
+    streams = []
+    conds = []
+    for part in parts:
+        hf_id, cfg = part[0], part[1]
+        conds.append(part[3] if len(part) > 3 else None)
+        try:
+            if cfg is None:
+                kw = {}
+            elif isinstance(cfg, dict):
+                kw = cfg
+            else:
+                kw = {"name": cfg}
+            ds = load_dataset(hf_id, split="train", streaming=True, **kw)
+            streams.append(iter(ds))
+            print(f"  stream OK: {hf_id} [{cfg}]", flush=True)
+        except Exception as e:
+            print(f"  stream SKIP {hf_id} [{cfg}]: {str(e)[:120]}", flush=True)
+            streams.append(None)
+    target = int(target_mb * 1e6)
+    caps = [int(part[2] * 1e6) for part in parts]
+    got = [0] * len(parts)
+    seen = _load_seen(path)
+    kept, total = 0, 0
+    fw_min = 4  # score filter applies to the fineweb-edu part only
+    with open(path, "a" if have else "w") as f, open(path + ".sha1set", "a") as hf:
+        while sum(got) + have < target:
+            progressed = False
+            for pi, it in enumerate(streams):
+                if sum(got) + have >= target:
+                    break
+                if it is None or got[pi] >= caps[pi]:
+                    continue
+                try:
+                    doc = next(it)
+                except StopIteration:
+                    streams[pi] = None
+                    continue
+                except Exception:
+                    continue
+                progressed = True
+                total += 1
+                cond = conds[pi]
+                if cond is not None and doc.get(cond[0]) != cond[1]:
+                    continue
+                if "fineweb-edu" in parts[pi][0]:
+                    try:
+                        if float(doc.get("int_score", doc.get("score", fw_min))) < fw_min:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                text = " ".join(_doc_text(doc).strip().split())
+                if len(text) < 800:
+                    continue
+                h = _doc_hash(text)
+                if h in seen:
+                    continue
+                seen.add(h)
+                hf.write(h + "\n")
+                f.write(text + "\n\n")
+                got[pi] += len(text) + 2
+                kept += 1
+                if kept % 500 == 0:
+                    print(f"  kept {kept} docs, {(sum(got)+have)/1e6:.1f}/{target_mb} MB {got}",
+                          flush=True)
+            if not progressed:
+                print("  all streams exhausted/capped, stopping early", flush=True)
+                break
+    print(f"MIX -> {path}: {kept}/{total} docs, {(sum(got)+have)/1e6:.1f} MB per-part {got}")
+    return path
