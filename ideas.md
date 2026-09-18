@@ -14,7 +14,8 @@ reachable in ~2 weeks on CPU. Otherwise it is poetry, not invention.
    confident errors vs. abstentions on the 53-task benchmark. Status: queued.
 3. **Graph hippocampus** - Czech knowledge/relation graph as fast exact memory
    next to the PGLR cortex. Weakness: facts in parameters are expensive and
-   hallucinate. Metric: fact score + query latency. Status: collecting cs corpora.
+   hallucinate. Metric: fact score + query latency. Status: proposal
+   (cs corpus not yet collected).
 4. **Sleep loop** - wake (collect episodes) then sleep (replay + distill + prune).
    Weakness: training and use are separate phases. Metric: model size down,
    score steady. Status: proposal.
@@ -32,13 +33,15 @@ reachable in ~2 weeks on CPU. Otherwise it is poetry, not invention.
    Weakness: the unit is dumb, all the work is in the wiring. Metric: VAL +
    reasoning at equal parameter count. Status: proposal.
 8. **Extremely fast training (no distillation, no shortcuts)** - every step
-   must teach MORE: (a) multi-token prediction - predict 2-4 next tokens at
-   once (denser signal per token); (b) surprise filter - backprop only on
-   tokens that surprise the model, skip the boring ones; (c) smarter optimizer -
-   Muon on, Sophia prototype (curvature-aware, relatively cheap on CPU);
-   (d) fast weights - learning on two timescales (links to 1).
-   Weakness: every step teaches too little. Metric: VAL/hour. Status: profile
-   first, then (a)+(b).
+   must teach MORE: (a) multi-token prediction - PARKED (two pilots negative:
+   tied -0.36, split -0.15 VAL; interference confirmed, code kept behind flag);
+   (b) surprise filter - backprop only on tokens that surprise the model -
+   QUEUED NEXT; (c) optimizers: Muon implemented + 9.3x NS fix, awaiting
+   validation run; Lion + SophiaH-lite implemented, pigmy pilot negative
+   (AdamW 5.90 vs Lion 6.60 vs Sophia 7.59) - parked unless LR sweep overturns;
+   foreach-AdamW measured dead (0.2% of step); (d) fast weights - links to 1.
+   Weakness: every step teaches too little. Metric: VAL/hour. Profile done:
+   matmuls at hardware ceiling, OOM (not tok/s) is the binding constraint.
 9. **A completely new training loop (instead of backprop)** - backprop eats
    memory (stores all activations); forward-only methods use O(1) memory,
    which means 10x bigger batches on the same laptop. Candidates:
