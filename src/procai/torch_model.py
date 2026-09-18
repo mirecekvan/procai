@@ -31,6 +31,8 @@ def scan_recurrence(f, i, z):
     """
     A = f
     Bc = i * z
+    if _HAS_ASSOC and A.is_cuda:
+        return _assoc_scan(_scan_combine, (A, Bc), dim=1)[1]
     T = f.shape[1]
     s = 1
     while s < T:
@@ -149,6 +151,36 @@ def _rope_apply(x, cos, sin):
     return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1)
 
 
+try:
+    from torch.nn.attention.flex_attention import flex_attention as _flex_attn
+    from torch.nn.attention.flex_attention import create_block_mask as _block_mask
+
+    _HAS_FLEX = True
+except Exception:
+    _flex_attn = None
+    _block_mask = None
+    _HAS_FLEX = False
+
+try:
+    from torch._higher_order_ops import associative_scan as _assoc_scan
+
+    # NOTE: eager autograd through associative_scan allocates ~10GB in
+    # backward (verified) - only safe under inductor, which fuses it.
+    # The plain loop below compiles equally well, so assoc stays OFF until
+    # a compiled-backward memory win is proven. See round-1 review.
+    _HAS_ASSOC = False
+except Exception:
+    _assoc_scan = None
+    _HAS_ASSOC = False
+
+
+def _scan_combine(a, b):
+    """Hillis-Steele combine for (A, Bc) pairs: exact same math as the loop."""
+    Aa, Ba = a
+    Ab, Bb = b
+    return (Ab * Aa, Ab * Ba + Bb)
+
+
 class SlidingWindowAttn(nn.Module):
     """Causal sliding-window self-attention (hybrid recall layer for PGLR).
 
@@ -173,10 +205,19 @@ class SlidingWindowAttn(nn.Module):
         q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
         cos, sin = _rope_table(self.dh, T, x.device, q.dtype)
         q, k = _rope_apply(q, cos, sin), _rope_apply(k, cos, sin)
-        i = torch.arange(T, device=x.device)
-        mask = (i.view(1, 1, T, 1) >= i.view(1, 1, 1, T)) & \
-               (i.view(1, 1, T, 1) - i.view(1, 1, 1, T) < self.window)
-        y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        if _HAS_FLEX and x.is_cuda:
+            win = self.window
+
+            def _win_mask(b, h, q_idx, kv_idx):
+                return (q_idx >= kv_idx) & (q_idx - kv_idx < win)
+
+            bm = _block_mask(_win_mask, B, self.heads, T, T, device=x.device)
+            y = _flex_attn(q, k, v, block_mask=bm)
+        else:
+            i = torch.arange(T, device=x.device)
+            mask = (i.view(1, 1, T, 1) >= i.view(1, 1, 1, T)) & \
+                   (i.view(1, 1, T, 1) - i.view(1, 1, 1, T) < self.window)
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         return self.Wo(y.transpose(1, 2).reshape(B, T, D))
 
     def forward_step(self, x, st):

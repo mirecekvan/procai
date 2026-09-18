@@ -134,19 +134,19 @@ def main():
     ap.add_argument("--accum", type=int, default=1,
                     help="gradient accumulation over batch splits (OOM guard: same "
                          "effective batch with N x less peak activation memory).")
-    ap.add_argument("--ce_chunks", type=int, default=1,
+    ap.add_argument("--ce_chunks", type=int, default=8,
                     help="split unembedding+CE over T chunks (less peak RAM at big "
-                         "vocab; 1 = off).")
+                         "vocab; higher = less peak, same math).")
     ap.add_argument("--ckpt_blocks", action="store_true",
                     help="activation checkpointing per block: recompute (not store) "
                          "activations in backward. ~+20%% step time for much less "
                          "peak activation memory. OOM guard, default off.")
     ap.add_argument("--ckpt", default="checkpoints/procai_torch.pt")
     ap.add_argument("--resume", action="store_true", help="continue from ckpt step")
-    ap.add_argument("--save_every", type=int, default=100)
-    ap.add_argument("--val_every", type=int, default=500,
-                    help="honest val loss every N steps (20 fixed batches, ~7s)")
-    ap.add_argument("--val_batches", type=int, default=20)
+    ap.add_argument("--save_every", type=int, default=250)
+    ap.add_argument("--val_every", type=int, default=1000,
+                    help="honest val loss every N steps (fixed batches, async cost)")
+    ap.add_argument("--val_batches", type=int, default=12)
     ap.add_argument("--threads", type=int, default=None,
                     help="torch CPU threads (default: nproc-4 on CPU; 8 on CUDA for "
                          "data-side ops)")
@@ -166,6 +166,9 @@ def main():
     if args.device == "cuda":
         torch.set_num_threads(args.threads or 8)
         args.bf16 = True  # Ampere+ bf16 tensor cores: free speed, no quality loss
+        torch.set_float32_matmul_precision("high")  # TF32 for fp32 GEMMs (Muon NS)
+        torch.backends.cudnn.benchmark = True  # fixed shapes: autotune depthwise conv
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
         print(f"CUDA: {torch.cuda.get_device_name(0)} "
               f"(cc {torch.cuda.get_device_capability(0)}), bf16 auto-ON")
     else:
@@ -267,7 +270,10 @@ def main():
         # NOTE: inductor specializes on shapes -> warm up with the exact train
         # shape, under the same autocast the steps use (else it recompiles).
         # Preview/val deliberately run on raw_model (varying shapes).
-        model = torch.compile(raw_model)
+        if args.device == "cuda":
+            model = torch.compile(raw_model, mode="max-autotune")
+        else:
+            model = torch.compile(raw_model)
         with torch.autocast(dev_type, dtype=torch.bfloat16, enabled=args.bf16):
             _d = torch.zeros(args.batch, args.seqlen - 1, dtype=torch.long, device=device)
             with torch.no_grad():
@@ -341,15 +347,41 @@ def main():
     rng = onp.random.default_rng(start)
     print(f"train batches rng seed={start} (N={N} tokens)")
 
+    import threading
+    _save_thread = [None]
+
     def save(step):
         cfg = (tok.vocab_size, args.d, args.layers,
                {"hybrid": args.hybrid, "attn_at": attn_at, "heads": args.heads,
                 "window": args.window, "tie": args.tie})
-        torch.save({"sd": raw_model.state_dict(),
-                    "opt": opts[-1][1].state_dict(),
-                    "muon": opts[0][1].state_dict() if args.optim == "muon" else None,
-                    "optim": args.optim,
-                    "cfg": cfg, "step": step}, args.ckpt)
+        def _cpu_copy(obj):
+            if torch.is_tensor(obj):
+                return obj.detach().to("cpu", non_blocking=True).clone()
+            if isinstance(obj, dict):
+                return {k: _cpu_copy(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [_cpu_copy(v) for v in obj]
+            return obj
+
+        payload = {"sd": {k: v.detach().to("cpu", non_blocking=True)
+                          for k, v in raw_model.state_dict().items()},
+                   "opt": _cpu_copy(opts[-1][1].state_dict()),
+                   "muon": _cpu_copy(opts[0][1].state_dict()) if args.optim == "muon" else None,
+                   "optim": args.optim,
+                   "cfg": cfg, "step": step}
+        prev = _save_thread[0]
+        if prev is not None:
+            prev.join()  # never overlap two writers; tmp+replace keeps ckpt valid
+        if args.device == "cuda":
+            torch.cuda.synchronize()
+        tmp = args.ckpt + ".tmp"
+
+        def _write():
+            torch.save(payload, tmp)
+            os.replace(tmp, args.ckpt)
+
+        _save_thread[0] = threading.Thread(target=_write, daemon=True)
+        _save_thread[0].start()
 
     def set_lrs(step):
         ramp = min(1.0, step / max(1, args.warmup))
@@ -421,8 +453,11 @@ def main():
     for step in range(start, args.steps + 1):
         set_lrs(step)
         starts = rng.integers(0, N - args.seqlen - 1, size=args.batch)
-        b = torch.tensor(onp.stack([ids[s:s + args.seqlen] for s in starts]), dtype=torch.long,
-                         device=device)
+        b = torch.tensor(onp.stack([ids[s:s + args.seqlen] for s in starts]), dtype=torch.long)
+        if args.device == "cuda":
+            b = b.pin_memory().to(device, non_blocking=True)
+        else:
+            b = b.to(device)
         zero_grads()
         loss = 0.0
         micros = list(b.split((args.batch + accum - 1) // accum))
@@ -452,6 +487,8 @@ def main():
             print(f"  VAL loss={vl:.3f} ({src}, {args.val_batches} fixed batches)", flush=True)
 
     save(args.steps)
+    if _save_thread[0] is not None:
+        _save_thread[0].join()  # never exit with a write in flight
     print("done. saved", args.ckpt)
     print("final: " + sample_preview(raw_model, tok, n=100).replace("\n", " ")[:300])
 
