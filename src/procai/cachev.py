@@ -61,15 +61,68 @@ def iter_docs(path, chunk_mb=64):
         yield d
 
 
+def _tok_worker(args):
+    """Worker: tokenize line range [a, b) of temp jsonl -> part npy files."""
+    import os as _os
+    _os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    from procai.bpe import BPETokenizer
+    (path, tok_path, a, b, side, tmpdir, idx, sep) = args
+    tok = BPETokenizer.load(tok_path)
+    parts, n_toks, n_docs = [], 0, 0
+    buf, n_chars = [], 0
+    with open(path) as f:
+        for ln, line in enumerate(f):
+            if ln < a:
+                continue
+            if ln >= b:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            d = json.loads(line)["text"]
+            buf.append(d)
+            n_chars += len(d)
+            if n_chars >= 4_000_000:
+                ids = []
+                for dd in buf:
+                    ids.extend(tok.encode(dd))
+                    ids.extend(sep)
+                parts.append(onp.array(ids, dtype=onp.int32))
+                n_toks += len(parts[-1])
+                n_docs += len(buf)
+                buf, n_chars = [], 0
+    if buf:
+        ids = []
+        for dd in buf:
+            ids.extend(tok.encode(dd))
+            ids.extend(sep)
+        parts.append(onp.array(ids, dtype=onp.int32))
+        n_toks += len(parts[-1])
+        n_docs += len(buf)
+    out = os.path.join(tmpdir, f"part_{idx}_{side}.npy")
+    if parts:
+        onp.save(out, onp.concatenate(parts))
+    else:
+        onp.save(out, onp.zeros(0, dtype=onp.int32))
+    return (side, idx, out, n_toks, n_docs)
+
+
 def build_split_cache(txt_path, tok, out_prefix, val_pct=2, batch_toks=1_000_000,
-                      max_tokens=None):
+                      max_tokens=None, workers=None, tok_path=None):
     """Tokenize docs into frozen train/val npy files. Returns manifest.
 
     Streaming + int32 throughout (no full-text or int64 peaks). max_tokens
     caps total output via deterministic hash sampling (two passes: count,
     then encode) - for corpora bigger than RAM or training budget.
+    workers: parallel tokenizer processes (default: all but 2 cores).
+    Output is bit-identical regardless of worker count (ordered chunks).
     """
+    import multiprocessing as mp
     os.makedirs(os.path.dirname(out_prefix) or ".", exist_ok=True)
+    if workers is None:
+        workers = max(1, (os.cpu_count() or 4) - 2)
+    if tok_path is None:
+        tok_path = getattr(tok, "_save_path", None)
     t0 = time.time()
     keep_prob = 1.0
     if max_tokens:
@@ -82,74 +135,102 @@ def build_split_cache(txt_path, tok, out_prefix, val_pct=2, batch_toks=1_000_000
         print(f"split-cache: {n_docs} docs, {n_chars/1e6:.0f} MB chars, "
               f"sampling {keep_prob*100:.1f}% for ~{max_tokens/1e6:.0f}M toks",
               flush=True)
-    sep = list(tok.encode(SEP_TEXT))
-    train_parts, val_parts = [], []
-    buf_t, buf_v, n_t, n_v = [], [], 0, 0
-    n_tok_t, n_tok_v, n_doc_t, n_doc_v, n_skip = 0, 0, 0, 0, 0
-
-    def flush(buf, parts):
-        ids = []
-        for d in buf:
-            ids.extend(tok.encode(d))
-            ids.extend(sep)
-        parts.append(onp.array(ids, dtype=onp.int32))
-        return len(parts[-1])
-
-    for d in iter_docs(txt_path):
-        d = d.strip()
-        if not d:
-            n_skip += 1
-            continue
-        if max_tokens and keep_prob < 1.0:
-            h = hashlib.sha1(d.encode("utf-8", "ignore")).digest()
-            if (int.from_bytes(h[2:4], "big") % 10000) >= keep_prob * 10000:
+    tmpdir = out_prefix + "_parts"
+    os.makedirs(tmpdir, exist_ok=True)
+    train_tmp = os.path.join(tmpdir, "train_docs.jsonl")
+    val_tmp = os.path.join(tmpdir, "val_docs.jsonl")
+    n_doc_t, n_doc_v, n_skip = 0, 0, 0
+    with open(train_tmp, "w") as ft, open(val_tmp, "w") as fv:
+        for d in iter_docs(txt_path):
+            d = d.strip()
+            if not d:
                 n_skip += 1
                 continue
-        if is_val_doc(d, val_pct):
-            buf_v.append(d)
-            n_v += len(d)
-            n_doc_v += 1
-            if n_v >= batch_toks * 4:
-                n_tok_v += flush(buf_v, val_parts)
-                buf_v, n_v = [], 0
+            if max_tokens and keep_prob < 1.0:
+                h = hashlib.sha1(d.encode("utf-8", "ignore")).digest()
+                if (int.from_bytes(h[2:4], "big") % 10000) >= keep_prob * 10000:
+                    n_skip += 1
+                    continue
+            line = json.dumps({"text": d}) + "\n"
+            if is_val_doc(d, val_pct):
+                fv.write(line)
+                n_doc_v += 1
+            else:
+                ft.write(line)
+                n_doc_t += 1
+    print(f"split-cache: assigned train={n_doc_t} val={n_doc_v} skipped={n_skip} "
+          f"({time.time()-t0:.0f}s), tokenizing on {workers} workers...", flush=True)
+    if tok_path is None:
+        raise ValueError("parallel build needs tok_path (tokenizer file)")
+    check_tok = tok if not isinstance(tok, str) else None
+    sep = list((check_tok or __import__("procai.bpe", fromlist=["BPETokenizer"])
+                .BPETokenizer.load(tok_path)).encode(SEP_TEXT))
+    jobs = []
+    for side, path in (("train", train_tmp), ("val", val_tmp)):
+        with open(path) as f:
+            n_lines = sum(1 for _ in f)
+        if n_lines == 0:
+            continue
+        chunk = (n_lines + workers - 1) // workers
+        for idx in range(workers):
+            a, b = idx * chunk, min(n_lines, (idx + 1) * chunk)
+            if a >= b:
+                continue
+            jobs.append((path, tok_path, a, b, side, tmpdir, idx, sep))
+    ctx = mp.get_context("spawn")
+    counts = {}
+    with ctx.Pool(workers) as pool:
+        for side, idx, out, n_toks, n_docs in pool.imap_unordered(_tok_worker, jobs):
+            counts[(side, idx)] = (out, n_toks, n_docs)
+            print(f"  worker {side}/{idx}: {n_toks} toks", flush=True)
+    n_tok_t = n_tok_v = 0
+    for side, out_npy in (("train", out_prefix + "_train.npy"),
+                          ("val", out_prefix + "_val.npy")):
+        idxs = sorted(i for (s, i) in counts if s == side)
+        arrs = [onp.load(counts[(side, i)][0]) for i in idxs]
+        full = onp.concatenate(arrs) if arrs else onp.zeros(0, dtype=onp.int32)
+        onp.save(out_npy, full)
+        if side == "train":
+            n_tok_t = len(full)
         else:
-            buf_t.append(d)
-            n_t += len(d)
-            n_doc_t += 1
-            if n_t >= batch_toks * 4:
-                n_tok_t += flush(buf_t, train_parts)
-                buf_t, n_t = [], 0
-    if buf_t:
-        n_tok_t += flush(buf_t, train_parts)
-    if buf_v:
-        n_tok_v += flush(buf_v, val_parts)
-
-    train = onp.concatenate(train_parts).astype(onp.int32)
-    val = onp.concatenate(val_parts).astype(onp.int32)
-    del train_parts, val_parts
-    onp.save(out_prefix + "_train.npy", train)
-    onp.save(out_prefix + "_val.npy", val)
+            n_tok_v = len(full)
+        del arrs, full
+    for (s, i), (out, _, _) in counts.items():
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+    try:
+        os.remove(train_tmp)
+        os.remove(val_tmp)
+        os.rmdir(tmpdir)
+    except OSError:
+        pass
     manifest = {
         "txt": os.path.abspath(txt_path),
         "val_pct": val_pct,
         "boundary": SEP_TEXT,
         "docs_train": n_doc_t,
         "docs_val": n_doc_v,
-        "tokens_train": int(len(train)),
-        "tokens_val": int(len(val)),
+        "tokens_train": int(n_tok_t),
+        "tokens_val": int(n_tok_v),
         "dtype": "int32",
         "max_tokens": max_tokens,
+        "workers": workers,
         "created": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     with open(out_prefix + "_manifest.json", "w") as f:
         json.dump(manifest, f, indent=1)
-    del train, val
     print(f"split-cache done in {time.time()-t0:.0f}s: "
-          f"train={n_tok_t} toks/{n_doc_t} docs, val={n_tok_v} toks/{n_doc_v} docs "
-          f"(skipped: {n_skip})", flush=True)
+          f"train={n_tok_t} toks/{n_doc_t} docs, val={n_tok_v} toks/{n_doc_v} docs",
+          flush=True)
     return manifest
+    """Tokenize docs into frozen train/val npy files. Returns manifest.
 
-
+    Streaming + int32 throughout (no full-text or int64 peaks). max_tokens
+    caps total output via deterministic hash sampling (two passes: count,
+    then encode) - for corpora bigger than RAM or training budget.
+    """
 def split_paths(cache_prefix):
     """Trio paths for a prefix; all must exist to count as a frozen split."""
     return (cache_prefix + "_train.npy",
