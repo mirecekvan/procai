@@ -114,6 +114,9 @@ def main():
     ap.add_argument("--mtp", type=int, default=0,
                     help="extra future-token heads sharing one unembedding (0 = off). "
                          "Loss = CE(t+1) + 0.5*CE(t+2) + ... denser signal per token.")
+    ap.add_argument("--mtp_style", default="split", choices=["tied", "split"],
+                    help="tied: zero new params (interference risk). split: per-head "
+                         "Linear adapter + shared unembedding (own capacity, cheap).")
     ap.add_argument("--ckpt", default="checkpoints/procai_torch.pt")
     ap.add_argument("--resume", action="store_true", help="continue from ckpt step")
     ap.add_argument("--save_every", type=int, default=100)
@@ -212,6 +215,10 @@ def main():
     else:
         model = ProcLM(tok.vocab_size, d=args.d, layers=args.layers, tie=args.tie)
     print(f"params: {model.n_params()/1e6:.1f}M")
+    if args.mtp:
+        model.init_mtp(args.mtp, args.mtp_style)
+        print(f"MTP: {args.mtp} extra heads ({args.mtp_style}), "
+              f"params: {model.n_params()/1e6:.1f}M")
     raw_model = model  # state_dict always via raw (compile adds _orig_mod. prefix)
     if args.compile:
         print("compiling model with inductor (takes minutes, one time)...", flush=True)
