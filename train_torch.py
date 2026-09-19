@@ -113,6 +113,9 @@ def main():
     ap.add_argument("--ns_bf16", action="store_true",
                     help="Muon NS iteration in bf16 tensor cores (master stays fp32). "
                          "~2x NS speed, needs VAL-parity pilot first.")
+    ap.add_argument("--fresh_opt", action="store_true",
+                    help="keep weights+step from ckpt but start optimizer fresh "
+                         "(recovery from corrupted opt state; short re-convergence)")
     ap.add_argument("--warmup", type=int, default=200,
                     help="linear ramp over first N steps of the whole schedule (absolute, "
                          "not restarted on --resume)")
@@ -323,18 +326,21 @@ def main():
                 raw_model.load_state_dict(ck["sd"], strict=False)
                 if gap:
                     print(f"note: {len(gap)} gate biases start fresh (forget-bias upgrade)")
-                try:
-                    opts[-1][1].load_state_dict(ck["opt"])  # adam part (or full adamw)
-                    if args.optim == "muon" and ck.get("muon"):
-                        opts[0][1].load_state_dict(ck["muon"])
-                    for _, o, _ in opts:  # opt states (momentum/variance) to device
-                        for s in o.state.values():
-                            for t in s.values() if isinstance(s, dict) else [s]:
-                                if torch.is_tensor(t):
-                                    t.data = t.data.to(device)
-                    print("loaded optimizer state")
-                except Exception as e:
-                    print(f"opt state incompatible ({e}), fresh optimizer")
+                if args.fresh_opt:
+                    print("fresh optimizer (requested, weights+step kept)")
+                else:
+                    try:
+                        opts[-1][1].load_state_dict(ck["opt"])  # adam part (or full adamw)
+                        if args.optim == "muon" and ck.get("muon"):
+                            opts[0][1].load_state_dict(ck["muon"])
+                        for _, o, _ in opts:  # opt states (momentum/variance) to device
+                            for s in o.state.values():
+                                for t in s.values() if isinstance(s, dict) else [s]:
+                                    if torch.is_tensor(t):
+                                        t.data = t.data.to(device)
+                        print("loaded optimizer state")
+                    except Exception as e:
+                        print(f"opt state incompatible ({e}), fresh optimizer")
                 start = int(ck.get("step", 0)) + 1
                 print(f"resumed from step {start-1}")
             elif args.hybrid and cfg_key(ck.get("cfg", ()))[:3] == (tok.vocab_size, args.d, args.layers):
@@ -385,6 +391,8 @@ def main():
 
         def _write():
             torch.save(payload, tmp)
+            with open(tmp, "rb") as f:
+                os.fsync(f.fileno())  # crash-safe: no torn ckpt on power loss
             os.replace(tmp, args.ckpt)
 
         _save_thread[0] = threading.Thread(target=_write, daemon=True)
