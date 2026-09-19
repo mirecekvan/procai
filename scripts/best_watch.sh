@@ -19,7 +19,7 @@ while true; do
   cage=$(($(date +%s) - $(stat -c %Y "$CKPT" 2>/dev/null || echo 0)))
   if [ -n "$lastval" ] && [ "$cage" -gt 120 ] && awk "BEGIN{exit !( $lastval < $best )}"; then
     echo "$lastval" > "$BESTVAL"
-    cp "$CKPT" "$BEST"
+    cp "$CKPT" "$BEST.tmp" && mv -f "$BEST.tmp" "$BEST"  # atomic: no torn best on crash
     echo "NEWBEST val=$lastval $(date)" >> logs/night.log
   fi
 done
