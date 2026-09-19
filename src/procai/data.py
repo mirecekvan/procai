@@ -12,6 +12,118 @@ def _doc_hash(text):
     return hashlib.sha1(text.encode("utf-8", "ignore")).hexdigest()
 
 
+def ensure_swh_code(path="data/code_swh.jsonl", target_mb=2000, langs=("Python",),
+                    workers=16, min_len=800):
+    """Code from the-stack-v2 metadata + Software Heritage S3 blobs.
+
+    v2 rows carry no content (only blob_id); contents live in the public SWH
+    S3 bucket (anonymous read works, no AWS account needed). Per-file HTTPS
+    fetch in a thread pool; filters vendor/generated files (v1 cannot).
+    Output: jsonl with newlines preserved (same contract as keep_newlines).
+    Slower than v1 streaming (~hours per GB) but near-deduped + permissive.
+    """
+    import gzip
+    import json as _json
+    from concurrent.futures import ThreadPoolExecutor
+    from datasets import load_dataset
+
+    import boto3
+    from botocore import UNSIGNED
+    from botocore.config import Config
+
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    have = os.path.getsize(path) if os.path.exists(path) else 0
+    if have > target_mb * 1e6 * 0.9:
+        return path
+    s3 = boto3.client("s3", config=Config(signature_version=UNSIGNED,
+                                          max_pool_connections=workers * 2))
+
+    def fetch(row):
+        try:
+            o = s3.get_object(Bucket="softwareheritage",
+                              Key="content/" + row["blob_id"])
+            raw = o["Body"].read()
+            try:
+                raw = gzip.decompress(raw)
+            except OSError:
+                pass
+            return raw.decode(row.get("src_encoding") or "utf-8", "ignore")
+        except Exception:
+            return ""
+
+    seen = _load_seen(path)
+    kept, total, size = 0, 0, have
+    target = int(target_mb * 1e6)
+    with open(path, "a" if have else "w") as f, \
+            open(path + ".sha1set", "a") as hf, \
+            ThreadPoolExecutor(max_workers=workers) as pool:
+        for lang in langs:
+            if size >= target:
+                break
+            try:
+                ds = load_dataset("bigcode/the-stack-v2", name=lang,
+                                  split="train", streaming=True)
+                print(f"  swh stream OK: {lang}", flush=True)
+            except Exception as e:
+                print(f"  swh stream SKIP {lang}: {str(e)[:120]}", flush=True)
+                continue
+            batch, metas = [], []
+            def flush():
+                nonlocal kept, total, size
+                for text, meta in zip(pool.map(fetch, batch), metas):
+                    total += 1
+                    text = text.strip()
+                    if len(text) < min_len:
+                        continue
+                    lines = [ln.rstrip() for ln in text.split("\n")]
+                    out, blanks = [], 0
+                    for ln in lines:
+                        if ln.strip():
+                            blanks = 0
+                            out.append(ln)
+                        elif blanks < 1:
+                            blanks += 1
+                            out.append("")
+                    text = "\n".join(out).strip()
+                    if len(text) < min_len:
+                        continue
+                    h = _doc_hash(text)
+                    if h in seen:
+                        continue
+                    seen.add(h)
+                    hf.write(h + "\n")
+                    f.write(_json.dumps({"text": text}) + "\n")
+                    size += len(text) + 2
+                    kept += 1
+                    if kept % 500 == 0:
+                        print(f"  kept {kept} docs, {size/1e6:.0f}/{target_mb} MB",
+                              flush=True)
+                    if size >= target:
+                        return True
+                return False
+            for doc in ds:
+                if size >= target:
+                    break
+                if doc.get("is_vendor") or doc.get("is_generated"):
+                    continue
+                if (doc.get("length_bytes") or 0) < min_len:
+                    continue
+                batch.append(doc)
+                metas.append(None)
+                if len(batch) >= workers * 4:
+                    if flush():
+                        batch = []
+                        break
+                    batch, metas = [], []
+            if batch and size < target:
+                flush()
+    print(f"SWH -> {path}: {kept}/{total} docs, {size/1e6:.0f} MB")
+    return path
+    """Stable content hash (Python hash() is salted per-process -> useless
+    for dedup across append-mode collection runs)."""
+    return hashlib.sha1(text.encode("utf-8", "ignore")).hexdigest()
+
+
 def _load_seen(path):
     """Hashes collected in previous runs (sidecar file) -> dedup survives restarts."""
     seen = set()
