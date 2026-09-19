@@ -227,7 +227,7 @@ def main():
     val_ids = None
     val_frozen = False
     if has_split(prefix):
-        ids, val_ids, manifest = load_split(prefix)
+        ids, val_ids, manifest = load_split(prefix, mmap_train=True)
         val_frozen = True
         print(f"frozen split: train={len(ids)} val={len(val_ids)} "
               f"(docs {manifest['docs_train']}/{manifest['docs_val']}, "

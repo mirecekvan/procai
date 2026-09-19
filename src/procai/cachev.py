@@ -253,14 +253,16 @@ def has_split(cache_prefix):
     return all(os.path.exists(p) for p in split_paths(cache_prefix))
 
 
-def load_split(cache_prefix):
-    """Returns (train_ids, val_ids, manifest); raises if trio incomplete."""
+def load_split(cache_prefix, mmap_train=False):
+    """Returns (train_ids, val_ids, manifest); raises if trio incomplete.
+    mmap_train: memory-map the (huge) train array instead of loading it
+    (OOM guard: OS pages 4KB chunks on demand, RAM stays free)."""
     tr_p, va_p, ma_p = split_paths(cache_prefix)
     if not all(os.path.exists(p) for p in (tr_p, va_p, ma_p)):
         raise FileNotFoundError(f"incomplete frozen split for prefix {cache_prefix}")
     with open(ma_p) as f:
         manifest = json.load(f)
-    train = onp.load(tr_p)
+    train = onp.load(tr_p, mmap_mode="r" if mmap_train else None)
     val = onp.load(va_p)
     assert manifest["tokens_train"] == len(train), "train npy != manifest"
     assert manifest["tokens_val"] == len(val), "val npy != manifest"
