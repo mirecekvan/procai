@@ -57,3 +57,22 @@ reachable in ~2 weeks on CPU. Otherwise it is poetry, not invention.
 
 1. One bet at a time. 2. Smallest measurable experiment first. 3. A week
    without numbers means stop.
+
+## 10. Tokenizer density (new lineage only)
+Bigger BPE measured: 12k (2.87/3.79) -> 24k (3.06/3.92) -> 32k (3.15/3.97
+ch/tok code/prose). Diminishing: +10% density for +13M embedding params.
+Verdict: 12k stays; vocab scaling exhausted. Real density needs patching
+research (BLT-style entropy patches, MegaByte hierarchy) - new lineage,
+parallel track, never touches a running run.
+
+## 11. Parametric facts (the grammar-vs-facts split)
+
+Grammar is learned in 1k steps (statistics); facts need frequency (a fact
+seen 3x in 2B tokens gets ~zero gradient). Small models are always fact-poor
+vs big ones - physics, not a bug. Three levers, no arch magic required:
+(a) high-value repetition: duplicate knowledge-dense docs (textbooks) instead
+of pure dedup - frequency IS memory; (b) hippocampus/RAG: don't memorize,
+look up (ideas #3) - the architecturally honest answer; (c) entity-centric
+objectives (SpanBERT/ERNIE-style salient-span masking) as v4 research bet.
+Product goal is NOT "knows everything" (impossible at 93M) but "knows the
+core + retrieves the rest + reasons over it".
