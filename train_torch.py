@@ -100,9 +100,13 @@ def main():
     ap.add_argument("--window", type=int, default=256,
                     help="sliding-window size of hybrid attention layers")
     ap.add_argument("--lr", type=float, default=6e-4)
-    ap.add_argument("--optim", default="adamw", choices=["adamw", "muon", "lion", "sophia"],
+    ap.add_argument("--optim", default="adamw",
+                    choices=["adamw", "muon", "lion", "sophia", "muonclip",
+                             "schedulefree", "shampoo"],
                     help="muon: orthogonalized momentum for hidden linears + AdamW for E/U/norms/conv; "
-                         "lion: sign(momentum), 1 state (half memory); sophia: Hessian-lite")
+                         "lion: sign(momentum), 1 state (half memory); sophia: Hessian-lite; "
+                         "muonclip: muon + update RMS clipping; schedulefree: no LR schedule; "
+                         "shampoo: block-diagonal left preconditioning (experimental)")
     ap.add_argument("--bf16", action="store_true",
                     help="mixed precision on CPU (NOT recommended: measured 2.3x slower "
                          "without AVX512-BF16). On CUDA it is auto-enabled.")
@@ -305,8 +309,26 @@ def main():
         from procai.optim import SophiaH
         soph_opt = SophiaH(raw_model.parameters(), lr=args.lr)
         opts = [("sophia", soph_opt, args.lr)]
+    elif args.optim == "muonclip":
+        from procai.optim import MuonClip
+        from procai.muon import split_params as _split
+        mp, ap_ = _split(raw_model)
+        print(f"muonclip params: {sum(p.numel() for p in mp)/1e6:.1f}M, adam params: {sum(p.numel() for p in ap_)/1e6:.1f}M")
+        muon_opt = MuonClip(mp, lr=args.muon_lr, ns_steps=args.ns_steps)
+        adam_opt = make_adam(ap_, lr=args.lr)
+        opts = [("muonclip", muon_opt, args.muon_lr), ("adam", adam_opt, args.lr)]
+    elif args.optim == "schedulefree":
+        from procai.optim import ScheduleFreeAdamW
+        sf_opt = ScheduleFreeAdamW(raw_model.parameters(), lr=args.lr)
+        print("schedule-free: no LR schedule (WSD/cosine ignored for this opt)")
+        opts = [("sf", sf_opt, args.lr)]
+    elif args.optim == "shampoo":
+        from procai.optim import ShampooLite
+        sh_opt = ShampooLite(raw_model.parameters(), lr=args.lr)
+        opts = [("shampoo", sh_opt, args.lr)]
     else:
         opts = [("adam", make_adam(raw_model.parameters(), lr=args.lr), args.lr)]
+    is_schedulefree = args.optim == "schedulefree"
     N = len(ids)
     start = 1
     if args.resume:
@@ -400,7 +422,7 @@ def main():
 
     def set_lrs(step):
         ramp = min(1.0, step / max(1, args.warmup))
-        f = lr_factor(step, args.steps, args.schedule, args.decay_frac)
+        f = 1.0 if is_schedulefree else lr_factor(step, args.steps, args.schedule, args.decay_frac)
         for _, o, base in opts:
             for pg in o.param_groups:
                 pg["lr"] = base * f * ramp
@@ -409,9 +431,17 @@ def main():
         for _, o, _ in opts:
             o.zero_grad(set_to_none=True)
 
-    def step_opts():
-        for _, o, _ in opts:
-            o.step()
+    def prepare_opts():
+        for name, o, _ in opts:
+            if name == "sf":
+                o.prepare()
+
+    def finish_opts():
+        for name, o, _ in opts:
+            if name == "sf":
+                o.finish()
+            else:
+                o.step()
 
     if args.mtp and args.surprise_keep < 1.0:
         print("note: --surprise_keep ignored under --mtp (main-head-only design)")
@@ -473,6 +503,7 @@ def main():
             b = b.pin_memory().to(device, non_blocking=True)
         else:
             b = b.to(device)
+        prepare_opts()  # schedule-free: evaluate at y (no-op for other opts)
         zero_grads()
         loss = 0.0
         micros = list(b.split((args.batch + accum - 1) // accum))
@@ -485,7 +516,7 @@ def main():
             l.backward()
             loss = loss + l.detach()
         gnorm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
-        step_opts()
+        finish_opts()
         if step % 10 == 0 or step == 1:
             print(f"step {step}/{args.steps} loss={loss.item():.3f} gnorm={float(gnorm):.2f} lr={opts[0][1].param_groups[0]['lr']:.1e} ({time.time()-t0:.0f}s)", flush=True)
         if step % args.save_every == 0:
