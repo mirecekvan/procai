@@ -119,9 +119,6 @@ def ensure_swh_code(path="data/code_swh.jsonl", target_mb=2000, langs=("Python",
                 flush()
     print(f"SWH -> {path}: {kept}/{total} docs, {size/1e6:.0f} MB")
     return path
-    """Stable content hash (Python hash() is salted per-process -> useless
-    for dedup across append-mode collection runs)."""
-    return hashlib.sha1(text.encode("utf-8", "ignore")).hexdigest()
 
 
 def _load_seen(path):

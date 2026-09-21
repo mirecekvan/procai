@@ -70,6 +70,45 @@ def val_loss(model, ids, vocab, batch=16, seqlen=128, batches=20, tail=None,
     return tot / batches
 
 
+def opt_state_problems(state):
+    """Sanity-check a saved optimizer state_dict -> list of reasons it is
+    unusable (empty list = OK).
+
+    Why this exists: the v3 run (2026-09-21) saved AdamW state whose
+    exp_avg/exp_avg_sq CONTENTS were swapped - exp_avg_sq held signed
+    gradient momentum (~50% negative) instead of squared gradients.
+    Loading that state made sqrt(exp_avg_sq) = nan -> nan grads -> nan
+    weights within 1 step (reproduced on CPU; matches the 3x nan-at-33010
+    incidents). --fresh_opt hid the symptom; this refuses the cause.
+    """
+    if not isinstance(state, dict):
+        return ["not a dict"]
+    st = state.get("state")
+    if not isinstance(st, dict):
+        return ["no state dict"]
+    bad = []
+    for pid, s in st.items():
+        if not isinstance(s, dict):
+            bad.append(f"entry {pid} not a dict")
+            continue
+        for k, v in s.items():
+            if not torch.is_tensor(v):
+                continue
+            if not torch.isfinite(v.float()).all():
+                bad.append(f"entry {pid}.{k} non-finite")
+            elif k == "exp_avg_sq" and (v < 0).any():
+                # squared gradients are >= 0 by definition; negative means the
+                # buffer got corrupted (sqrt() of it is nan)
+                bad.append(f"entry {pid}.exp_avg_sq has negative values")
+            elif k == "step" and (float(v) < 1 or float(v) != int(float(v))):
+                bad.append(f"entry {pid}.step={float(v):g} not a positive integer")
+        if ("exp_avg" in s) ^ ("exp_avg_sq" in s):
+            bad.append(f"entry {pid} has only one of exp_avg/exp_avg_sq")
+        if len(bad) >= 5:
+            break  # enough evidence, stop walking big tensors
+    return bad
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="fineweb", choices=["fineweb", "hq", "mix"],
@@ -119,7 +158,8 @@ def main():
                          "~2x NS speed, needs VAL-parity pilot first.")
     ap.add_argument("--fresh_opt", action="store_true",
                     help="keep weights+step from ckpt but start optimizer fresh "
-                         "(recovery from corrupted opt state; short re-convergence)")
+                         "(deliberately drop momentum; resume already validates "
+                         "the saved state and falls back to fresh on its own)")
     ap.add_argument("--warmup", type=int, default=200,
                     help="linear ramp over first N steps of the whole schedule (absolute, "
                          "not restarted on --resume)")
@@ -350,19 +390,42 @@ def main():
                     print(f"note: {len(gap)} gate biases start fresh (forget-bias upgrade)")
                 if args.fresh_opt:
                     print("fresh optimizer (requested, weights+step kept)")
+                elif ck.get("optim") not in (None, args.optim):
+                    print(f"ckpt optim={ck['optim']} != --optim {args.optim}, fresh optimizer")
                 else:
-                    try:
-                        opts[-1][1].load_state_dict(ck["opt"])  # adam part (or full adamw)
-                        if args.optim == "muon" and ck.get("muon"):
-                            opts[0][1].load_state_dict(ck["muon"])
+                    # load each part on its OWN try: a corrupt adam state must
+                    # not throw away good muon/muonclip momentum (and vice
+                    # versa), and an unusable state falls back to fresh for
+                    # that part instead of poisoning training with nan
+                    loaded, skipped = [], []
+                    parts = [("opt", opts[-1][1]),
+                             ("muon", opts[0][1] if len(opts) > 1 else None)]
+                    for key, o in parts:
+                        st = ck.get(key)
+                        if o is None or not isinstance(st, dict):
+                            continue
+                        probs = opt_state_problems(st)
+                        if probs:
+                            skipped.append(key)
+                            print(f"WARN: ckpt {key} optimizer state unusable "
+                                  f"({'; '.join(probs)}) -> fresh {key}")
+                            continue
+                        try:
+                            o.load_state_dict(st)
+                            loaded.append(key)
+                        except Exception as e:
+                            skipped.append(key)
+                            print(f"{key} state incompatible ({e}), fresh {key}")
+                    if loaded:
                         for _, o, _ in opts:  # opt states (momentum/variance) to device
                             for s in o.state.values():
                                 for t in s.values() if isinstance(s, dict) else [s]:
                                     if torch.is_tensor(t):
                                         t.data = t.data.to(device)
-                        print("loaded optimizer state")
-                    except Exception as e:
-                        print(f"opt state incompatible ({e}), fresh optimizer")
+                        print(f"loaded optimizer state ({'+'.join(loaded)})"
+                              + (f", fresh: {','.join(skipped)}" if skipped else ""))
+                    else:
+                        print("no compatible opt state, fresh optimizer")
                 start = int(ck.get("step", 0)) + 1
                 print(f"resumed from step {start-1}")
             elif args.hybrid and cfg_key(ck.get("cfg", ()))[:3] == (tok.vocab_size, args.d, args.layers):
@@ -389,21 +452,48 @@ def main():
         cfg = (tok.vocab_size, args.d, args.layers,
                {"hybrid": args.hybrid, "attn_at": attn_at, "heads": args.heads,
                 "window": args.window, "tie": args.tie})
+        # D2H snapshot MUST be synchronous: with non_blocking=True the CPU
+        # read below races the DMA and tears the copy (measured: 30/30 torn on
+        # a 30MB tensor, worst case a whole buffer of stale foreign bytes).
+        # Torn optimizer state = negative exp_avg_sq / garbage step -> resume
+        # nan; torn weights = silent corruption. Sync copies cost ~ms per save.
         def _cpu_copy(obj):
             if torch.is_tensor(obj):
-                return obj.detach().to("cpu", non_blocking=True).clone()
+                return obj.detach().to("cpu").clone()
             if isinstance(obj, dict):
                 return {k: _cpu_copy(v) for k, v in obj.items()}
             if isinstance(obj, list):
                 return [_cpu_copy(v) for v in obj]
             return obj
 
-        payload = {"sd": {k: v.detach().to("cpu", non_blocking=True)
+        def _snapshot(build):
+            """Build an optimizer-state snapshot and refuse to persist a bad
+            one: retry once (tears are transient), else save None so resume
+            starts that part fresh WITH a loud message instead of loading nan."""
+            st = build()
+            if not opt_state_problems(st):
+                return st
+            st = build()
+            probs = opt_state_problems(st)
+            if probs:
+                print(f"WARN: step {step}: corrupt optimizer snapshot "
+                      f"({'; '.join(probs)}) - saving None (resume -> fresh)")
+                return None
+            return st
+
+        payload = {"sd": {k: v.detach().to("cpu")
                           for k, v in raw_model.state_dict().items()},
-                   "opt": _cpu_copy(opts[-1][1].state_dict()),
-                   "muon": _cpu_copy(opts[0][1].state_dict()) if args.optim == "muon" else None,
+                   "opt": _snapshot(lambda: _cpu_copy(opts[-1][1].state_dict())),
+                   # second optimizer of a split setup (muon / muonclip);
+                   # None for single-optimizer runs
+                   "muon": _snapshot(lambda: _cpu_copy(opts[0][1].state_dict()))
+                           if len(opts) > 1 else None,
                    "optim": args.optim,
                    "cfg": cfg, "step": step}
+        bad_w = [k for k, v in payload["sd"].items()
+                 if torch.is_tensor(v) and not torch.isfinite(v.float()).all()]
+        if bad_w:
+            print(f"WARN: step {step}: non-finite weights in snapshot: {bad_w[:5]}")
         prev = _save_thread[0]
         if prev is not None:
             prev.join()  # never overlap two writers; tmp+replace keeps ckpt valid
@@ -505,7 +595,8 @@ def main():
             b = b.to(device)
         prepare_opts()  # schedule-free: evaluate at y (no-op for other opts)
         zero_grads()
-        loss = 0.0
+        # tensor (not 0.0): stays safe even if every micro-batch got filtered out
+        loss = torch.zeros((), device=device)
         micros = list(b.split((args.batch + accum - 1) // accum))
         if args.surprise_keep < 1.0 and not args.mtp:
             micros = [m for m in (surprise_subset(mb) for mb in micros) if m.shape[0] > 0]
