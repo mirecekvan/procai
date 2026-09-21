@@ -15,10 +15,14 @@ venv/
 data/*.txt
 data/*.npy
 data/*.sha1set
+data/*.jsonl
 checkpoints/*.pt
 !checkpoints/.gitkeep
 logs/*.log
 !logs/.gitkeep
+
+# Local scratch
+.freebuff/
 
 # Secrets (never commit tokens)
 .env
