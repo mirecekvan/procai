@@ -1,0 +1,13 @@
+{
+ "txt": "/home/mirecek/Projekty/AI/procai/data/reasoning.jsonl",
+ "val_pct": 2,
+ "boundary": "\n\n",
+ "docs_train": 1559084,
+ "docs_val": 31971,
+ "tokens_train": 731224808,
+ "tokens_val": 15023607,
+ "dtype": "int32",
+ "max_tokens": null,
+ "workers": 4,
+ "created": "2026-09-21 23:42:54"
+}
