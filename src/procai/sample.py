@@ -6,8 +6,10 @@ import torch
 def sample_next(logits_1d, temp=0.8, top_k=40, top_p=0.0, rep_penalty=1.0, seen=None):
     """logits_1d: [V] torch tensor. Returns int token id."""
     l = logits_1d.float() / max(temp, 1e-6)
-    if rep_penalty != 1.0 and seen:
-        seen = torch.as_tensor(list(set(seen)), dtype=torch.long, device=l.device)
+    if rep_penalty != 1.0 and seen is not None and len(seen):
+        # no dedup needed: vals is read BEFORE the write, so repeated ids all
+        # compute the same corrected value (duplicate writes are identical)
+        seen = torch.as_tensor(seen, dtype=torch.long, device=l.device)
         seen = seen[(seen >= 0) & (seen < l.numel())]
         vals = l[seen]
         l[seen] = torch.where(vals > 0, vals / rep_penalty, vals * rep_penalty)

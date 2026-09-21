@@ -236,12 +236,8 @@ def build_split_cache(txt_path, tok, out_prefix, val_pct=2, batch_toks=1_000_000
           f"train={n_tok_t} toks/{n_doc_t} docs, val={n_tok_v} toks/{n_doc_v} docs",
           flush=True)
     return manifest
-    """Tokenize docs into frozen train/val npy files. Returns manifest.
 
-    Streaming + int32 throughout (no full-text or int64 peaks). max_tokens
-    caps total output via deterministic hash sampling (two passes: count,
-    then encode) - for corpora bigger than RAM or training budget.
-    """
+
 def split_paths(cache_prefix):
     """Trio paths for a prefix; all must exist to count as a frozen split."""
     return (cache_prefix + "_train.npy",

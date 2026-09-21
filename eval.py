@@ -10,6 +10,7 @@ import argparse
 import os
 import sys
 import time
+from glob import glob
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
 
@@ -25,7 +26,11 @@ def main():
     ap.add_argument("--ckpt", default="checkpoints/procai_torch.pt")
     ap.add_argument("--tok_path", default="checkpoints/bpe_tokenizer.json",
                     help="tokenizer for GEN speed test (must match ckpt vocab)")
-    ap.add_argument("--cache", default="data/fineweb_ids_bpe8000_s4_80M.npy")
+    ap.add_argument("--cache", default="data/fineweb_ids_bpe8000_s4_80M.npy",
+                    help="val token source: a frozen-split prefix or an .npy "
+                         "(with or without the .npy suffix). Default is the legacy "
+                         "fineweb tail - for any other run pass e.g. "
+                         "data/train_v3full_bpe_v3_12000")
     ap.add_argument("--batches", type=int, default=50)
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--seqlen", type=int, default=128)
@@ -48,15 +53,42 @@ def main():
     vocab = model.E.num_embeddings
     print(f"ckpt step={ck.get('step')}, cfg={ck['cfg']}, params={model.n_params()/1e6:.1f}M")
 
+    def _splits():
+        return sorted(p[:-len("_manifest.json")]
+                      for p in glob("data/*_manifest.json"))
+
     acache = args.cache
-    if acache.endswith(".npy") and has_split(acache[:-4]):
-        _, va_p, _ = split_paths(acache[:-4])
+    prefix = acache[:-4] if acache.endswith(".npy") else acache
+    legacy = False
+    if has_split(prefix):
+        _, va_p, _ = split_paths(prefix)
         print(f"frozen split detected: VAL from {va_p} (train contamination-free)")
         acache = va_p
+    elif os.path.exists(acache):
+        legacy = True
+        print(f"WARNING: no frozen split for {prefix} -> LEGACY val (tail of {acache}).")
+        print("         NOT comparable with the training log's frozen-val numbers.")
+        avail = _splits()
+        if avail:
+            print("available frozen splits (pass --cache <prefix>):\n  " +
+                  "\n  ".join(avail))
+    else:
+        avail = _splits()
+        raise SystemExit(
+            f"val source not found: {acache}\n"
+            "available frozen splits (pass --cache <prefix> or <prefix>.npy):\n  " +
+            ("\n  ".join(avail) if avail else "(none in data/*_manifest.json)"))
     ids = onp.load(acache)
-    val = ids[len(ids) - VAL_TOKENS:]
-    print(f"cache tokens={len(ids)}, val tokens={len(val)}")
-    rng = onp.random.default_rng(1234)  # fixed -> same batches every run
+    if legacy:
+        val = ids[len(ids) - VAL_TOKENS:]
+    else:
+        # frozen val: sample over the WHOLE val file with seed 999 - the exact
+        # protocol of train_torch.val_loss, so --batch/--seqlen/--batches equal
+        # to the train run reproduce the log's VAL number
+        val = ids
+    print(f"cache tokens={len(ids)}, val tokens={len(val)}"
+          + (" (LEGACY tail)" if legacy else " (full frozen val, seed 999)"))
+    rng = onp.random.default_rng(1234 if legacy else 999)  # fixed -> same batches every run
     N = len(val)
     tot, n = 0.0, 0
     t0 = time.time()
@@ -76,6 +108,10 @@ def main():
 
     # generation speed
     tok = BPETokenizer.load(args.tok_path)
+    if tok.vocab_size != vocab:
+        raise SystemExit(f"ERROR: tokenizer vocab {tok.vocab_size} != ckpt vocab "
+                         f"{vocab} - wrong --tok_path for this checkpoint "
+                         f"(v3: checkpoints/bpe_v3_12000.json)")
     out = tok.encode("The history of science shows that ")
     t0 = time.time()
     with torch.no_grad():
