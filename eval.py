@@ -37,9 +37,9 @@ def main():
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--device", default="cpu",
                     help="eval device: cpu (default, inference stays CPU) or cuda")
-    ap.add_argument("--dtype", default="fp32", choices=["fp32", "bf16", "int8"],
+    ap.add_argument("--dtype", default="fp32", choices=["auto", "fp32", "bf16", "int8"],
                     help="inference precision (procai.torch_model.apply_dtype). "
-                         "fp32 keeps the tracked 2.111 number; bf16 measures 2.1048")
+                         "fp32 keeps the tracked 2.111 number; bf16 measures 2.107")
     args = ap.parse_args()
 
     nproc = os.cpu_count() or 16

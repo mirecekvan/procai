@@ -28,6 +28,7 @@ is re-fed (2.5x slower for identical output).
 | **VAL loss** | **2.111 (ppl 8.26)** on the frozen val split - 3.928 at step 1k |
 | **53-task eval** | **18 / 53** (arith 1/8, arith2 0/6, fact 6/14, seq 7/10, common 1/7, recall 3/8) |
 | CPU speed | 60 tok/s one conversation (83 with `--dtype bf16`), **1,500 tok/s batched at B=128**; 21 tok/s re-feeding the growing context |
+| GPU speed | 188 tok/s one conversation, **11,900 tok/s batched at B=64** (`chat.py --device cuda --k N`) |
 | prompt prefill | 2.5k tok/s CPU, **22k tok/s fp32 / 45k tok/s bf16 on the 3070** (chunked parallel, 1M tokens in 47 s / 23 s, 0.5 GiB peak) |
 | hardware | RTX 3070 Laptop 8GB (train) + i7-11800H 8C/16T (inference), 16GB RAM |
 
@@ -211,6 +212,21 @@ worked, because the attention distribution over 32k keys has never been trained
 ever seen distances under 1024). Long context here is a retrain at long seqlen,
 not a config change. The experiment to settle it is in `ideas.md` #15.
 
+**Would 1M context fit on this machine?** Yes, and it already does - measured
+on the 3070, v3 as it stands (window 512):
+
+| | prefill 1M tokens | peak VRAM | decode after it |
+|---|---|---|---|
+| window 512 (today) | **45 s** | 0.82 GiB | 188 tok/s |
+| window 32768 (hypothetical, untrained) | 2 min | 1.26 GiB | 50 tok/s |
+| window 32768 on the CPU instead | 2 min | 320 MiB/stream RAM | 16 tok/s |
+
+So the hardware is not the wall for a million tokens of context - the model is.
+What does not fit is *training* at that length: the unembedding alone is
+1M x 12,000 x 4 B = 48 GB, so a 1M-token training sequence is impossible on an
+8 GB card whatever the architecture. A 32k training sequence is plausible at
+batch 1 with `--ce_chunks` and `--ckpt_blocks` (that is what they are for).
+
 ### Prepared but idle
 
 * `data/reasoning.jsonl` (2.28 GB, 1,591,055 docs) is tokenized into a frozen
@@ -292,9 +308,35 @@ set it to 0 is to reproduce the old numbers.
 `--dtype bf16` is ~1.4x faster per token (VAL 2.107 vs 2.111) but flips one of
 the 53 greedy tasks, 17 instead of 18 - fine for chatting, not for a tracked
 number, which is why every eval script defaults to fp32. `--dtype int8` is
-1.3x for +0.15 VAL. For bulk generation use
-`procai.sample.generate_batched(model, tok, prompt, k=N, ...)` - k streams per
-step, up to 1,500 tok/s at B=128 on the CPU, and it is exact.
+1.3x for +0.15 VAL. For bulk generation use `--k N` (or
+`procai.sample.generate_batched`): k streams per step, exact.
+
+### CPU / GPU switcher
+
+`chat.py --device {auto,cpu,cuda}`. It is not one code path with a flag: the two
+devices are optimized differently, because they are bottlenecked differently.
+
+| | CPU i7-11800H | GPU 3070 Laptop |
+|---|---|---|
+| what limits it | **memory bandwidth** - 355 MiB of weights per token from RAM | **kernel launches** - ~5.3 ms/step no matter how big B is |
+| 1 stream | 60 tok/s (83 bf16) | 188 tok/s |
+| batched | 1,500 tok/s (B=128) | **11,900 tok/s** (B=64) |
+| long prefill | 2.5k tok/s | 22k fp32 / 45k bf16 |
+| dtype default | fp32 (bf16 flips a greedy task) | **bf16** (2x on prefill, a wash on decode) |
+| threads | 14 (leave 2 to the desktop) | 4 (nothing CPU-bound) |
+
+So: GPU wins 3x on a conversation and 8x on a batch, and wins 20x on a long
+prompt. `--dtype auto` picks bf16 on CUDA and fp32 on the CPU, because those
+are the right defaults *for those bottlenecks* - the flag is not there to be
+pretty, each half is a measured decision. Every run prints its own rate:
+
+```
+$ chat.py --device cuda --k 8 --prompt "..." --n 200
+[GPU :0 | bfloat16 | 8 stream(s)] 6 tok prompt + 200 tok each in 1.42s = 1129 tok/s aggregate
+```
+
+`eval.py` and `eval_reason.py` take the same `--device`; the 53-task score is
+identical on both (18/53) and runs 30 s -> 11 s on the GPU.
 
 ## Evaluate
 

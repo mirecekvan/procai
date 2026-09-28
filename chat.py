@@ -27,27 +27,62 @@ def load_tok(tok_path=None):
     return BPETokenizer.load(bpe_path)
 
 
-def load_ckpt_torch(path, threads=None, dtype="fp32"):
+def resolve_device(choice="auto"):
+    """'auto' -> cuda when there is one. Inference is a chat, not training."""
     import torch
-    torch.set_num_threads(threads or max(4, NPROC - 2))
+    if choice == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    if choice == "cuda" and not torch.cuda.is_available():
+        raise SystemExit("--device cuda requested but no CUDA device is available")
+    return choice
+
+
+def load_ckpt_torch(path, device="cpu", threads=None, dtype="auto"):
+    import torch
+    # CPU threads matter only on the CPU path: the decode step is one big
+    # bandwidth-bound read, so leave 2 cores to the desktop either way.
+    torch.set_num_threads(threads or (max(4, NPROC - 2) if device == "cpu" else 4))
     torch.set_num_interop_threads(1)
     from procai.torch_model import apply_dtype, model_from_ckpt
-    model, ck = model_from_ckpt(path)
+    model, ck = model_from_ckpt(path, map_location=device)
     model = apply_dtype(model, dtype)
-    print(f"torch ckpt step={ck.get('step')}, cfg={ck['cfg']}, dtype={dtype}", file=sys.stderr)
+    got = next(model.parameters()).dtype
+    print(f"torch ckpt step={ck.get('step')}, cfg={ck['cfg']}, "
+          f"device={device}, dtype={dtype}->{str(got).split('.')[-1]}", file=sys.stderr)
     return model
 
 
 def generate_torch(model, tok, prompt, n=300, temp=0.8, top_k=40, top_p=0.0,
-                   rep_penalty=1.0, ctx=512, prefill_chunk=1024):
+                   rep_penalty=1.0, ctx=512, prefill_chunk=1024, k=1, report=True):
+    """k=1 is the ordinary single conversation (bit-exact generate_stateful).
+    k>1 decodes k continuations of the same prompt in one batched step - same
+    state math, up to 30x the throughput. Always returns a list of k texts."""
+    import time
+    t0 = time.time()
     try:
-        from procai.sample import generate_stateful as _gen
         if not hasattr(model, "forward_step"):
             raise AttributeError
+        from procai.sample import generate_batched, generate_stateful
     except (ImportError, AttributeError):
         from procai.sample import generate as _gen
-    return _gen(model, tok, prompt, n=n, temp=temp, top_k=top_k, top_p=top_p,
-                rep_penalty=rep_penalty, ctx=ctx, prefill_chunk=prefill_chunk)
+        return [_gen(model, tok, prompt, n=n, temp=temp, top_k=top_k, top_p=top_p,
+                     rep_penalty=rep_penalty, ctx=ctx)]
+    if k > 1:
+        out = generate_batched(model, tok, prompt, k=k, n=n, temp=temp, top_k=top_k,
+                               top_p=top_p, rep_penalty=rep_penalty, ctx=ctx,
+                               prefill_chunk=prefill_chunk)
+    else:
+        out = [generate_stateful(model, tok, prompt, n=n, temp=temp, top_k=top_k,
+                                 top_p=top_p, rep_penalty=rep_penalty, ctx=ctx,
+                                 prefill_chunk=prefill_chunk)]
+    dt = time.time() - t0
+    if report:
+        from procai.torch_model import model_device
+        dev = str(model_device(model)).replace("cuda", "GPU ").replace("cpu", "CPU")
+        print(f"[{dev} | {str(next(model.parameters()).dtype).split('.')[-1]} | "
+              f"{len(out)} stream(s)] {len(tok.encode(prompt))} tok prompt + {n} tok each "
+              f"in {dt:.2f}s = {n * len(out) / dt:.0f} tok/s aggregate", file=sys.stderr)
+    return out
 
 
 def main():
@@ -67,10 +102,16 @@ def main():
     ap.add_argument("--prefill_chunk", type=int, default=1024,
                     help="prompt is fed in parallel chunks of this many tokens "
                          "(0 = one token at a time; same state math either way)")
-    ap.add_argument("--dtype", default="fp32", choices=["fp32", "bf16", "int8"],
-                    help="inference precision: bf16 is ~1.5x faster with no "
-                         "quality cost (VAL 2.1048 vs 2.1113), int8 ~1.3x for "
-                         "+0.15 VAL. See procai.torch_model.apply_dtype")
+    ap.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"],
+                    help="auto = cuda if present. CPU: 60 tok/s, batch to 1,500. "
+                         "GPU: 188 tok/s, batch to 11,900, and 2x on prefill")
+    ap.add_argument("--dtype", default="auto",
+                    choices=["auto", "fp32", "bf16", "int8"],
+                    help="auto = bf16 on cuda (2x prefill), fp32 on cpu. "
+                         "int8 is 1.3x for +0.15 VAL; see apply_dtype()")
+    ap.add_argument("--k", type=int, default=1,
+                    help="k parallel continuations of the prompt, decoded as one "
+                         "batch (k>1 = throughput mode, 1 = a conversation)")
     args = ap.parse_args()
 
     ckpt = args.ckpt or default_ckpt()
@@ -78,11 +119,16 @@ def main():
         print("No checkpoint yet. Train first: .venv/bin/python train_torch.py --data mix --steps 6000")
         return
     tok = load_tok(args.tok_path)
-    model = load_ckpt_torch(ckpt, dtype=args.dtype)
-    print(generate_torch(model, tok, args.prompt, n=args.n, temp=args.temp,
+    device = resolve_device(args.device)
+    model = load_ckpt_torch(ckpt, device=device, dtype=args.dtype)
+    out = generate_torch(model, tok, args.prompt, n=args.n, temp=args.temp,
                          top_k=args.top_k, top_p=args.top_p,
                          rep_penalty=args.rep_penalty, ctx=args.ctx,
-                         prefill_chunk=args.prefill_chunk))
+                         prefill_chunk=args.prefill_chunk, k=args.k)
+    for i, o in enumerate(out):
+        if len(out) > 1:
+            print(f"--- k={i + 1}/{len(out)} ---")
+        print(o)
 
 
 if __name__ == "__main__":
