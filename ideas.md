@@ -3,6 +3,28 @@
 Rules: every idea must name the weakness it attacks plus a metric
 reachable in ~2 weeks on CPU. Otherwise it is poetry, not invention.
 
+## Where the lab stands (2026-09-28)
+
+Base model: **v3, 93.0M params, VAL 2.111 (ppl 8.3), 18/53 on the verifiable
+benchmark**, trained 120k steps over 3.93B tokens of a 2.03B-token frozen
+corpus. Full numbers in `README.md`; per-run eval in `logs/eval_history.jsonl`.
+
+Three things are true at once and they define the next move:
+
+1. **Pretraining is healthy and running out of easy wins.** 3.93B tokens took
+   VAL from 3.93 to 2.11 and the curve was still descending at step 120000.
+   Every "make each step teach more" idea (MTP, surprise filter, exotic
+   optimizers beyond Muon) has now failed a pilot. The corpus is the lever
+   that is still unspent: `data/reasoning_bpe_v3_12000` (731M train / 15M val
+   tokens, built 2026-09-21) is **tokenized, frozen and never trained on**.
+2. **Arithmetic and multi-step reasoning are the hole**, not knowledge:
+   seq 7/10 and fact 6/14 vs arith 1/8 and arith2 0/6. The model can recall
+   and complete patterns, it cannot compute.
+3. **Post-training is starved by its own data.** RFT pass@4 on GSM8K is 3.5%
+   (14 correct traces from 400 problems x 4 samples). RFT round 1 cost ~55 min
+   of GPU and scored 17/53, one *below* the base. The loop is fine; the yield
+   is not. Until pass@k is high enough to matter, RFT is not the lever.
+
 ## Active candidates
 
 1. **Fast weights / test-time training** - the model learns WHILE answering
@@ -35,12 +57,19 @@ reachable in ~2 weeks on CPU. Otherwise it is poetry, not invention.
 8. **Extremely fast training (no distillation, no shortcuts)** - every step
    must teach MORE: (a) multi-token prediction - PARKED (two pilots negative:
    tied -0.36, split -0.15 VAL; interference confirmed, code kept behind flag);
-   (b) surprise filter - backprop only on tokens that surprise the model -
-   QUEUED NEXT; (c) optimizers: Muon VALIDATED (VAL 5.669 vs AdamW 5.894
-   @2000 steps, 1.17x wall time -> wins VAL/hour; ns_steps default 3);
-   Lion + SophiaH-lite pigmy pilot negative - parked; foreach dead; (d) fast weights - links to 1.
+   (b) surprise filter - backprop only on the hardest sequences per batch -
+   PILOTED 2026-09-18, NEGATIVE (VAL 5.98 vs 5.67 baseline: selecting the hard
+   half drops the easy signal faster than it sharpens the hard one), PARKED;
+   (c) optimizers: Muon VALIDATED (VAL 5.669 vs AdamW 5.894 @2000 steps, 1.17x
+   wall time -> wins VAL/hour; ns_steps default 3); Lion + SophiaH-lite and
+   MuonClip + ShampooLite all pilot-negative - PARKED; ScheduleFree pilot was
+   the best of the lot (VAL 5.61) and is the only one still worth a full run,
+   but it is untested at seqlen 1024 where its no-schedule nature may fight
+   the WSD ramp; (d) fast weights - links to 1.
    Weakness: every step teaches too little. Metric: VAL/hour. Profile done:
    matmuls at hardware ceiling, OOM (not tok/s) is the binding constraint.
+   Verdict so far: the per-step-densification well is dry at 93M. Stop
+   optimizing the step, start changing the data (#11).
 9. **A completely new training loop (instead of backprop)** - backprop eats
    memory (stores all activations); forward-only methods use O(1) memory,
    which means 10x bigger batches on the same laptop. Candidates:
@@ -48,24 +77,47 @@ reachable in ~2 weeks on CPU. Otherwise it is poetry, not invention.
    synthetic gradients (layers learn in parallel), curiosity tasks from within.
    Weakness: backprop is a memory hog and a monopoly. Metric: VAL/hour on
    15 GB RAM vs. backprop. Status: proposal.
+10. **Verifiable post-training (RFT) - the yield problem, not the loop** -
+   generate k traces per checkable problem, keep only checker-verified ones,
+   train on those. Loop works (rft.py), data does not: GSM8K pass@4 = 3.5%
+   (14/400), RFT round 1 -> 17/53, one below the 18/53 base. Weakness: the
+   base model cannot produce a correct chain, so the filter throws away
+   everything the model does not already know. Metrics: pass@k on GSM8K
+   (k=4 -> 16) before any fine-tune counts; 53-task score after. Status:
+   instrumented, starved. Cheap next probe: raise k to 16 with temp 1.0 on
+   only 200 problems and see if the yield curve is flat (capability limit) or
+   rising (sampling limit) - that decides between "more k" and "better data".
+11. **The corpus is the unspent lever (QUEUED NEXT)** - the reasoning mix
+   `data/reasoning_bpe_v3_12000` (731M train / 15.0M val tokens over 1.59M
+   docs, frozen split 2026-09-21, of which 7,459 are GSM8K solutions) is
+   tokenized, committed and never trained on. Weakness: the v3 curve is still
+   descending at 120k steps, so more *good* tokens beat more clever steps -
+   and every step-densification idea is already parked. Metric: VAL on the
+   v3full frozen split after N tokens of reasoning-mix training, judged
+   against the v3 curve at the same token count. Status: queued, 10 minutes
+   of work to start. Care: reasoning VAL is a different split, never mix the
+   two numbers.
 
 ## Shelved / dead
 
 - (nothing yet - dead ideas get deleted, not fertilized)
+- parked-with-numbers (kept in place above so the verdict is not re-litigated):
+  MTP heads (#8a), surprise filter (#8b), Lion / SophiaH-lite / MuonClip /
+  ShampooLite (#8c), RFT round 1 (#10), vocab > 12k (#12).
 
 ## Rules of the game
 
 1. One bet at a time. 2. Smallest measurable experiment first. 3. A week
    without numbers means stop.
 
-## 10. Tokenizer density (new lineage only)
+## 12. Tokenizer density (new lineage only)
 Bigger BPE measured: 12k (2.87/3.79) -> 24k (3.06/3.92) -> 32k (3.15/3.97
 ch/tok code/prose). Diminishing: +10% density for +13M embedding params.
 Verdict: 12k stays; vocab scaling exhausted. Real density needs patching
 research (BLT-style entropy patches, MegaByte hierarchy) - new lineage,
 parallel track, never touches a running run.
 
-## 11. Parametric facts (the grammar-vs-facts split)
+## 13. Parametric facts (the grammar-vs-facts split)
 
 Grammar is learned in 1k steps (statistics); facts need frequency (a fact
 seen 3x in 2B tokens gets ~zero gradient). Small models are always fact-poor

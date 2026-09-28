@@ -8,45 +8,206 @@ make training faster. `chat.py` / `eval.py --device cpu` never touch CUDA.
 convolution, plus optional sliding-window attention recall layers (hybrid).
 No quadratic attention. `O(n)` time, `O(1)` memory per generated token.
 
-Measured on i7-11800H (8C/16T): 49M params generate at ~95 tok/s on CPU
-with stateful decoding, ~30 tok/s with plain context re-feeds.
+Measured on i7-11800H (8C/16T), the model in use today: 93M params decode at
+**53 tok/s** CPU-side with stateful `O(1)` decoding, 21 tok/s when the context
+is re-fed (2.5x slower for identical output).
+
+---
+
+## Current state (2026-09-28)
+
+**The model in use is v3: `checkpoints/procai_v3.pt`, 93.0M params.**
+
+| item | value |
+|---|---|
+| arch | `ProcLMv2` hybrid - 14 PGLR blocks + sliding-window attention at blocks 5 and 11 |
+| shape | vocab 12000, `d=640`, 16 blocks, 8 heads, window 512, tied embeddings |
+| tokenizer | byte-level BPE 12000, `checkpoints/bpe_v3_12000.json` (3.79 ch/tok prose) |
+| data | frozen split `data/train_v3full_bpe_v3_12000` - 2.032B train / 42.07M val tokens (1,548,193 / 31,685 docs) |
+| training | 120,000 steps x 32,768 tok = 3.93B tokens (~1.94 epochs), Muon+AdamW hybrid, WSD LR, bf16-mixed |
+| **VAL loss** | **2.111 (ppl 8.26)** on the frozen val split - 3.928 at step 1k |
+| **53-task eval** | **18 / 53** (arith 1/8, arith2 0/6, fact 6/14, seq 7/10, common 1/7, recall 3/8) |
+| CPU speed | 53 tok/s stateful `O(1)` decoding (14 threads), 21 tok/s re-feeding the growing context, 26 tok/s at ctx<=128 (`eval.py`'s probe) |
+| hardware | RTX 3070 Laptop 8GB (train) + i7-11800H 8C/16T (inference), 16GB RAM |
+
+`checkpoints/procai_v3_best.pt` is the best-VAL copy made by the watcher:
+step 119000, VAL 2.112. The final step 120000 checkpoint is one hair better
+(2.111) - the watcher exited on its step target before seeing it. When in
+doubt use `procai_v3.pt`; when comparing across runs use the `*_best.pt` line.
+
+### Lineage
+
+| lineage | params | vocab | best VAL | 53-task | note |
+|---|---|---|---|---|---|
+| `procai_L12_mix` | 49.1M | 8000 | 3.648 (legacy tail) | 3/53 | superseded |
+| `procai_L12_big` | 49.1M | 8000 | 3.452 (frozen split) | 3/53 | superseded |
+| `procai_v3` | 93.0M | 12000 | **2.111** (frozen split) | **18/53** | **in use** |
+
+Frozen-val numbers only compare inside a lineage (same split, same protocol),
+and the 8k lineages predate the 53-task benchmark, so their 53-task numbers come
+from later re-runs. `VAL 2.111` was re-verified end to end with the command in
+*Evaluate* below.
+
+### Post-training status (phase 1, not a win yet)
+
+| artifact | what | result |
+|---|---|---|
+| `checkpoints/procai_v3_sft1.pt` | SFT run, 800 steps on reasoning data (dataset and script are both untracked) | train loss 1.63 -> 0.90; never benchmarked on the 53 tasks |
+| `checkpoints/procai_v3_rft1.pt` | RFT on GSM8K, k=4, 400 problems | only 14/400 traces checker-correct (pass@4 = 3.5%); 53-task 17/53, i.e. **-1 vs base** |
+
+Verdict: rejection sampling is starved by the base model - 3.5% yield is not
+enough data to move a 93M model, and the round costs ~55 min of GPU. The
+bottleneck is generation quality, not the fine-tune loop. See `ideas.md`.
+
+### Prepared but idle
+
+* `data/reasoning.jsonl` (2.28 GB, 1,591,055 docs) is tokenized into a frozen
+  split `data/reasoning_bpe_v3_12000` (731M train / 15.0M val tokens). **No
+  training run has ever used it** - it is the obvious next experiment
+  (continue v3 from step 120000 on the reasoning mix). `logs/reasoning.log`
+  records 7,459 GSM8K solutions and then only running kept-counts, so where
+  the other 1.58M docs came from is not written down anywhere.
+
+---
 
 ## Layout
 
-- `src/procai/torch_model.py` - ProcLM (pure PGLR) and ProcLMv2 (hybrid with
-  sliding-window attention layers); parallel associative scan; exact O(1)
-  streaming via `forward_step`
-- `src/procai/sample.py` - top-k / top-p / repetition penalty; `generate` and
-  `generate_stateful` (bit-identical, 4x faster)
-- `src/procai/cachev.py` - frozen train/val split cache (doc-level sha1 split
-  + manifest, so VAL stays comparable across resumes)
-- `src/procai/data.py` - dataset collection (DCLM, Cosmopedia, FineWeb-Edu,
-  python code); stable sha1 dedup with restart-safe sidecar
-- `src/procai/bpe.py` - byte-level BPE tokenizer (vocab 8000)
-- `src/procai/muon.py` - Muon optimizer + hybrid split with AdamW
-- `train_torch.py` - training entry point (float32, optional bf16, compile)
-- `chat.py` - generate / chat with a trained checkpoint
-- `eval.py` - perplexity on the frozen val split + generation speed
-- `eval_reason.py` - 53 verifiable tasks (arithmetic, facts, sequences,
-  commonsense, recall) with history in `logs/eval_history.jsonl`
-- `scripts/best_watch.sh` - best-VAL checkpoint watcher (env-configurable)
-- `ideas.md` - research idea lab
+| path | what |
+|---|---|
+| `src/procai/torch_model.py` | `ProcLM` (pure PGLR) and `ProcLMv2` (hybrid with sliding-window attention); parallel associative scan; exact `O(1)` streaming via `forward_step`; v1 -> v2 surgery loader |
+| `src/procai/sample.py` | top-k / top-p / repetition penalty; `generate` and `generate_stateful` (bit-identical, 2.5x faster on v3: 53 vs 21 tok/s) |
+| `src/procai/cachev.py` | frozen train/val split cache (doc-level sha1 split + manifest, so VAL stays comparable across resumes) |
+| `src/procai/data.py` | dataset collection (FineWeb-Edu, DCLM/Cosmopedia/Finemath mix, code-search-net, the-stack-v2 content via Software Heritage S3); stable sha1 dedup with restart-safe sidecar |
+| `src/procai/bpe.py` | byte-level BPE tokenizer |
+| `src/procai/muon.py` | Muon (Newton-Schulz orthogonalized momentum) + hybrid split with AdamW |
+| `src/procai/optim.py` | Lion, SophiaH-lite, MuonClip, ScheduleFreeAdamW, ShampooLite (experiment shelf) |
+| `src/procai/patch.py` | NGramEntropy - entropy-patch density probe for future BLT/MegaByte tokenization (research, not wired into training) |
+| `train_torch.py` | training entry point (float32, bf16-mixed, optional compile) |
+| `chat.py` | generate / chat with a trained checkpoint |
+| `eval.py` | perplexity on the frozen val split + generation speed |
+| `eval_reason.py` | 53 verifiable tasks (arithmetic, facts, sequences, commonsense, recall) with history in `logs/eval_history.jsonl` |
+| `rft.py` | rejection-sampling fine-tune loop (GSM8K, `#### N` checker) |
+| `scripts/best_watch.sh` | best-VAL checkpoint watcher (env-configurable) |
+| `ideas.md` | research idea lab - live bets, parked experiments, verdict numbers |
 
-## Run
+## Setup
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install torch datasets tokenizers numpy
-PYTHONPATH=src python train_torch.py --resume --steps 2000
-PYTHONPATH=src python chat.py --ckpt checkpoints/model.pt --tok_path checkpoints/bpe.json --prompt "Hello" --n 200
-PYTHONPATH=src python eval_reason.py --ckpt checkpoints/model.pt --history
+pip install torch datasets tokenizers numpy        # + boto3 for the SWH code fetcher
 ```
+
+## Train
+
+The v3 run as launched (systemd unit `procai-train.service`):
+
+```bash
+.venv/bin/python train_torch.py \
+  --cache_prefix data/train_v3full_bpe_v3_12000 --tok_path checkpoints/bpe_v3_12000.json \
+  --d 640 --layers 16 --tie --hybrid --attn_at 5,11 --heads 8 --window 512 \
+  --ckpt checkpoints/procai_v3.pt --steps 120000 \
+  --seqlen 1024 --batch 16 --accum 2 --ce_chunks 4 --ckpt_blocks --loss_ignore_first 16 \
+  --schedule wsd --decay_frac 0.1 --optim muon --warmup 500 \
+  --save_every 250 --val_every 1000 --val_batches 12 --threads 8 --compile --resume
+```
+
+Notes from the v3 run itself:
+
+* `--resume` is the normal way to start. It keeps the RNG stream, the step
+  counter and the schedule position; optimizer state is validated on load and
+  falls back to a fresh optimizer if the saved state is corrupt. The v3 log
+  contains 37 resumes and 15 fresh-optimizer recoveries.
+* `--ckpt_blocks` (activation checkpointing) and `--accum` are the OOM guards
+  that make 93M + seqlen 1024 fit in 8GB VRAM / 16GB RAM.
+* `--compile` is worth ~1.5x step time. The `compiled in 4s` line in the log
+  is a warm inductor cache; a cold compile takes minutes.
+* A fresh corpus/tokenizer means a fresh lineage: pick a new `--cache_prefix`,
+  `--tok_path` and `--ckpt`, never `--resume` across a vocab change.
+
+## Generate
+
+```bash
+.venv/bin/python chat.py --ckpt checkpoints/procai_v3.pt \
+  --tok_path checkpoints/bpe_v3_12000.json --prompt "Hello" --n 200
+```
+
+## Evaluate
+
+```bash
+# honest VAL (reproduces the training log number exactly: same 12 fixed batches, seed 999)
+PYTHONPATH=src .venv/bin/python eval.py --ckpt checkpoints/procai_v3.pt \
+  --tok_path checkpoints/bpe_v3_12000.json --cache data/train_v3full_bpe_v3_12000 \
+  --batches 12 --batch 16 --seqlen 1024
+
+# 53-task reasoning benchmark (appends to logs/eval_history.jsonl)
+PYTHONPATH=src .venv/bin/python eval_reason.py --ckpt checkpoints/procai_v3.pt \
+  --tok_path checkpoints/bpe_v3_12000.json
+PYTHONPATH=src .venv/bin/python eval_reason.py --history
+```
+
+`eval.py` defaults to the legacy 8k fineweb tail. For any v3 checkpoint always
+pass `--cache <split prefix>` and the matching `--tok_path`, otherwise VAL is
+computed over 8k-vocab tokens (meaningless) and the run only fails at the end
+with a tokenizer-vs-checkpoint vocab mismatch.
+
+## Post-train (RFT)
+
+```bash
+# generation only, one shard of N (defaults: --ckpt checkpoints/procai_v3_best.pt, cuda)
+.venv/bin/python rft.py --problems 400 --k 4 --shard 0 --nshards 4 --traces_out data/rft_traces.jsonl
+# then train on the collected traces (repeat the generation for shards 1..3 first,
+# rft.py appends every shard to the same jsonl)
+.venv/bin/python rft.py --ckpt checkpoints/procai_v3_best.pt \
+  --traces_in data/rft_traces.jsonl --out checkpoints/procai_v3_rft2.pt --epochs 2
+```
+
+Generation is the bottleneck: 400 problems x k=4 x 150 tokens took ~54 min on
+the 3070 and yielded 14 checker-correct traces.
+
+## Ops
+
+Best-VAL watcher (copies the checkpoint aside on every new minimum):
+
+```bash
+WATCH_LOG=logs/train_v3.log WATCH_CKPT=checkpoints/procai_v3.pt \
+WATCH_BEST=checkpoints/procai_v3_best.pt WATCH_BESTVAL=logs/best_val_v3.txt \
+WATCH_TARGET=120000 scripts/best_watch.sh
+```
+
+systemd user units: `procai-train.service` (training, auto-restart),
+`procai-best.service` (watcher), `procai-dash.service` (**broken**, see below).
 
 ## Data and weights
 
 `data/` (corpora, token caches) and `checkpoints/` (weights) are large and
-machine-local - they are git-ignored by design. See `src/procai/data.py` for
-reproducing the dataset, `src/procai/cachev.py` for the frozen split.
+machine-local - they are git-ignored by design. What *is* tracked is the
+frozen-split manifests, `logs/best_val*.txt` and `logs/eval_history.jsonl`, so
+the honest numbers survive a clean checkout.
+
+Rebuild path: `src/procai/data.py` collects the corpora, `src/procai/bpe.py`
+trains the BPE, `src/procai/cachev.py` builds the frozen split. Corpora on
+disk now: `mix_v2.jsonl` (9.6 GB / 1.91M docs, the v3 training corpus),
+`cosmo_v2.jsonl`, `code_stack.jsonl`, `code_swh.jsonl`, `reasoning.jsonl`.
+
+## Known gaps (as of 2026-09-28)
+
+1. **The v3 corpus recipe is not reproducible from the repo.** The part list /
+   concat command that produced `data/mix_v2.jsonl` survives only in
+   `logs/mix_v2.log` and `logs/mix_v2_topup.log`. Same for the reasoning
+   corpus builder (`logs/reasoning.log`) - no script, and the resulting
+   `reasoning_bpe_v3_12000` split is committed but never trained on.
+2. **The SFT script is gone.** `checkpoints/procai_v3_sft1.pt` exists and
+   `logs/sft1.log` records it, but the script that made it is untracked.
+   `rft.py` covers only the rejection-sampling phase.
+3. **`procai-dash.service` is a zombie**: it runs `dashboard.py`, which no
+   longer exists, so it restarts every 10s and appends a traceback to
+   `logs/dashboard.log` (3.9 MB of it). Disable it or restore the script:
+   `systemctl --user disable --now procai-dash.service`.
+4. **The best-VAL watcher can miss the final checkpoint.** It copies on new
+   minimums only and exits on its step target, so the step 120000 VAL of 2.111
+   (better than 2.112) never made it into `procai_v3_best.pt`.
+5. Generation quality is the active bottleneck: 18/53 verifiable tasks,
+   arithmetic still near zero, GSM8K pass@4 = 3.5%. `ideas.md` tracks the bets.
 
 ## License
 
