@@ -597,25 +597,30 @@ INFER_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.flo
 
 
 def apply_dtype(model, dtype="fp32"):
-    """Cast a model for inference. Measured on v3 / i7-11800H, per-token decode:
+    """Cast a model for inference. Measured on v3, per-token decode:
 
-    | dtype | B=1 | B=8 | B=128 | VAL (frozen v3 split) | 53-task |
-    |---|---|---|---|---|---|
-    | fp32 | 60 tok/s | 333 | 1,500 | 2.1113 (reference) | 18/53 |
-    | bf16 | **83 tok/s** | 294 | 743 | 2.107 | 17/53 (one fact task flips) |
-    | fp16 | 10 tok/s | - | - | - | no native fp16 FMA on this CPU, 6x slower |
-    | int8 | 77 tok/s | **483** | - | 2.2641 | - | +0.15 VAL, i.e. a real bill |
+    | dtype | CPU B=1 | CPU B=128 | GPU B=1 | GPU B=64 | VAL (frozen v3) | 53-task |
+    |---|---|---|---|---|---|---|
+    | fp32 | 60 tok/s | 1,500 | 188 | 10,420 | 2.1113 (reference) | 18/53 |
+    | bf16 | **83** | 743 | 189 | 11,865 | 2.107 | 17/53 (one fact task flips) |
+    | fp16 | 10 | - | - | - | - | no native fp16 FMA on the CPU, 6x slower |
+    | int8 | 77 | - | - | - | 2.2641 | - | +0.15 VAL, i.e. a real bill |
 
-    bf16 halves the weight bytes and is the precision the model was trained in,
-    so the loss is unchanged - but a greedy task flipped, which is why every
-    eval entry point keeps fp32 as the default and this is opt-in.
+    dtype="auto" = bf16 on CUDA (it halves a long prefill, 22k -> 45k tok/s,
+    and is a wash for decode, which is kernel-launch bound at ~5.3 ms/step),
+    fp32 on CPU (bf16 there is 1.4x but flips a greedy task, so the tracked
+    numbers stay fp32). bf16 halves the weight bytes and is the precision the
+    model was trained in, so the loss itself is unchanged - but a task flipped,
+    which is why every eval entry point defaults to fp32.
     """
+    if dtype == "auto":
+        dtype = "bf16" if next(model.parameters()).is_cuda else "fp32"
     if dtype in ("int8", "qint8"):
         import torch.ao.quantization as q
         return q.quantize_dynamic(model, {torch.nn.Linear}, dtype=torch.qint8)
     if dtype not in INFER_DTYPES:
         raise ValueError(f"unknown dtype {dtype!r}, pick one of "
-                         f"{sorted(INFER_DTYPES) + ['int8']}")
+                         f"{sorted(INFER_DTYPES) + ['int8', 'auto']}")
     return model.to(INFER_DTYPES[dtype])
 
 
@@ -638,7 +643,13 @@ def model_from_ckpt(ckpt_path, map_location="cpu"):
 
     Tolerates exactly one upgrade gap: missing Wf/Wi biases (forget-bias
     arch change). Anything else missing/unexpected raises.
-    Returns (model.eval(), ckpt_dict).
+    Returns (model.eval() ON map_location, ckpt_dict).
+
+    map_location does BOTH jobs: where torch.load puts the tensors and where
+    the module ends up. It used to only do the first, so every caller had to
+    remember a second model.to(device) - and anything that inspects the device
+    (apply_dtype("auto"), model_device) then saw a CPU model and silently
+    picked the wrong optimisation.
     """
     ck = torch.load(ckpt_path, map_location=map_location, weights_only=False)
     cfg = ck.get("cfg", (8000, 512, 8))
@@ -665,6 +676,8 @@ def model_from_ckpt(ckpt_path, map_location="cpu"):
     if allowed:
         print(f"note: {len(allowed)} new gate biases start fresh (forget-bias upgrade)")
     model.load_state_dict(ck["sd"], strict=False)
+    if isinstance(map_location, (str, torch.device)):
+        model.to(map_location)   # see the docstring: map_location is the real target
     return model.eval(), ck
 
 
