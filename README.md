@@ -28,6 +28,7 @@ is re-fed (2.5x slower for identical output).
 | **VAL loss** | **2.111 (ppl 8.26)** on the frozen val split - 3.928 at step 1k |
 | **53-task eval** | **18 / 53** (arith 1/8, arith2 0/6, fact 6/14, seq 7/10, common 1/7, recall 3/8) |
 | CPU speed | 53 tok/s stateful `O(1)` decoding (14 threads), 21 tok/s re-feeding the growing context, 26 tok/s at ctx<=128 (`eval.py`'s probe) |
+| prompt prefill | 2.5k tok/s CPU, **22k tok/s fp32 / 45k tok/s bf16 on the 3070** (chunked parallel, 1M tokens in 47 s / 23 s, 0.5 GiB peak) |
 | hardware | RTX 3070 Laptop 8GB (train) + i7-11800H 8C/16T (inference), 16GB RAM |
 
 `checkpoints/procai_v3_best.pt` is the best-VAL copy made by the watcher:
@@ -59,6 +60,99 @@ Verdict: rejection sampling is starved by the base model - 3.5% yield is not
 enough data to move a 93M model, and the round costs ~55 min of GPU. The
 bottleneck is generation quality, not the fine-tune loop. See `ideas.md`.
 
+### Long context: no 8192 ceiling, parallel prefill (2026-09-28)
+
+Two things used to make anything past 8k tokens impossible, and both are fixed.
+`scripts/longctx_check.py` is the harness (`--sections 1,2,3,4,5,6`); it carries
+a copy of the old table so it can still show the failure it replaced.
+
+1. **Decoding died at position 8192.** `ROPE_MAX = 8192` and
+   `SlidingWindowAttn.forward_step` sliced `cos[pos:pos+1]` - empty past 8192.
+   It did not fail loudly: `cos.view(1,1,-1,dh/2)` resolved happily to
+   `[1,1,0,dh/2]`, broadcasting collapsed the token axis to 0, and the decode
+   died two lines later on the output reshape
+   (`shape '[1, 64]' is invalid for input of size 0`). The same slice was also
+   *silently short* for the last rows of any request longer than 8192 (1 of 3
+   rows, broadcast over the rest). Fix: `_rope_direct` computes
+   `ang = pos * inv` on the spot, in float64 - a float32 angle at pos 1e6
+   already carries 1.4e-2 rad of error. No table, no ceiling. Below the old
+   boundary the two agree to 2.4e-07.
+2. **A prompt could only be fed one token at a time** (53 tok/s), so 1M tokens
+   was a 5.2-hour job. `ProcLM.prefill` now feeds it in parallel chunks:
+   `scan_recurrence` takes an incoming `h0`, the conv prepends the last 3
+   stored samples, attention concatenates the rotated KV prefix with the new
+   chunk and masks in absolute positions, and the state (conv samples, `h`,
+   KV cache) is carried across chunk boundaries. Same numbers, GEMM speed.
+
+The state math itself is untouched, so the per-token state is still 1,346,560
+numbers, 97.3% of it the two 512-wide KV caches - see the tables below for
+what that means in practice.
+
+| | before | after |
+|---|---|---|
+| decode at pos 8192 | crash | ok, finite logits |
+| prefill 1M tokens | ~5.2 h (est. 53 tok/s) | **47 s** fp32 / **23 s** bf16 on the 3070, 0.51 GiB peak |
+| prefill 1M on CPU | ~5.2 h | ~7 min (2.5k tok/s) |
+| 12k-token prompt, 40 generated | 207.6 s | 5.8 s, **byte-identical text** |
+| VAL / 53-task | 2.111 / 18 of 53 | 2.111 / 18 of 53 (unchanged) |
+
+### Speed, cost, and how much context actually works
+
+Measured on i7-11800H (14 threads) and the RTX 3070 Laptop, v3 fp32
+(`scripts/longctx_check.py`, `--sections 2,4,6`).
+
+| what | CPU | GPU 3070 |
+|---|---|---|
+| decode, stateful `O(1)` (the number that matters when talking) | **53-58 tok/s** | 131 tok/s *(kernel-launch bound, not compute bound)* |
+| decode, re-feeding the growing context | 21 tok/s | - |
+| **prompt prefill, chunked parallel** | 2.2-2.5k tok/s | **22k tok/s fp32 / 45k tok/s bf16** |
+| prompt prefill, token-by-token (the old way) | 55 tok/s | 131 tok/s |
+| training | - | 120k steps x 32,768 tok = 3.93B tokens |
+
+53 tok/s is roughly 3,200 tokens/min = ~2,000 words/min, about 7-8x faster than
+a human reading. The GPU only pays for itself on **prefill** (9-18x); decode
+is launch-overhead bound, so the project rule stands - GPU digests, CPU talks.
+
+**Cost per 1M tokens.** The model is local, so the price is electricity.
+Wall-clock is measured; the *draw* is an estimate from the TDP (100 W GPU,
+25-35 W CPU - no meter was used), so the formula is `time x W / 3.6e6 kWh`:
+
+| | time | energy (est.) | at 5.5 Kč/kWh | at $0.15/kWh |
+|---|---|---|---|---|
+| 1M tokens **in** (prefill), GPU fp32 | 47.5 s | 1.3 Wh | **0.007 Kč** | $0.0002 |
+| 1M tokens **in** (prefill), GPU bf16 | 23.4 s | 0.65 Wh | **0.004 Kč** | $0.0001 |
+| 1M tokens **in** (prefill), CPU | ~7 min | 3.9 Wh | **0.02 Kč** | $0.0006 |
+| 1M tokens **out** (decode), CPU | 5.2 h | 126 Wh | **0.7 Kč** | $0.019 |
+
+So a million tokens of *context* costs well under a cent of electricity and a
+million *generated* tokens about 70 haléře. That is roughly **250x cheaper
+than a $0.05/M input API and ~20x cheaper than a $0.40/M output one** - real,
+but the honest headline is not the money: it is that the context window is
+yours, unlimited, offline, and the marginal cost of a longer prompt is now
+seconds instead of hours.
+
+**How much context is actually usable.** Feedable is now unlimited (1,048,576
+tokens prefilled and decoded, no ceiling, 0.51 GiB). Usable is a different
+question, and it was measured: one secret code hidden in real text, greedy
+decoding, 10 different codes per point (`longctx_check.py` section 6).
+
+| needle this far back (context 8192) | exact recall |
+|---|---|
+| 0 tok (glued to the question) | 0/10 |
+| 250 tok | **7/10** |
+| 500 tok | **6/10** |
+| 1000 tok | 0/10 |
+| 2000 / 4000 tok | 0/10 |
+| *floor: no filler at all, 64-token context* | *6/10* |
+
+The cliff sits exactly where the architecture puts it - between 500 and 1000
+tokens back, i.e. at the edge of the 512 window - and context length itself
+never breaks anything (0/3 at every length from 1k to 262k, prefill rate flat
+at ~22k tok/s). The other half of the story is the *floor*: with no filler at
+all the model still only copies a 5-digit code 6/10 times. So the binding limit
+is 93M parameters and ppl 8.3, not the context plumbing. Read this as: the
+plumbing is no longer the bottleneck, the model is.
+
 ### Prepared but idle
 
 * `data/reasoning.jsonl` (2.28 GB, 1,591,055 docs) is tokenized into a frozen
@@ -74,7 +168,7 @@ bottleneck is generation quality, not the fine-tune loop. See `ideas.md`.
 
 | path | what |
 |---|---|
-| `src/procai/torch_model.py` | `ProcLM` (pure PGLR) and `ProcLMv2` (hybrid with sliding-window attention); parallel associative scan; exact `O(1)` streaming via `forward_step`; v1 -> v2 surgery loader |
+| `src/procai/torch_model.py` | `ProcLM` (pure PGLR) and `ProcLMv2` (hybrid with sliding-window attention); parallel associative scan (with incoming `h0`); exact `O(1)` streaming via `forward_step` and exact parallel prefill via `prefill`/`forward_chunk`; v1 -> v2 surgery loader |
 | `src/procai/sample.py` | top-k / top-p / repetition penalty; `generate` and `generate_stateful` (bit-identical, 2.5x faster on v3: 53 vs 21 tok/s) |
 | `src/procai/cachev.py` | frozen train/val split cache (doc-level sha1 split + manifest, so VAL stays comparable across resumes) |
 | `src/procai/data.py` | dataset collection (FineWeb-Edu, DCLM/Cosmopedia/Finemath mix, code-search-net, the-stack-v2 content via Software Heritage S3); stable sha1 dedup with restart-safe sidecar |
@@ -86,6 +180,7 @@ bottleneck is generation quality, not the fine-tune loop. See `ideas.md`.
 | `chat.py` | generate / chat with a trained checkpoint |
 | `eval.py` | perplexity on the frozen val split + generation speed |
 | `eval_reason.py` | 53 verifiable tasks (arithmetic, facts, sequences, commonsense, recall) with history in `logs/eval_history.jsonl` |
+| `scripts/longctx_check.py` | long-context harness: RoPE at the old 8192 boundary, chunked prefill == `forward_step` == `forward()`, decode past 8192, prefill throughput, identical-text check, needle-recall curve |
 | `rft.py` | rejection-sampling fine-tune loop (GSM8K, `#### N` checker) |
 | `scripts/best_watch.sh` | best-VAL checkpoint watcher (env-configurable) |
 | `ideas.md` | research idea lab - live bets, parked experiments, verdict numbers |
@@ -130,6 +225,11 @@ Notes from the v3 run itself:
 .venv/bin/python chat.py --ckpt checkpoints/procai_v3.pt \
   --tok_path checkpoints/bpe_v3_12000.json --prompt "Hello" --n 200
 ```
+
+The prompt is fed by `ProcLM.prefill` in parallel chunks of `--prefill_chunk`
+(default 1024); `--prefill_chunk 0` streams it one token at a time instead.
+Same state math and (verified) the same text either way, so the only reason to
+set it to 0 is to reproduce the old numbers.
 
 ## Evaluate
 

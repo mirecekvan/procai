@@ -58,18 +58,31 @@ def generate(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
 
 @torch.no_grad()
 def generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
-                      rep_penalty=1.0, ctx=512):
+                      rep_penalty=1.0, ctx=512, prefill_chunk=1024):
     """Same math as generate(), but O(1) per token: hidden states are carried,
     nothing is re-fed. Requires model.forward_step (ProcLM/ProcLMv2).
-    Bit-exact vs generate() up to float assoc (verified ~1e-7 on blocks)."""
+    Bit-exact vs generate() up to float assoc (verified ~1e-7 on blocks).
+
+    The prompt is fed by model.prefill in parallel chunks of prefill_chunk
+    tokens (same state math, GEMM speed instead of ~53 tok/s token-by-token);
+    pass prefill_chunk=0 to stream the prompt one token at a time. Decoding
+    after the prompt is always one token per step."""
     from procai.torch_model import model_device
     dev = model_device(model)
     ids = tok.encode(prompt)
     out = list(ids)
     model.eval()
     states, logits = None, None
-    for t in ids:
-        logits, states = model.forward_step(torch.tensor([t], dtype=torch.long, device=dev), states)
+    if ids:
+        t = torch.tensor([ids], dtype=torch.long, device=dev)
+        if prefill_chunk and hasattr(model, "prefill"):
+            logits, states = model.prefill(t, None, chunk=prefill_chunk)
+        else:
+            for tid in ids:
+                logits, states = model.forward_step(
+                    torch.tensor([tid], dtype=torch.long, device=dev), states)
+    else:
+        return tok.decode(out)
     for _ in range(n):
         out.append(sample_next(logits[0], temp, top_k, top_p, rep_penalty, out[-ctx:]))
         logits, states = model.forward_step(

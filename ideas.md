@@ -128,3 +128,39 @@ look up (ideas #3) - the architecturally honest answer; (c) entity-centric
 objectives (SpanBERT/ERNIE-style salient-span masking) as v4 research bet.
 Product goal is NOT "knows everything" (impossible at 93M) but "knows the
 core + retrieves the rest + reasons over it".
+
+## 14. Long context - infrastructure done, capability MEASURED not (2026-09-28)
+
+The 8192-token RoPE ceiling and the token-by-token prompt feeding are both
+fixed (`README.md`, "Long context"; harness `scripts/longctx_check.py`), so a
+1M-token prompt is a 47-second job instead of a 5-hour one. Generations are
+byte-identical to the old path and VAL/53-task are unchanged - pure plumbing,
+deliberately capability-neutral.
+
+**Measured, not guessed** (`longctx_check.py` section 6: one secret code hidden
+in real text, greedy, 10 codes per point, context 8192):
+
+| needle this far back | exact recall |
+|---|---|
+| 0 tok | 0/10 |
+| 250 tok | 7/10 |
+| 500 tok | 6/10 |
+| 1000 / 2000 / 4000 tok | 0/10 |
+| floor: 64-token context, no filler at all | 6/10 |
+
+Two conclusions, both uncomfortable. (1) The recall cliff sits exactly at the
+512 window edge, 500 -> 1000 tokens back: the window is the memory limit, and
+context *length* never breaks anything on its own (0/3 at 1k, 4k, 16k, 65k,
+131k, 262k; prefill rate flat at ~22k tok/s). (2) The floor is the real
+headline: with nothing else in context the model copies a 5-digit code 6/10
+times. Long context is not the bottleneck - 93M params at ppl 8.3 is. That
+also explains 53-task recall 3/8 and fact 6/14.
+
+Levers, in order of honesty: (a) RAG - no retrain, and it is the
+architecturally honest answer; (b) window 512 -> 2048 (KV becomes 5.2M/token,
+still O(1) per token, fresh lineage + full retrain; buys distance, not
+reliability); (c) a few global summary slots the recurrence writes and
+attention reads (real long-term memory, new arch); (d) more params/corpus,
+which is what the floor is actually asking for. Status: infrastructure ready,
+bet NOT placed - the corpus (#11) still outranks it, and (2) says a memory
+trick is treating the wrong symptom.

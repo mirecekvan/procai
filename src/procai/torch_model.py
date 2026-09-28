@@ -2,8 +2,15 @@
 
 Same math as src/procai/model.py, but float32 + torch ops:
 ~5-10x faster per step than autograd/numpy float64, unlocks 30M+ params.
-Recurrence stays a T-loop of batched elementwise ops (parallel in B*D);
+Recurrence is a parallel associative scan over T (log2(T) vectorized rounds);
 all heavy lifting is big matmuls that saturate 16 threads.
+
+Three ways to run the same weights, all numerically the same state math
+(verified in scripts/longctx_check.py):
+  forward(ids)            whole sequence at once - the training path
+  forward_step(ids, st)   one token, O(1) state, ~53 tok/s CPU
+  prefill(ids, st)        chunked PARALLEL, state carried across chunks -
+                          the prompt feeder, ~22k tok/s fp32 on one GPU
 """
 import math
 
@@ -21,16 +28,23 @@ class RMSNorm(nn.Module):
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * self.w
 
 
-def scan_recurrence(f, i, z):
+def scan_recurrence(f, i, z, h0=None):
     """Parallel associative scan for h_t = f_t*h_{t-1} + i_t*z_t (h_{-1}=0).
 
     Same math as the sequential T-loop (Hillis-Steele, log2(T) vectorized
     rounds instead of T sequential tiny ops). f,i,z: [B,T,D] -> H [B,T,D].
     Out-of-place (autograd-safe), no zeros/where temps: prefix is carried
     via cat, only the folded suffix is recomputed.
+    h0: optional incoming state [B,D] (h_{-1} := h0 instead of 0). This is what
+    lets a chunk of a long prompt be scanned in parallel while continuing from
+    the state the previous chunk left behind.
     """
     A = f
     Bc = i * z
+    if h0 is not None:
+        # h_0 = f_0*h0 + i_0*z_0 (out-of-place cat, keeps the graph intact)
+        Bc = torch.cat([Bc[:, :1] + A[:, :1] * h0.reshape(Bc.shape[0], 1, -1).to(Bc.dtype),
+                        Bc[:, 1:]], dim=1)
     # NOTE (verified): associative_scan is only equal here in eager, where its
     # backward allocates ~10GB; under inductor it compiles 2.4x SLOWER than
     # this loop (measured). Loop stays until a proven-faster fused kernel.
@@ -75,19 +89,23 @@ class ProcBlock(nn.Module):
         nn.init.normal_(self.conv.weight, std=0.05)
         nn.init.zeros_(self.conv.bias)
 
-    def mixer(self, hn):
-        """Sequence mixer -> y [B,T,D]. Override in HybridBlock."""
+    def mixer(self, hn, st=None):
+        """Sequence mixer -> (y [B,T,D], h [B,D] last). Override in HybridBlock.
+
+        st: incoming streaming state; only the recurrence state h is read, so a
+        chunk of a long prompt continues from where the previous chunk stopped.
+        """
         f = torch.sigmoid(self.Wf(hn))
         i = torch.sigmoid(self.Wi(hn))
         z = torch.tanh(self.Wz(hn))
         o = self.Wo(hn)
-        H = scan_recurrence(f, i, z)
-        return torch.sigmoid(o) * self.n3(H)
+        H = scan_recurrence(f, i, z, None if st is None else st.get("h"))
+        return torch.sigmoid(o) * self.n3(H), H[:, -1]
 
     def forward(self, x):
         B, T, D = x.shape
         h = x + self.conv(self.n1(x).transpose(1, 2))[:, :, :T].transpose(1, 2) * 0.5
-        y = self.mixer(self.n2(h))
+        y, _ = self.mixer(self.n2(h))
         x = h + self.Wv(y)
         m = self.n4(x)
         return x + self.W2(F.silu(self.W1(m)))
@@ -99,6 +117,35 @@ class ProcBlock(nn.Module):
                                    dtype=dtype or self.n1.w.dtype, **kw),
                 "h": torch.zeros(B, self.n1.w.shape[0],
                                  dtype=dtype or self.n1.w.dtype, **kw)}
+
+    def forward_chunk(self, x, st=None):
+        """Parallel prefill of T tokens [B,T,D] on top of state st -> (out [B,T,D], new state).
+
+        Same math as T calls of forward_step - the conv buffer and the
+        recurrence state carry over, nothing is re-fed - but the work is T rows
+        wide instead of T tiny Python steps, so a long prompt is fed at GEMM
+        speed. The whole chunk is always returned: the CALLER slices if it wants
+        less, a block must not (returning only the last row would starve every
+        block after it).
+        """
+        B, T, D = x.shape
+        if st is None:
+            st = self.init_state(B, device=x.device, dtype=x.dtype)
+        xn = self.n1(x)
+        kk = self.conv.kernel_size[0]
+        # prepend the last kk-1 conv samples; the conv then needs no padding and
+        # lands on exactly T outputs (identical to forward()'s zero-padded form)
+        w = torch.cat([st["buf"].to(x.dtype), xn], dim=1)  # [B, kk-1+T, D]
+        c = F.conv1d(w.transpose(1, 2), self.conv.weight.to(x.dtype),
+                     self.conv.bias.to(x.dtype) if self.conv.bias is not None else None,
+                     groups=self.conv.groups)  # [B, D, T]
+        h = x + c.transpose(1, 2) * 0.5
+        y, hh = self.mixer(self.n2(h), st)
+        out = h + self.Wv(y)
+        m = self.n4(out)
+        out = out + self.W2(F.silu(self.W1(m)))
+        new = {"buf": w[:, -(kk - 1):, :].detach(), "h": hh.detach()}
+        return out, new
 
     def forward_step(self, x, st):
         """One token [B,D] + state -> (out [B,D], new state). Exact match of forward()."""
@@ -123,25 +170,46 @@ class ProcBlock(nn.Module):
         return out, {"buf": w[:, 1:, :].detach(), "h": hh.detach()}
 
 
-_ROPE_CACHE = {}
-ROPE_MAX = 8192
+_INV_CACHE = {}
 
 
-def _rope_table(dh, need, device, dtype=None, base=10000.0):
-    """Cached cos/sin rows [need, dh/2] in the COMPUTE dtype (bf16 on CUDA:
-    fp32 table would upcast q/k and disable SDPA flash). Computed once per
-    (dh, device, dtype) up to ROPE_MAX, sliced afterwards."""
-    key = (dh, str(device), str(dtype or "f32"))
-    hit = _ROPE_CACHE.get(key)
-    if hit is None:
+def _rope_inv(dh, device, base=10000.0):
+    """Cached 1/base^(2i/dh) frequencies, [dh/2], one buffer per (dh, device)."""
+    key = (dh, str(device), base)
+    inv = _INV_CACHE.get(key)
+    if inv is None:
         inv = 1.0 / (base ** (torch.arange(0, dh, 2, device=device).float() / dh))
-        pos = torch.arange(ROPE_MAX, device=device).float()
-        ang = torch.outer(pos, inv)
-        dt = torch.bfloat16 if str(dtype) == "torch.bfloat16" else torch.float32
-        hit = (torch.cos(ang).to(dt), torch.sin(ang).to(dt))
-        if len(_ROPE_CACHE) < 16:
-            _ROPE_CACHE[key] = hit
-    return hit[0][:need], hit[1][:need]
+        if len(_INV_CACHE) < 16:
+            _INV_CACHE[key] = inv
+    return inv
+
+
+def _rope_direct(dh, pos, device=None, dtype=None, base=10000.0):
+    """cos/sin for absolute position(s) pos, computed on the spot. No table.
+
+    Replaces the cached ROPE_MAX=8192 table. That table did not fail loudly at
+    the boundary: cos[pos:pos+1] came back EMPTY for pos >= 8192, cos.view
+    (1,1,-1,dh/2) happily resolved to [1,1,0,dh/2], broadcasting collapsed the
+    token axis to 0, and the decode died two lines later on the output reshape
+    ("shape '[1, 64]' is invalid for input of size 0"). There is no ceiling
+    now - a 1M-token prompt and a decode at pos 900k are both exact.
+
+    Angles are built in float64 on purpose: at pos 1e6 a float32 angle already
+    carries 1.4e-2 rad of error (fp32 has ~7 significant digits and pos spends
+    7 of them), which shows up directly in the cos/sin of the low-order dims.
+    pos: python int (-> [1, dh/2]) or 1-D tensor of positions (-> [len, dh/2]).
+
+    Cost of the fp64 trig, measured: 85 us at T=1024/dh=80 on the 3070, 1.5 ms
+    on the i7 - against 506 ms for a whole attention block forward, so under
+    0.5% of any real step. Not worth a dtype branch to shave.
+    """
+    inv = _rope_inv(dh, device, base).double()
+    if torch.is_tensor(pos):
+        ang = pos.reshape(-1, 1).to(inv.device).double() * inv
+    else:
+        ang = float(pos) * inv  # scalar * [dh/2], no host->device copy
+    dt = dtype or torch.float32
+    return ang.cos().to(dt), ang.sin().to(dt)
 
 
 def _rope_apply(x, cos, sin):
@@ -203,12 +271,25 @@ class SlidingWindowAttn(nn.Module):
         nn.init.normal_(self.Wqkv.weight, std=0.02)
         nn.init.normal_(self.Wo.weight, std=0.02)
 
-    def forward(self, x):
+    def _qkv_rope(self, x, pos0=0):
+        """x [B,T,D] at absolute positions pos0..pos0+T-1 -> rotated q, k, raw v.
+
+        [B,H,T,dh] each. One place computes the rotation, so the parallel
+        forward, the parallel prefill and the one-token step cannot drift apart.
+        """
         B, T, D = x.shape
         qkv = self.Wqkv(x).view(B, T, 3, self.heads, self.dh).transpose(1, 3)
         q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
-        cos, sin = _rope_table(self.dh, T, x.device, q.dtype)
-        q, k = _rope_apply(q, cos, sin), _rope_apply(k, cos, sin)
+        if T == 1 and not torch.is_tensor(pos0):
+            cos, sin = _rope_direct(self.dh, pos0, x.device, q.dtype)
+        else:
+            cos, sin = _rope_direct(self.dh, torch.arange(pos0, pos0 + T, device=x.device),
+                                    x.device, q.dtype)
+        return _rope_apply(q, cos, sin), _rope_apply(k, cos, sin), v
+
+    def forward(self, x):
+        B, T, D = x.shape
+        q, k, v = self._qkv_rope(x, 0)
         if _HAS_FLEX and x.is_cuda:
             win = self.window
             key = (B, self.heads, T, x.device)
@@ -232,15 +313,12 @@ class SlidingWindowAttn(nn.Module):
         """One token [B,D] + KV cache (capped at window) -> (out, new cache).
 
         Keys are rotated at insert with their absolute position, so the
-        trimmed cache stays valid without recompute."""
+        trimmed cache stays valid without recompute. The angle for that
+        position is computed directly, so there is no ROPE_MAX ceiling and
+        decoding past position 8192 works (it used to crash)."""
         B, D = x.shape
-        q, k, v = self.Wqkv(x).view(B, 3, self.heads, self.dh).unbind(dim=1)
-        q, k = q.unsqueeze(2), k.unsqueeze(2)  # [B,H,1,Dh]
-        v = v.unsqueeze(2)
         pos = 0 if st is None or not isinstance(st, dict) else st.get("pos", 0)
-        cos, sin = _rope_table(self.dh, pos + 1, x.device, q.dtype)
-        q = _rope_apply(q, cos[pos:pos + 1].unsqueeze(0), sin[pos:pos + 1].unsqueeze(0))
-        k = _rope_apply(k, cos[pos:pos + 1].unsqueeze(0), sin[pos:pos + 1].unsqueeze(0))
+        q, k, v = self._qkv_rope(x.unsqueeze(1), pos)  # [B,H,1,Dh]
         if st is None or "k" not in st:
             st = {"k": k, "v": v, "pos": pos + 1}
         else:
@@ -250,6 +328,39 @@ class SlidingWindowAttn(nn.Module):
         y = F.scaled_dot_product_attention(q, st["k"], st["v"])
         return self.Wo(y.transpose(1, 2).reshape(B, D)), st
 
+    def forward_chunk(self, x, st=None):
+        """Parallel attention for T tokens [B,T,D] on top of KV cache st -> (out, new state).
+
+        st is {"k": [B,H,S,dh] already rotated, "v": [B,H,S,dh], "pos": int}, or
+        None / {"k": None} at position 0. The cached prefix and the new chunk
+        are one K/V sequence, and the mask is written in ABSOLUTE positions, so
+        a chunk of a 1M-token prompt is the same attention the one-token step
+        would have done. Chunked (not T calls of forward_step) because a whole
+        chunk of queries is one matmul instead of T tiny ones.
+        """
+        B, T, D = x.shape
+        pos0 = int(st["pos"]) if isinstance(st, dict) and st.get("pos") is not None else 0
+        q, k, v = self._qkv_rope(x, pos0)
+        S = 0
+        if isinstance(st, dict) and st.get("k") is not None:
+            S = st["k"].shape[2]
+            k = torch.cat([st["k"], k], dim=2)
+            v = torch.cat([st["v"], v], dim=2)
+        if S:
+            i = torch.arange(T, device=x.device)
+            kp = torch.arange(pos0 - S, pos0 + T, device=x.device)
+            qi = (pos0 + i).view(-1, 1)
+            mask = (qi >= kp.view(1, -1)) & (qi - kp.view(1, -1) < self.window)
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask.view(1, 1, T, -1))
+        else:
+            i = torch.arange(T, device=x.device)
+            mask = (i.view(1, 1, T, 1) >= i.view(1, 1, 1, T)) & \
+                   (i.view(1, 1, T, 1) - i.view(1, 1, 1, T) < self.window)
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        new = {"k": k[:, :, -self.window:].detach(), "v": v[:, :, -self.window:].detach(),
+               "pos": pos0 + T}
+        return self.Wo(y.transpose(1, 2).reshape(B, T, D)), new
+
 
 class HybridBlock(ProcBlock):
     """PGLR block with the recurrence swapped for sliding-window attention."""
@@ -258,8 +369,13 @@ class HybridBlock(ProcBlock):
         super().__init__(d, mlp, k, pglr=False)
         self.attn = SlidingWindowAttn(d, heads, window)
 
-    def mixer(self, hn):
-        return self.attn(hn)
+    def mixer(self, hn, st=None):
+        """Attention mixer. st=None is the training path (whole sequence, no
+        cache); with a state the chunk runs parallel on top of the KV cache."""
+        if st is None:
+            return self.attn(hn), None
+        y, _ = self.attn.forward_chunk(hn, st.get("kv"))
+        return y, None
 
     def forward_step(self, x, st):
         if st is None:
@@ -277,6 +393,32 @@ class HybridBlock(ProcBlock):
         m = self.n4(out)
         out = out + self.W2(F.silu(self.W1(m)))
         return out, {"conv": w[:, 1:, :].detach(), "kv": kv, "h": None}
+
+    def forward_chunk(self, x, st=None):
+        """Parallel prefill of T tokens on top of the streaming state.
+
+        Same math as T calls of forward_step (conv samples and the KV cache
+        carry over), T matmul rows wide. Whole chunk returned, like
+        ProcBlock.forward_chunk.
+        """
+        B, T, D = x.shape
+        if st is None:
+            st = {"conv": torch.zeros(B, self.conv.kernel_size[0] - 1, D,
+                                      device=x.device, dtype=x.dtype),
+                  "kv": None, "h": None}
+        xn = self.n1(x)
+        kk = self.conv.kernel_size[0]
+        w = torch.cat([st["conv"].to(x.dtype), xn], dim=1)
+        c = F.conv1d(w.transpose(1, 2), self.conv.weight.to(x.dtype),
+                     self.conv.bias.to(x.dtype) if self.conv.bias is not None else None,
+                     groups=self.conv.groups)
+        h = x + c.transpose(1, 2) * 0.5
+        y, kv = self.attn.forward_chunk(self.n2(h), st["kv"])
+        out = h + self.Wv(y)
+        m = self.n4(out)
+        out = out + self.W2(F.silu(self.W1(m)))
+        new = {"conv": w[:, -(kk - 1):, :].detach(), "kv": kv, "h": None}
+        return out, new
 
 
 class ProcLM(nn.Module):
@@ -358,6 +500,53 @@ class ProcLM(nn.Module):
             x, st2 = b.forward_step(x, st)
             new_states.append(st2)
         return self.unembed(self.nout(x)), new_states
+
+    def prefill(self, ids, states=None, chunk=1024, last_only=True):
+        """Chunked PARALLEL prefill: ids [B,T] -> (logits, new states).
+
+        Until now the stateful path was the only way to feed a prompt and it
+        walks the prompt one token at a time (~53 tok/s on CPU), which put a
+        1M-token prompt at ~5 hours. Here every chunk runs the training-time
+        parallel forward - fat matmuls plus ONE parallel scan over the chunk -
+        while the streaming state (conv samples, recurrence h, KV cache) is
+        carried across chunk boundaries. Same numbers forward_step would have
+        produced: on v3, max |logit diff| 3.3e-05 vs both the training forward
+        and the token-by-token path, 100% top-1 agreement over 1024 positions
+        (scripts/longctx_check.py section 2), just at GEMM speed.
+
+        Memory is O(chunk), not O(T), so T can be arbitrarily large; the KV
+        cache stays capped at the window. last_only=True returns just the final
+        position's logits [B,V] (all a sampler needs), last_only=False returns
+        [B,T,V] and then T must fit in RAM.
+        """
+        states = list(states) if states is not None else [None] * len(self.blocks)
+        T = ids.shape[1]
+        if chunk is None or T <= chunk:
+            h, states = self._prefill_chunk(ids, states)
+            return (self.unembed(self.nout(h[:, -1])) if last_only
+                    else self.unembed(self.nout(h))), states
+        if last_only:
+            h = None
+            for s in range(0, T, chunk):  # only the last chunk's hidden is used
+                h, states = self._prefill_chunk(ids[:, s:s + chunk], states, keep_last=True)
+            return self.unembed(self.nout(h[:, -1])), states
+        hs = []
+        for s in range(0, T, chunk):
+            h, states = self._prefill_chunk(ids[:, s:s + chunk], states)
+            hs.append(h)
+        return self.unembed(self.nout(torch.cat(hs, dim=1))), states
+
+    def _prefill_chunk(self, ids, states, keep_last=False):
+        """One chunk through every block (new states written back in place).
+
+        Returns the chunk's hidden states [B,T,D], or just the last position
+        [B,1,D] when keep_last (a sampler never looks at the rest). Slicing
+        happens here, after the last block - never inside a block.
+        """
+        x = self.E(ids)
+        for j, b in enumerate(self.blocks):
+            x, states[j] = b.forward_chunk(x, states[j])
+        return (x[:, -1:] if keep_last else x), states
 
     def n_params(self):
         return sum(p.numel() for p in self.parameters())
