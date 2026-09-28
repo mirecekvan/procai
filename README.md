@@ -180,6 +180,37 @@ retrieval signal to beat the local repetition of the question's own wording.
 So the binding limit is 93M parameters and ppl 8.3, not the context plumbing.
 The plumbing is no longer the bottleneck - the model is.
 
+**What a bigger window would cost, measured.** The window is only a mask, so
+it can be turned on the trained checkpoint and priced directly. Decode speed at
+a *full* cache, B=1 on the i7:
+
+| window | tok/s | KV per stream | 4 streams |
+|---|---|---|---|
+| 512 (as trained) | 57 | 5 MiB | 0.02 GiB |
+| 2048 | 52 (-9%) | 20 MiB | 0.08 GiB |
+| 8192 | 37 (-35%) | 80 MiB | 0.31 GiB |
+| 32768 | **16 (-73%)** | 320 MiB | 1.25 GiB |
+
+So 32k *is* affordable in speed terms (16 tok/s is still usable to talk), and
+2048 is almost free. But note what it does to the batching result above: 320
+MiB per stream is 41 GiB at B=128, so **a 32k window and the 1,500 tok/s
+throughput are in direct conflict** - the KV cache stops being a rounding error
+and starts being the whole budget.
+
+And it does not work by flipping a switch. Same 8k context, same 3 codes, same
+250-token distance - only the mask changed:
+
+| window at eval time | recall at 250 tok back |
+|---|---|
+| 512 (as trained) | **3/3** |
+| 32768 | **0/3** |
+
+Raising the window on the untrained checkpoint *destroys* recall that already
+worked, because the attention distribution over 32k keys has never been trained
+(relative RoPE extrapolates the formula, not the behaviour - the model has only
+ever seen distances under 1024). Long context here is a retrain at long seqlen,
+not a config change. The experiment to settle it is in `ideas.md` #15.
+
 ### Prepared but idle
 
 * `data/reasoning.jsonl` (2.28 GB, 1,591,055 docs) is tokenized into a frozen

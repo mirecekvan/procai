@@ -165,10 +165,35 @@ retrieval signal beats the local repetition of the question's wording. That
 also explains 53-task recall 3/8 and fact 6/14.
 
 Levers, in order of honesty: (a) RAG - no retrain, and it is the
-architecturally honest answer; (b) window 512 -> 2048 (KV becomes 5.2M/token,
-still O(1) per token, fresh lineage + full retrain; buys distance, not
-reliability); (c) a few global summary slots the recurrence writes and
-attention reads (real long-term memory, new arch); (d) more params/corpus,
-which is what the floor is actually asking for. Status: infrastructure ready,
-bet NOT placed - the corpus (#11) still outranks it, and (2) says a memory
-trick is treating the wrong symptom.
+architecturally honest answer; (b) window 512 -> 2048 (KV becomes 20 MiB/stream,
+decode -9%, fresh lineage + full retrain; buys distance, not reliability);
+(c) a few global summary slots the recurrence writes and attention reads (real
+long-term memory, new arch); (d) more params/corpus, which is what the floor is
+actually asking for. Status: infrastructure ready, bet NOT placed - the corpus
+(#11) still outranks it, and (2) says a memory trick is treating the wrong
+symptom.
+
+## 15. Long context: the cheapest experiment that would settle it (QUEUED)
+
+Measured, so this is a decision and not a guess (`README.md`, "What a bigger
+window would cost"): raising the window on the *trained* checkpoint from 512 to
+32768 keeps 3/3 recall at 250 tokens back and turns it into **0/3** at the same
+distance. Untrained long-range attention is worse than none, because the needle
+drowns in 32k untrained logits. Cost of the window itself, once trained:
+16 tok/s at 32k (-73%), 320 MiB KV per stream, which also kills the B=128
+batching win (41 GiB of KV).
+
+The smallest experiment that answers it, reusing v3 instead of a new lineage:
+
+1. take `procai_v3.pt`, set ONE attention block's window to 8192 (block 11;
+   block 5 stays 512 so the cheap path survives), leave every weight alone;
+2. fine-tune ~2-3k steps on 8k-token sequences (the reasoning mix, #11, or just
+   the v3 corpus sliced long) with a small LR;
+3. run `longctx_check.py` section 6 with `--sections 6` and a 32k context.
+
+Decision rule set in advance: if recall at 4000 tokens back goes from 0/3 to
+3/3, the reach is a training problem and long context is buyable - go to 32k.
+If it stays 0/3, the wall is the *readout*, not the reach (the 6/10 floor says
+it is), and no window size will help: then stop, and spend the time on the
+corpus and on parameters. Cost: 2-3 days, no new lineage, and the negative
+result is worth as much as the positive one. Status: queued, not started.
