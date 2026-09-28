@@ -38,7 +38,7 @@ def load_ckpt_torch(path, threads=None):
 
 
 def generate_torch(model, tok, prompt, n=300, temp=0.8, top_k=40, top_p=0.0,
-                   rep_penalty=1.0, ctx=512):
+                   rep_penalty=1.0, ctx=512, prefill_chunk=1024):
     try:
         from procai.sample import generate_stateful as _gen
         if not hasattr(model, "forward_step"):
@@ -46,7 +46,7 @@ def generate_torch(model, tok, prompt, n=300, temp=0.8, top_k=40, top_p=0.0,
     except (ImportError, AttributeError):
         from procai.sample import generate as _gen
     return _gen(model, tok, prompt, n=n, temp=temp, top_k=top_k, top_p=top_p,
-                rep_penalty=rep_penalty, ctx=ctx)
+                rep_penalty=rep_penalty, ctx=ctx, prefill_chunk=prefill_chunk)
 
 
 def main():
@@ -63,6 +63,9 @@ def main():
     ap.add_argument("--rep_penalty", type=float, default=1.15,
                     help=">1 penalizes repeats; 1 = off")
     ap.add_argument("--ctx", type=int, default=512)
+    ap.add_argument("--prefill_chunk", type=int, default=1024,
+                    help="prompt is fed in parallel chunks of this many tokens "
+                         "(0 = one token at a time; same state math either way)")
     args = ap.parse_args()
 
     ckpt = args.ckpt or default_ckpt()
@@ -73,7 +76,8 @@ def main():
     model = load_ckpt_torch(ckpt)
     print(generate_torch(model, tok, args.prompt, n=args.n, temp=args.temp,
                          top_k=args.top_k, top_p=args.top_p,
-                         rep_penalty=args.rep_penalty, ctx=args.ctx))
+                         rep_penalty=args.rep_penalty, ctx=args.ctx,
+                         prefill_chunk=args.prefill_chunk))
 
 
 if __name__ == "__main__":
