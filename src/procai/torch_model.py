@@ -25,7 +25,11 @@ class RMSNorm(nn.Module):
         self.w = nn.Parameter(torch.ones(d))
 
     def forward(self, x):
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * self.w
+        # F.rms_norm is the fused kernel: same math, bit-identical output
+        # (verified), 6 ops -> 1. There are 4 norms per block and 64 per
+        # token, and a single-token decode step is ~3700 aten calls, so the
+        # op count is the second cost after the weight reads.
+        return F.rms_norm(x, self.w.shape, self.w, 1e-6)
 
 
 def scan_recurrence(f, i, z, h0=None):
@@ -587,6 +591,32 @@ class ProcLMv2(ProcLM):
 def model_device(model):
     """Device of model parameters (train on cuda, chat on cpu - shared code)."""
     return next(model.parameters()).device
+
+
+INFER_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
+
+
+def apply_dtype(model, dtype="fp32"):
+    """Cast a model for inference. Measured on v3 / i7-11800H, per-token decode:
+
+    | dtype | B=1 | B=8 | B=128 | VAL (frozen v3 split) | 53-task |
+    |---|---|---|---|---|---|
+    | fp32 | 60 tok/s | 333 | 1,500 | 2.1113 (reference) | 18/53 |
+    | bf16 | **83 tok/s** | 294 | 743 | 2.107 | 17/53 (one fact task flips) |
+    | fp16 | 10 tok/s | - | - | - | no native fp16 FMA on this CPU, 6x slower |
+    | int8 | 77 tok/s | **483** | - | 2.2641 | - | +0.15 VAL, i.e. a real bill |
+
+    bf16 halves the weight bytes and is the precision the model was trained in,
+    so the loss is unchanged - but a greedy task flipped, which is why every
+    eval entry point keeps fp32 as the default and this is opt-in.
+    """
+    if dtype in ("int8", "qint8"):
+        import torch.ao.quantization as q
+        return q.quantize_dynamic(model, {torch.nn.Linear}, dtype=torch.qint8)
+    if dtype not in INFER_DTYPES:
+        raise ValueError(f"unknown dtype {dtype!r}, pick one of "
+                         f"{sorted(INFER_DTYPES) + ['int8']}")
+    return model.to(INFER_DTYPES[dtype])
 
 
 def cosine_lr(step, total, base, floor=0.1):

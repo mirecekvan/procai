@@ -21,7 +21,7 @@ import torch.nn.functional as F
 
 from procai.bpe import BPETokenizer
 from procai.torch_model import model_from_ckpt
-from procai.sample import generate_stateful
+from procai.sample import generate_batched
 
 
 def gold_answer(a):
@@ -112,10 +112,16 @@ def main():
             if want is None:
                 continue
             prompt = d["question"].strip() + "\nAnswer: "
-            for ki in range(args.k):
-                onp.random.seed(rnd * 100000 + di * 100 + ki)
-                with torch.no_grad():
-                    cont = generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40)
+            # k samples of ONE prompt in one batched decode. The streaming
+            # state is [B,...] at every layer, so k streams cost a single read
+            # of the weights per step instead of k - exact, no quality change.
+            # The old early-break almost never fired anyway (yield is 3.5%), so
+            # this is a straight ~k x on the loop's dominant cost.
+            torch.manual_seed(rnd * 100000 + di * 100)
+            with torch.no_grad():
+                conts = generate_batched(model, tok, prompt, k=args.k, n=150,
+                                         temp=0.8, top_k=40)
+            for cont in conts:          # first correct one wins, as before
                 body = cont[len(prompt):]
                 if gold_answer(body) == want:
                     kept.append(prompt + body)

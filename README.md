@@ -27,7 +27,7 @@ is re-fed (2.5x slower for identical output).
 | training | 120,000 steps x 32,768 tok = 3.93B tokens (~1.94 epochs), Muon+AdamW hybrid, WSD LR, bf16-mixed |
 | **VAL loss** | **2.111 (ppl 8.26)** on the frozen val split - 3.928 at step 1k |
 | **53-task eval** | **18 / 53** (arith 1/8, arith2 0/6, fact 6/14, seq 7/10, common 1/7, recall 3/8) |
-| CPU speed | 53 tok/s stateful `O(1)` decoding (14 threads), 21 tok/s re-feeding the growing context, 26 tok/s at ctx<=128 (`eval.py`'s probe) |
+| CPU speed | 60 tok/s one conversation (83 with `--dtype bf16`), **1,500 tok/s batched at B=128**; 21 tok/s re-feeding the growing context |
 | prompt prefill | 2.5k tok/s CPU, **22k tok/s fp32 / 45k tok/s bf16 on the 3070** (chunked parallel, 1M tokens in 47 s / 23 s, 0.5 GiB peak) |
 | hardware | RTX 3070 Laptop 8GB (train) + i7-11800H 8C/16T (inference), 16GB RAM |
 
@@ -96,62 +96,89 @@ what that means in practice.
 | 12k-token prompt, 40 generated | 207.6 s | 5.8 s, **byte-identical text** |
 | VAL / 53-task | 2.111 / 18 of 53 | 2.111 / 18 of 53 (unchanged) |
 
-### Speed, cost, and how much context actually works
+### Speed: generation was the bottleneck, now it is 30x faster
 
-Measured on i7-11800H (14 threads) and the RTX 3070 Laptop, v3 fp32
-(`scripts/longctx_check.py`, `--sections 2,4,6`).
+**The single-token decode step reads 355 MiB of fp32 weights per token.** That
+is the whole story: 93M params x 4 B, from RAM, at 58 tok/s ~= 22 GB/s of
+effective bandwidth on this laptop. There is no arithmetic problem to solve -
+it is a memory-traffic problem, and the levers are (a) read fewer bytes,
+(b) read them once for many streams, (c) stop paying for 3,700 tiny ops.
 
-| what | CPU | GPU 3070 |
-|---|---|---|
-| decode, stateful `O(1)` (the number that matters when talking) | **53-58 tok/s** | 131 tok/s *(kernel-launch bound, not compute bound)* |
-| decode, re-feeding the growing context | 21 tok/s | - |
-| **prompt prefill, chunked parallel** | 2.2-2.5k tok/s | **22k tok/s fp32 / 45k tok/s bf16** |
-| prompt prefill, token-by-token (the old way) | 55 tok/s | 131 tok/s |
-| training | - | 120k steps x 32,768 tok = 3.93B tokens |
+| lever | what it does | measured | cost |
+|---|---|---|---|
+| **batch the streams** | state is `[B,...]` at every layer, so B streams read the weights **once** per step | 58 -> **1,500 tok/s** at B=128 (**30x**) | none - exact, verified 16/16 identical to single-stream |
+| `bf16` weights | half the bytes, and it is the precision the model was trained in | 58 -> 83 tok/s at B=1 (**1.4x**) | VAL unchanged (2.107 vs 2.111) **but 17/53 instead of 18/53** on the greedy task set - one fact task flips, so every eval script keeps fp32 as the default |
+| fused `F.rms_norm` | 6 ops -> 1, 64 norms per token | ~2% | none - bit-identical (max diff 0.0) |
+| `int8` dynamic | quarter the bytes | 58 -> 77 tok/s (B=1), 483 (B=8) | **+0.15 VAL** (2.264), deprecated torch API |
 
-53 tok/s is roughly 3,200 tokens/min = ~2,000 words/min, about 7-8x faster than
-a human reading. The GPU only pays for itself on **prefill** (9-18x); decode
-is launch-overhead bound, so the project rule stands - GPU digests, CPU talks.
+| streams | CPU fp32 | CPU bf16 | GPU 3070 fp32 | 1M tokens (CPU B=128) |
+|---|---|---|---|---|
+| B=1 (a conversation) | 60 | **83** | 177 | 4.6 h |
+| B=8 | 333 | 294 | 1,477 | 50 min |
+| B=32 | 814 | 515 | 5,729 | 20 min |
+| B=64 | 1,184 | 635 | **11,133** | 14 min |
+| B=128 | **1,500** | 743 | - | **11 min** |
 
-**Cost per 1M tokens.** The model is local, so the price is electricity.
-Wall-clock is measured; the *draw* is an estimate from the TDP (100 W GPU,
-25-35 W CPU - no meter was used), so the formula is `time x W / 3.6e6 kWh`:
+On the GPU a step costs ~5.5 ms almost regardless of B (kernel-launch bound,
+not compute bound), so batching there is nearly free: 63x over one CPU
+conversation. Note fp32 *beats* bf16 on the CPU from B=8 up: this CPU has no
+native bf16 FMA, so the cast costs more than the saved bandwidth once the
+weights are amortized. bf16 is a single-conversation tool, batching is the bulk
+tool.
 
-| | time | energy (est.) | at 5.5 Kč/kWh | at $0.15/kWh |
+`generate_batched(model, tok, prompt, k=4, ...)` decodes k streams in one step
+(`src/procai/sample.py`); prompts of different lengths are bucketed internally
+and results come back in input order. `rft.py` now uses it, which is ~4x on
+the RFT generation that was documented as its bottleneck. **This is throughput,
+not latency** - a single conversation still wants B=1.
+
+Measured and **rejected**, so nobody re-derives them: fusing `Wf/Wi/Wz/Wo` into
+one GEMM (saves 0.26 ms/token = 1.6%, needs checkpoint surgery), a KV-cache
+ring buffer (the per-step `cat` is 0.07 ms), `torch.compile` on the decode
+step (**6x slower** - it is great for the T=1024 prefill and terrible for T=1),
+and fp16 (**6x slower**, no native fp16 FMA either).
+
+**Cost per 1M tokens.** Wall-clock measured, *draw* estimated from the TDP
+(100 W GPU, 25-35 W CPU - no meter), formula `time x W / 3.6e6 kWh`:
+
+| | time | energy | at 5.5 Kč/kWh | at $0.15/kWh |
 |---|---|---|---|---|
 | 1M tokens **in** (prefill), GPU fp32 | 47.5 s | 1.3 Wh | **0.007 Kč** | $0.0002 |
 | 1M tokens **in** (prefill), GPU bf16 | 23.4 s | 0.65 Wh | **0.004 Kč** | $0.0001 |
 | 1M tokens **in** (prefill), CPU | ~7 min | 3.9 Wh | **0.02 Kč** | $0.0006 |
-| 1M tokens **out** (decode), CPU | 5.2 h | 126 Wh | **0.7 Kč** | $0.019 |
+| 1M tokens **out**, one conversation (B=1) | 4.6 h | 126 Wh | 0.7 Kč | $0.019 |
+| **1M tokens out, batched B=128** | **11 min** | 15 Wh | **0.08 Kč** | **$0.002** |
 
-So a million tokens of *context* costs well under a cent of electricity and a
-million *generated* tokens about 70 haléře. That is roughly **250x cheaper
-than a $0.05/M input API and ~20x cheaper than a $0.40/M output one** - real,
-but the honest headline is not the money: it is that the context window is
-yours, unlimited, offline, and the marginal cost of a longer prompt is now
-seconds instead of hours.
+Bulk generation got **~9x cheaper per token** than the naive one-at-a-time loop.
+Context still costs under a cent per million tokens.
 
-**How much context is actually usable.** Feedable is now unlimited (1,048,576
-tokens prefilled and decoded, no ceiling, 0.51 GiB). Usable is a different
-question, and it was measured: one secret code hidden in real text, greedy
-decoding, 10 different codes per point (`longctx_check.py` section 6).
+### How much context is actually usable
+
+Feedable is unlimited (1,048,576 tokens prefilled and decoded, no ceiling,
+0.51 GiB). Usable is a different question, and it was measured: one secret code
+hidden in text, greedy decoding, 10 different codes per point, frozen filler so
+the numbers do not move when a doc is edited (`longctx_check.py` section 6).
 
 | needle this far back (context 8192) | exact recall |
 |---|---|
 | 0 tok (glued to the question) | 0/10 |
-| 250 tok | **7/10** |
-| 500 tok | **6/10** |
-| 1000 tok | 0/10 |
-| 2000 / 4000 tok | 0/10 |
+| 250 tok | **10/10** |
+| 500 tok | 0/10 |
+| 1000 / 2000 / 4000 tok | 0/10 |
 | *floor: no filler at all, 64-token context* | *6/10* |
+| *middle of 1k / 4k / 16k / 65k / 131k / 262k* | *0/3 at every length* |
 
-The cliff sits exactly where the architecture puts it - between 500 and 1000
-tokens back, i.e. at the edge of the 512 window - and context length itself
-never breaks anything (0/3 at every length from 1k to 262k, prefill rate flat
-at ~22k tok/s). The other half of the story is the *floor*: with no filler at
-all the model still only copies a 5-digit code 6/10 times. So the binding limit
-is 93M parameters and ppl 8.3, not the context plumbing. Read this as: the
-plumbing is no longer the bottleneck, the model is.
+Two things, and the second is the real headline. The cliff sits exactly where
+the architecture puts it - recall is perfect at 250 tokens back and gone by 500,
+i.e. at the edge of the 512 window - and **context length itself never breaks
+anything**: 0/3 at every length from 1k to 262k, with the prefill rate flat at
+~22k tok/s. But the *floor* is 6/10, and at 0 tokens back the model answers
+"not a secret, but a secret" instead of the number that is sitting in front of
+it. It is pattern-completing, not retrieving: it needs some distance for the
+retrieval signal to beat the local repetition of the question's own wording.
+
+So the binding limit is 93M parameters and ppl 8.3, not the context plumbing.
+The plumbing is no longer the bottleneck - the model is.
 
 ### Prepared but idle
 
@@ -169,7 +196,7 @@ plumbing is no longer the bottleneck, the model is.
 | path | what |
 |---|---|
 | `src/procai/torch_model.py` | `ProcLM` (pure PGLR) and `ProcLMv2` (hybrid with sliding-window attention); parallel associative scan (with incoming `h0`); exact `O(1)` streaming via `forward_step` and exact parallel prefill via `prefill`/`forward_chunk`; v1 -> v2 surgery loader |
-| `src/procai/sample.py` | top-k / top-p / repetition penalty; `generate` and `generate_stateful` (bit-identical, 2.5x faster on v3: 53 vs 21 tok/s) |
+| `src/procai/sample.py` | top-k / top-p / repetition penalty (single-row and batched); `generate` and `generate_stateful` (bit-identical, 2.5x faster on v3: 60 vs 21 tok/s) and `generate_batched` (k streams per step, up to 1,500 tok/s) |
 | `src/procai/cachev.py` | frozen train/val split cache (doc-level sha1 split + manifest, so VAL stays comparable across resumes) |
 | `src/procai/data.py` | dataset collection (FineWeb-Edu, DCLM/Cosmopedia/Finemath mix, code-search-net, the-stack-v2 content via Software Heritage S3); stable sha1 dedup with restart-safe sidecar |
 | `src/procai/bpe.py` | byte-level BPE tokenizer |
@@ -180,7 +207,7 @@ plumbing is no longer the bottleneck, the model is.
 | `chat.py` | generate / chat with a trained checkpoint |
 | `eval.py` | perplexity on the frozen val split + generation speed |
 | `eval_reason.py` | 53 verifiable tasks (arithmetic, facts, sequences, commonsense, recall) with history in `logs/eval_history.jsonl` |
-| `scripts/longctx_check.py` | long-context harness: RoPE at the old 8192 boundary, chunked prefill == `forward_step` == `forward()`, decode past 8192, prefill throughput, identical-text check, needle-recall curve |
+| `scripts/longctx_check.py` | long-context harness: RoPE at the old 8192 boundary, chunked prefill == `forward_step` == `forward()`, decode past 8192, prefill throughput, identical-text check, needle-recall curve, decode throughput by dtype x batch |
 | `rft.py` | rejection-sampling fine-tune loop (GSM8K, `#### N` checker) |
 | `scripts/best_watch.sh` | best-VAL checkpoint watcher (env-configurable) |
 | `ideas.md` | research idea lab - live bets, parked experiments, verdict numbers |
@@ -231,6 +258,13 @@ The prompt is fed by `ProcLM.prefill` in parallel chunks of `--prefill_chunk`
 Same state math and (verified) the same text either way, so the only reason to
 set it to 0 is to reproduce the old numbers.
 
+`--dtype bf16` is ~1.4x faster per token (VAL 2.107 vs 2.111) but flips one of
+the 53 greedy tasks, 17 instead of 18 - fine for chatting, not for a tracked
+number, which is why every eval script defaults to fp32. `--dtype int8` is
+1.3x for +0.15 VAL. For bulk generation use
+`procai.sample.generate_batched(model, tok, prompt, k=N, ...)` - k streams per
+step, up to 1,500 tok/s at B=128 on the CPU, and it is exact.
+
 ## Evaluate
 
 ```bash
@@ -261,8 +295,10 @@ with a tokenizer-vs-checkpoint vocab mismatch.
   --traces_in data/rft_traces.jsonl --out checkpoints/procai_v3_rft2.pt --epochs 2
 ```
 
-Generation is the bottleneck: 400 problems x k=4 x 150 tokens took ~54 min on
-the 3070 and yielded 14 checker-correct traces.
+Generation used to be the bottleneck: 400 problems x k=4 x 150 tokens took
+~54 min on the 3070 and yielded 14 checker-correct traces. It is now batched
+(`generate_batched`, k streams per step), so the same job should land around
+13 min - the yield is still the problem, not the clock.
 
 ## Ops
 

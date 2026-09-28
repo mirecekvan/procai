@@ -334,6 +334,45 @@ QUESTION = " The secret access code is"
 NEEDLE_CODES = ("74193", "30652", "88417", "15940", "67208",
                 "43871", "90526", "27164", "51439", "78305")
 
+# Filler is FROZEN on purpose. An earlier version tiled the repo's own .md
+# files, which meant the numbers moved every time a doc was edited - a probe
+# whose result depends on the documentation is not a probe. Tile this instead
+# and the table below is reproducible forever.
+FILLER_TEXT = """
+The history of science shows that progress rarely arrives as a single idea.
+It accumulates slowly, through measurement, disagreement and the patient
+correction of earlier mistakes. A researcher records what she observes, states
+a hypothesis, designs an experiment, and accepts the result even when it is
+uncomfortable. Over time a body of evidence forms, and the parts of it that
+survive repeated testing become the working knowledge of a generation.
+Instruments matter enormously here. A thermometer that reads two degrees high
+will produce two degrees of error in every conclusion drawn with it, and no
+amount of careful reasoning can repair the damage. Calibration is therefore
+part of the work rather than an afterthought, and laboratories that skip it
+tend to discover the problem only after they have published a result.
+Mathematics supplies the language in which these relationships are written.
+A model is an attempt to state, as precisely as the available evidence
+allows, which quantities matter and how they depend on one another. The model
+is never the thing itself. It is a description that can be checked, refined,
+and thrown away when a better description appears. Treating a model as reality
+rather than as a useful fiction is one of the more persistent errors in the
+field, and it is expensive, because a model held too tightly cannot be
+replaced when it stops fitting.
+Engineering follows from all of this. A measurement that cannot be repeated
+by an independent group is not yet a measurement, and a device that cannot be
+maintained by the people who use it will eventually stop being used. Cost
+matters as much as elegance, since an expensive procedure is one that few
+laboratories will ever run. Simplicity, in this sense, is not an aesthetic
+preference. It is a statement about how widely a result can travel.
+The training of a person follows the same logic in miniature. One reads widely
+in the part of the literature that matters, tries the arguments on one's own
+data, and argues in public where the objections can be heard. The goal is not
+to hold a fixed opinion for a lifetime but to keep a method for changing it.
+This is slower than memorizing conclusions and considerably more useful, since
+the field will not stay where it is. Everything above rests on a simple
+habit: write down what you actually did, not what you meant to do.
+"""
+
 
 # ---------------------------------------------------------- 6: needle probe
 @torch.no_grad()
@@ -341,8 +380,8 @@ def sec_needle(dev, ckpt="checkpoints/procai_v3.pt", lengths=None, back_list=Non
     """What context length is actually USABLE (not just feedable)?
 
     The RoPE fix removed the crash; it did not add memory. This measures the
-    thing that matters: hide one fact in N tokens of real text, ask for it, and
-    see whether it comes back. 3 different codes per point, greedy decode.
+    thing that matters: hide one fact in N tokens of text, ask for it, and see
+    whether it comes back. Filler is frozen (FILLER_TEXT), 10 codes per point.
     """
     head("6. needle in context: feedable vs usable")
     m, _ = v3_model(dev, ckpt)
@@ -350,19 +389,27 @@ def sec_needle(dev, ckpt="checkpoints/procai_v3.pt", lengths=None, back_list=Non
         return
     from procai.bpe import BPETokenizer
     tok = BPETokenizer.load("checkpoints/bpe_v3_12000.json")
-    corpus = (open("README.md").read() + "\n" + open("ideas.md").read() + "\n" +
-              open("src/procai/torch_model.py").read())
-    stream = tok.encode(corpus)
+    stream = tok.encode(FILLER_TEXT)                     # frozen, see FILLER_TEXT
     qid = tok.encode(QUESTION)
-    print(f"  filler: real text from this repo, tiled ({len(stream)} distinct tokens), "
+    DOT = next(i for i in stream if tok.decode([i]) == ".")   # bare full stop
+    print(f"  filler: FILLER_TEXT tiled ({len(stream)} tokens per copy), "
           f"{len(NEEDLE_CODES)} codes per point, greedy, 10 new tokens scored")
 
     def ask(L, back, code):
-        """Needle exactly `back` tokens before the question, in L tokens total."""
+        """Needle about `back` tokens before the question, in L tokens total."""
         nid = tok.encode(NEEDLE.format(code=code))
         body = L - len(nid) - len(qid)
         fill = (stream * (body // len(stream) + 2))[:body]
-        p = max(0, body - back)          # back=0 -> needle right before the question
+        # snap the filler's tail back to a sentence end. Without this the
+        # question gets glued onto a half-finished clause at back=0 and the
+        # model just keeps writing prose - that artifact alone scored 0/10
+        # with the number sitting right there in the context.
+        lo, end = max(0, len(fill) - 30), len(fill)
+        while end > lo and fill[end - 1] != DOT:
+            end -= 1
+        if end > lo:                 # only cut when a full stop was in reach
+            fill = fill[:end]
+        p = max(0, len(fill) - back)      # back=0 -> needle right before the question
         ids = fill[:p] + nid + fill[p:] + qid
         t0 = time.time()
         lg, st = m.prefill(torch.tensor([ids], device=dev), None, chunk=1024)
@@ -374,33 +421,66 @@ def sec_needle(dev, ckpt="checkpoints/procai_v3.pt", lengths=None, back_list=Non
             n = int(lg[0].argmax())
             out.append(n)
             lg, st = m.forward_step(torch.tensor([n], device=dev), st)
-        return code in tok.decode(out), tp
+        return code in tok.decode(out), tp, len(fill) - p
 
     def rate(L, back, codes=NEEDLE_CODES):
         res = [ask(L, back, c) for c in codes]
-        return sum(h for h, _ in res), len(res), sum(t for _, t in res) / len(res)
+        return (sum(h for h, _, _ in res), len(res),
+                sum(t for _, t, _ in res) / len(res), res[0][2])
 
     sub("floor: needle and question only, no filler at all (can it copy anything?)")
-    h, n, _ = rate(64, 0)
+    h, n, _, _ = rate(64, 0)
     print(f"  ctx=     64  no filler, 0 tok back   {h}/{n}  {'#' * h}{'.' * (n - h)}")
 
     L = 8192
     sub(f"recall vs distance, fixed context L={L}, {n} codes per point "
         f"(window 512, training seqlen 1024)")
     for back in (back_list or (0, 250, 500, 1000, 2000, 4000)):
-        h, n, _ = rate(L, back)
-        print(f"  needle {back:>5} tok back   {h:>2}/{n}  {'#' * h}{'.' * (n - h)}")
+        h, n, _, d = rate(L, back)
+        print(f"  needle {d:>5} tok back   {h:>2}/{n}  {'#' * h}{'.' * (n - h)}")
 
     sub("does the total length itself break anything? (needle in the middle, 3 codes)")
     for T in (lengths or (1024, 4096, 16384, 65536, 131072, 262144)):
-        h, n, tp = rate(T, T // 2, NEEDLE_CODES[:3])
-        print(f"  ctx={T:>7}  needle {T//2:>6} tok back   {h}/{n}   "
+        h, n, tp, d = rate(T, T // 2, NEEDLE_CODES[:3])
+        print(f"  ctx={T:>7}  needle {d:>6} tok back   {h}/{n}   "
               f"prefill {T} tok in {tp:.2f}s ({T/tp:,.0f} tok/s)")
+
+
+# ------------------------------------------------------- 7: decode throughput
+@torch.no_grad()
+def sec_decode(dev, ckpt="checkpoints/procai_v3.pt", batches=(1, 4, 8, 16, 32, 64, 128), N=150):
+    """Generation speed: precision x batch. The batch is the whole trick.
+
+    Every layer's streaming state is [B, ...], so B streams read the weights
+    once per step instead of B times. Exact - no approximation.
+    """
+    head("7. decode throughput: dtype x batch (aggregate tok/s, CPU)")
+    from procai.torch_model import apply_dtype, model_from_ckpt
+    if not os.path.exists(ckpt):
+        print("  no checkpoint found")
+        return
+    for dt in ("fp32", "bf16"):
+        m, _ = model_from_ckpt(ckpt)          # fresh copy per dtype: .to() is in-place
+        mm = apply_dtype(m, dt)
+        print(f"  --- {dt} ---")
+        for B in batches:
+            ids = torch.randint(0, mm.E.num_embeddings, (B,), device=dev)
+            st = None
+            for _ in range(10):
+                _, st = mm.forward_step(ids, st)
+            t0 = time.time()
+            for _ in range(N):
+                _, st = mm.forward_step(ids, st)
+            if dev == "cuda":
+                torch.cuda.synchronize()
+            el = (time.time() - t0) / N
+            print(f"  B={B:>3}  {el*1000:7.2f} ms/step  {B/el:7.1f} tok/s aggregate"
+                  f"  ({el/B*1000:5.2f} ms per stream-token)  1M tokens in {1e6/(B/el)/60:5.1f} min")
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--sections", default="1,2,3,4,5,6")
+    ap.add_argument("--sections", default="1,2,3,4,5,6,7")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--ckpt", default="checkpoints/procai_v3.pt")
     ap.add_argument("--threads", type=int, default=14)
@@ -427,6 +507,8 @@ def main():
         sec_e2e(dev, a.ckpt, a.gen_tokens)
     if "6" in secs:
         sec_needle(dev, a.ckpt)
+    if "7" in secs:
+        sec_decode(dev, a.ckpt)
     print("\ndone.")
 
 
