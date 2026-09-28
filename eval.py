@@ -37,6 +37,9 @@ def main():
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--device", default="cpu",
                     help="eval device: cpu (default, inference stays CPU) or cuda")
+    ap.add_argument("--dtype", default="fp32", choices=["fp32", "bf16", "int8"],
+                    help="inference precision (procai.torch_model.apply_dtype). "
+                         "fp32 keeps the tracked 2.111 number; bf16 measures 2.1048")
     args = ap.parse_args()
 
     nproc = os.cpu_count() or 16
@@ -45,13 +48,15 @@ def main():
 
     from procai.bpe import BPETokenizer
     from procai.cachev import has_split, split_paths
-    from procai.torch_model import model_from_ckpt
+    from procai.torch_model import apply_dtype, model_from_ckpt
 
     model, ck = model_from_ckpt(args.ckpt, map_location=args.device)
+    model = apply_dtype(model, args.dtype)
     model.to(args.device)
     dev = torch.device(args.device)
     vocab = model.E.num_embeddings
-    print(f"ckpt step={ck.get('step')}, cfg={ck['cfg']}, params={model.n_params()/1e6:.1f}M")
+    print(f"ckpt step={ck.get('step')}, cfg={ck['cfg']}, params={model.n_params()/1e6:.1f}M, "
+          f"dtype={args.dtype}")
 
     def _splits():
         return sorted(p[:-len("_manifest.json")]

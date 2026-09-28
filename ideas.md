@@ -87,6 +87,10 @@ Three things are true at once and they define the next move:
    instrumented, starved. Cheap next probe: raise k to 16 with temp 1.0 on
    only 200 problems and see if the yield curve is flat (capability limit) or
    rising (sampling limit) - that decides between "more k" and "better data".
+   NOTE 2026-09-28: generation is no longer the bottleneck - rft.py batches k
+   streams per step now (exact, ~4x on the 3070: ~54 min -> ~13 min for
+   400x4x150), so a "raise k to 16" probe is cheap on wall clock. The open
+   question is still the 3.5% yield.
 11. **The corpus is the unspent lever (QUEUED NEXT)** - the reasoning mix
    `data/reasoning_bpe_v3_12000` (731M train / 15.0M val tokens over 1.59M
    docs, frozen split 2026-09-21, of which 7,459 are GSM8K solutions) is
@@ -138,22 +142,26 @@ byte-identical to the old path and VAL/53-task are unchanged - pure plumbing,
 deliberately capability-neutral.
 
 **Measured, not guessed** (`longctx_check.py` section 6: one secret code hidden
-in real text, greedy, 10 codes per point, context 8192):
+in text, greedy, 10 codes per point, context 8192, filler frozen in the script
+so the numbers are reproducible):
 
 | needle this far back | exact recall |
 |---|---|
 | 0 tok | 0/10 |
-| 250 tok | 7/10 |
-| 500 tok | 6/10 |
+| 250 tok | **10/10** |
+| 500 tok | 0/10 |
 | 1000 / 2000 / 4000 tok | 0/10 |
 | floor: 64-token context, no filler at all | 6/10 |
+| middle of 1k / 4k / 16k / 65k / 131k / 262k | 0/3 at every length |
 
 Two conclusions, both uncomfortable. (1) The recall cliff sits exactly at the
-512 window edge, 500 -> 1000 tokens back: the window is the memory limit, and
-context *length* never breaks anything on its own (0/3 at 1k, 4k, 16k, 65k,
-131k, 262k; prefill rate flat at ~22k tok/s). (2) The floor is the real
-headline: with nothing else in context the model copies a 5-digit code 6/10
-times. Long context is not the bottleneck - 93M params at ppl 8.3 is. That
+512 window edge: perfect at 250 tokens back, gone by 500. Context *length* on
+its own never breaks anything - 0/3 at every length from 1k to 262k, prefill
+rate flat at ~22k tok/s. (2) The floor is the real headline: with nothing else
+in context the model copies a 5-digit code 6/10 times, and at 0 tokens back it
+answers "not a secret, but a secret" while the number sits in front of it. It
+is pattern-completing, not retrieving - it needs some distance before the
+retrieval signal beats the local repetition of the question's wording. That
 also explains 53-task recall 3/8 and fact 6/14.
 
 Levers, in order of honesty: (a) RAG - no retrain, and it is the
