@@ -24,7 +24,8 @@ is re-fed (2.5x slower for identical output).
 | shape | vocab 12000, `d=640`, 16 blocks, 8 heads, window 512, tied embeddings |
 | tokenizer | byte-level BPE 12000, `checkpoints/bpe_v3_12000.json` (3.79 ch/tok prose) |
 | data | frozen split `data/train_v3full_bpe_v3_12000` - 2.032B train / 42.07M val tokens (1,548,193 / 31,685 docs) |
-| training | 120,000 steps x 32,768 tok = 3.93B tokens (~1.94 epochs), Muon+AdamW hybrid, WSD LR, bf16-mixed |
+| training | 120,000 steps x 16,384 tok (batch 16 x seqlen 1024; `--accum 2` splits the batch, it does not multiply it) = 1.97B tokens (~0.97 epochs, ~21 tok/param = Chinchilla-optimal), Muon+AdamW hybrid, WSD LR, bf16-mixed |
+| training speed | **~8.0k tok/s** steady on the 3070 (2.05 s/step, flat from step 0 to 120000), 69.6 h of pure step time, ~4 days wall clock (2026-09-18 16:59 -> 2026-09-22) with 41 resumes; default 80 W power limit |
 | **VAL loss** | **2.111 (ppl 8.26)** on the frozen val split - 3.928 at step 1k |
 | **53-task eval** | **18 / 53** (arith 1/8, arith2 0/6, fact 6/14, seq 7/10, common 1/7, recall 3/8) |
 | CPU speed | 60 tok/s one conversation (83 with `--dtype bf16`), **1,500 tok/s batched at B=128**; 21 tok/s re-feeding the growing context |
@@ -285,7 +286,7 @@ Notes from the v3 run itself:
 * `--resume` is the normal way to start. It keeps the RNG stream, the step
   counter and the schedule position; optimizer state is validated on load and
   falls back to a fresh optimizer if the saved state is corrupt. The v3 log
-  contains 37 resumes and 15 fresh-optimizer recoveries.
+  contains 41 resumes and 16 fresh-optimizer recoveries.
 * `--ckpt_blocks` (activation checkpointing) and `--accum` are the OOM guards
   that make 93M + seqlen 1024 fit in 8GB VRAM / 16GB RAM.
 * `--compile` is worth ~1.5x step time. The `compiled in 4s` line in the log
@@ -417,6 +418,20 @@ disk now: `mix_v2.jsonl` (9.6 GB / 1.91M docs, the v3 training corpus),
    (better than 2.112) never made it into `procai_v3_best.pt`.
 5. Generation quality is the active bottleneck: 18/53 verifiable tasks,
    arithmetic still near zero, GSM8K pass@4 = 3.5%. `ideas.md` tracks the bets.
+6. **The working tree is missing its venv and weights.** `.venv/`, all
+   `checkpoints/*.pt` and the raw corpora were moved to the desktop trash on
+   2026-09-28 (`~/.local/share/Trash/files/AI/procai/`). Since then
+   `procai-train.service` restart-loops on the missing `.venv/bin/python` and
+   has overwritten `logs/train_v3.log` with "Failed to execute" lines; the
+   original 14,438-line training log survives only in the trash copy. Restore
+   from the trash (or rebuild the venv) and
+   `systemctl --user disable --now procai-train.service`.
+7. **Earlier docs overstated the v3 token count** (3.93B, i.e. batch x accum x
+   seqlen). `train_torch.py` splits `--batch` into `--accum` micro-batches, so a
+   step is 16 x 1024 = 16,384 tokens and the run saw 1.97B tokens. CPU-era
+   training (49M `L12` lineage, fp32, b16/s256) ran at ~1.5k tok/s; `--bf16`
+   on this CPU is 2.3x slower (no AVX512-BF16), so CPU training never used
+   mixed precision.
 
 ## License
 
