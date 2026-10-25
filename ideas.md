@@ -6,12 +6,12 @@ reachable in ~2 weeks on CPU. Otherwise it is poetry, not invention.
 ## Where the lab stands (2026-09-28)
 
 Base model: **v3, 93.0M params, VAL 2.111 (ppl 8.3), 18/53 on the verifiable
-benchmark**, trained 120k steps over 3.93B tokens of a 2.03B-token frozen
+benchmark**, trained 120k steps over 1.97B tokens (~1 epoch) of a 2.03B-token frozen
 corpus. Full numbers in `README.md`; per-run eval in `logs/eval_history.jsonl`.
 
 Three things are true at once and they define the next move:
 
-1. **Pretraining is healthy and running out of easy wins.** 3.93B tokens took
+1. **Pretraining is healthy and running out of easy wins.** 1.97B tokens took
    VAL from 3.93 to 2.11 and the curve was still descending at step 120000.
    Every "make each step teach more" idea (MTP, surprise filter, exotic
    optimizers beyond Muon) has now failed a pilot. The corpus is the lever
