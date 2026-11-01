@@ -1,0 +1,7 @@
+torch>=2.5
+tokenizers
+numpy
+# data collection and rft.py only:
+datasets
+# the-stack-v2 fetcher only:
+# boto3

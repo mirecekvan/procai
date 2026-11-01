@@ -1,4 +1,4 @@
-"""ProcAI - CPU-first PGLR language model (torch)."""
+"""ProcAI - non-transformer language model (PGLR recurrence + sliding-window attention), trained on GPU, built to run on CPU."""
 from .torch_model import (ProcLM, ProcLMv2, ProcBlock, HybridBlock,
                           SlidingWindowAttn, RMSNorm, cosine_lr,
                           model_from_ckpt, surgery_v1_to_v2, cfg_key,

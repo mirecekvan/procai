@@ -1,7 +1,8 @@
-"""Generate / chat with trained ProcAI (CPU, streams token by token).
+"""Generate / chat with trained ProcAI (GPU when present; the model is designed for CPU).
 Usage:
   .venv/bin/python chat.py --prompt "Hello" --n 300
-  .venv/bin/python chat.py --ckpt checkpoints/procai_L12_mix.pt --tok_path checkpoints/bpe_mix8000.json --prompt "Hello"
+  .venv/bin/python chat.py --device cpu --k 8 --prompt "Hello"   # 8 samples, one batch
+  (8k lineages: --ckpt checkpoints/procai_L12_mix.pt --tok_path checkpoints/bpe_mix8000.json)
 """
 import argparse
 import os
@@ -116,7 +117,7 @@ def main():
 
     ckpt = args.ckpt or default_ckpt()
     if not os.path.exists(ckpt):
-        print(f"No checkpoint at {ckpt}. Train one (see README \"Train\") or pass --ckpt/--tok_path.")
+        print(f"No checkpoint at {ckpt}. Train one (see docs/TRAINING.md) or pass --ckpt/--tok_path.")
         return
     tok = load_tok(args.tok_path)
     device = resolve_device(args.device)
