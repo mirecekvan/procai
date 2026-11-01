@@ -117,8 +117,8 @@ def main():
                     help="explicit dataset txt (e.g. data/mix_big.txt); overrides --data/--mb path")
     ap.add_argument("--mb", type=int, default=None)
     ap.add_argument("--min_score", type=int, default=None)
-    ap.add_argument("--tok_path", default="checkpoints/bpe_tokenizer.json",
-                    help="BPE vocab file (fresh run: checkpoints/bpe_mix8000.json + --make_bpe)")
+    ap.add_argument("--tok_path", default="checkpoints/bpe_v3_12000.json",
+                    help="BPE vocab file (fresh vocab: --make_bpe trains one into this path)")
     ap.add_argument("--make_bpe", action="store_true",
                     help="train BPE from the dataset file into --tok_path (no-op if vocab exists there)")
     ap.add_argument("--steps", type=int, default=2000)
@@ -191,7 +191,11 @@ def main():
                     help="activation checkpointing per block: recompute (not store) "
                          "activations in backward. ~+20%% step time for much less "
                          "peak activation memory. OOM guard, default off.")
-    ap.add_argument("--ckpt", default="checkpoints/procai_torch.pt")
+    ap.add_argument("--ckpt", default="checkpoints/procai_v3.pt")
+    ap.add_argument("--stop_at", type=int, default=None,
+                    help="end the run at this step while the LR schedule keeps using "
+                         "--steps (pilots: probe a long run's stable phase without "
+                         "spending the whole run)")
     ap.add_argument("--resume", action="store_true", help="continue from ckpt step")
     ap.add_argument("--save_every", type=int, default=250)
     ap.add_argument("--val_every", type=int, default=1000,
@@ -585,7 +589,8 @@ def main():
     t0 = time.time()
     print(f"precision: {'bf16-mixed (fp32 master, fp32 VAL)' if args.bf16 else 'fp32'}")
     accum = max(1, args.accum)
-    for step in range(start, args.steps + 1):
+    end = min(args.steps, args.stop_at) if args.stop_at else args.steps
+    for step in range(start, end + 1):
         set_lrs(step)
         starts = rng.integers(0, N - args.seqlen - 1, size=args.batch)
         b = torch.tensor(onp.stack([ids[s:s + args.seqlen] for s in starts]), dtype=torch.long)
@@ -626,18 +631,18 @@ def main():
                 src = "held-out tail (LEGACY, rebuild split for comparability)"
             print(f"  VAL loss={vl:.3f} ({src}, {args.val_batches} fixed batches)", flush=True)
 
-    if start <= args.steps:
-        save(args.steps)
+    if start <= end:
+        save(end)
     else:
         # --resume from a ckpt already at/after --steps: the loop did not run,
         # so there is nothing new to persist. Saving here would stamp
         # step=args.steps on weights from a LATER step (e.g. --steps 2000 over
         # a step-120000 ckpt) and rewind the schedule on the next resume.
-        print(f"nothing to train: ckpt is at step {start - 1} >= --steps {args.steps}; "
+        print(f"nothing to train: ckpt is at step {start - 1} >= end step {end}; "
               f"ckpt left untouched")
     if _save_thread[0] is not None:
         _save_thread[0].join()  # never exit with a write in flight
-    print("done. saved" if start <= args.steps else "done.", args.ckpt)
+    print("done. saved" if start <= end else "done.", args.ckpt)
     print("final: " + sample_preview(raw_model, tok, n=100).replace("\n", " ")[:300])
 
 

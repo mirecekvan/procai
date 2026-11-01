@@ -7,7 +7,7 @@ reachable in ~2 weeks on CPU. Otherwise it is poetry, not invention.
 
 Base model: **v3, 93.0M params, VAL 2.111 (ppl 8.3), 18/53 on the verifiable
 benchmark**, trained 120k steps over 1.97B tokens (~1 epoch) of a 2.03B-token frozen
-corpus. Full numbers in `README.md`; per-run eval in `logs/eval_history.jsonl`.
+corpus. Full numbers in `docs/STATUS.md`; per-run eval in `logs/eval_history.jsonl`.
 
 Three things are true at once and they define the next move:
 
@@ -136,7 +136,7 @@ core + retrieves the rest + reasons over it".
 ## 14. Long context - infrastructure done, capability MEASURED not (2026-09-28)
 
 The 8192-token RoPE ceiling and the token-by-token prompt feeding are both
-fixed (`README.md`, "Long context"; harness `scripts/longctx_check.py`), so a
+fixed (`docs/BENCHMARKS.md`, "Long context"; harness `scripts/longctx_check.py`), so a
 1M-token prompt is a 47-second job instead of a 5-hour one. Generations are
 byte-identical to the old path and VAL/53-task are unchanged - pure plumbing,
 deliberately capability-neutral.
@@ -175,7 +175,7 @@ symptom.
 
 ## 15. Long context: the cheapest experiment that would settle it (QUEUED)
 
-Measured, so this is a decision and not a guess (`README.md`, "What a bigger
+Measured, so this is a decision and not a guess (`docs/BENCHMARKS.md`, "What a bigger
 window would cost"): raising the window on the *trained* checkpoint from 512 to
 32768 keeps 3/3 recall at 250 tokens back and turns it into **0/3** at the same
 distance. Untrained long-range attention is worse than none, because the needle

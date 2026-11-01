@@ -1,5 +1,5 @@
 """Honest eval: validation loss on a held-out tail + generation speed.
-Usage: .venv/bin/python eval.py [--ckpt checkpoints/procai_torch.pt] [--batches 50]
+Usage: .venv/bin/python eval.py [--ckpt checkpoints/procai_v3.pt] [--batches 12]
 
 Val set = frozen val split (see procai.cachev) when present, else last 512k
 tokens of the cache with a fixed seed -> comparable across ckpts.

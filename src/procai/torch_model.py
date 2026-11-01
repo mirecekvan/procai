@@ -1,14 +1,14 @@
-"""PGLR in PyTorch CPU (float32, all cores via OpenMP/MKL).
+"""PGLR (parallel gated linear recurrence) language model in PyTorch.
 
-Same math as src/procai/model.py, but float32 + torch ops:
-~5-10x faster per step than autograd/numpy float64, unlocks 30M+ params.
+Trains on CUDA (bf16 mixed), runs anywhere: the single-token decode path is
+memory-bandwidth bound and is tuned for the CPU.
 Recurrence is a parallel associative scan over T (log2(T) vectorized rounds);
-all heavy lifting is big matmuls that saturate 16 threads.
+all heavy lifting is big matmuls.
 
 Three ways to run the same weights, all numerically the same state math
 (verified in scripts/longctx_check.py):
   forward(ids)            whole sequence at once - the training path
-  forward_step(ids, st)   one token, O(1) state, ~53 tok/s CPU
+  forward_step(ids, st)   one token, O(1) state, ~60 tok/s CPU
   prefill(ids, st)        chunked PARALLEL, state carried across chunks -
                           the prompt feeder, ~22k tok/s fp32 on one GPU
 """

@@ -231,7 +231,7 @@ def sec_long(dev, ckpt="checkpoints/procai_v3.pt"):
         return
     from procai.bpe import BPETokenizer
     tok = BPETokenizer.load("checkpoints/bpe_v3_12000.json")
-    text = open("README.md").read()
+    text = open("docs/BENCHMARKS.md").read()
     while len(tok.encode(text)) < 8300:
         text += "\n" + text  # synthetic filler, then append real English at the end
     ids = tok.encode(text)[:8300]
@@ -303,7 +303,7 @@ def sec_e2e(dev, ckpt="checkpoints/procai_v3.pt", n=60):
     from procai.bpe import BPETokenizer
     from procai.sample import generate_stateful
     tok = BPETokenizer.load("checkpoints/bpe_v3_12000.json")
-    base = open("README.md").read()
+    base = open("docs/BENCHMARKS.md").read()
     long_prompt = base
     while len(tok.encode(long_prompt)) < 9000:  # past the old 8192 wall
         long_prompt += "\n" + base
