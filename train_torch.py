@@ -626,10 +626,18 @@ def main():
                 src = "held-out tail (LEGACY, rebuild split for comparability)"
             print(f"  VAL loss={vl:.3f} ({src}, {args.val_batches} fixed batches)", flush=True)
 
-    save(args.steps)
+    if start <= args.steps:
+        save(args.steps)
+    else:
+        # --resume from a ckpt already at/after --steps: the loop did not run,
+        # so there is nothing new to persist. Saving here would stamp
+        # step=args.steps on weights from a LATER step (e.g. --steps 2000 over
+        # a step-120000 ckpt) and rewind the schedule on the next resume.
+        print(f"nothing to train: ckpt is at step {start - 1} >= --steps {args.steps}; "
+              f"ckpt left untouched")
     if _save_thread[0] is not None:
         _save_thread[0].join()  # never exit with a write in flight
-    print("done. saved", args.ckpt)
+    print("done. saved" if start <= args.steps else "done.", args.ckpt)
     print("final: " + sample_preview(raw_model, tok, n=100).replace("\n", " ")[:300])
 
 

@@ -16,11 +16,11 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", str(max(4, NPROC - 2)))
 
 
 def default_ckpt():
-    return "checkpoints/procai_torch.pt"
+    return "checkpoints/procai_v3.pt"
 
 
 def load_tok(tok_path=None):
-    bpe_path = tok_path or "checkpoints/bpe_tokenizer.json"
+    bpe_path = tok_path or "checkpoints/bpe_v3_12000.json"
     if not os.path.exists(bpe_path):
         raise SystemExit(f"tokenizer not found: {bpe_path} (pass --tok_path)")
     from procai.bpe import BPETokenizer
@@ -89,7 +89,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default=None)
     ap.add_argument("--tok_path", default=None,
-                    help="BPE vocab (fresh mix run: checkpoints/bpe_mix8000.json)")
+                    help="BPE vocab (default: v3, checkpoints/bpe_v3_12000.json; 8k lineages: bpe_mix8000.json)")
     ap.add_argument("--prompt", default="Hello, who are you? ")
     ap.add_argument("--n", type=int, default=300)
     ap.add_argument("--temp", type=float, default=0.8)
@@ -116,7 +116,7 @@ def main():
 
     ckpt = args.ckpt or default_ckpt()
     if not os.path.exists(ckpt):
-        print("No checkpoint yet. Train first: .venv/bin/python train_torch.py --data mix --steps 6000")
+        print(f"No checkpoint at {ckpt}. Train one (see README \"Train\") or pass --ckpt/--tok_path.")
         return
     tok = load_tok(args.tok_path)
     device = resolve_device(args.device)

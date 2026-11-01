@@ -24,6 +24,9 @@ from procai.torch_model import model_from_ckpt
 from procai.sample import generate_batched
 
 
+PAD = 0  # padding id for ragged trace batches; masked out of the loss
+
+
 def gold_answer(a):
     mm = re.search(r"####\s*(-?[\d,.]+)", a)
     return mm.group(1).replace(",", "").strip() if mm else None
@@ -47,7 +50,13 @@ def main():
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--epochs", type=int, default=2)
+    ap.add_argument("--force", action="store_true",
+                    help="allow --out to overwrite an existing checkpoint")
     args = ap.parse_args()
+
+    if not args.traces_out and os.path.exists(args.out) and not args.force:
+        raise SystemExit(f"{args.out} already exists - pass a new --out (the default is "
+                         f"the round-1 artifact) or --force to overwrite it")
 
     from datasets import load_dataset
     torch.set_num_threads(8)
@@ -76,11 +85,13 @@ def main():
             for i in range(0, len(idx), 4):
                 bb = [ids_list[j] for j in idx[i:i + 4]]
                 mx = max(len(e) for e in bb)
-                b = torch.tensor([e + [0] * (mx - len(e)) for e in bb],
+                b = torch.tensor([e + [PAD] * (mx - len(e)) for e in bb],
                                  dtype=torch.long, device=args.device)
                 opt.zero_grad()
+                # pad targets are ignored: they used to be scored as real token 0
+                tgt = b[:, 1:].masked_fill(b[:, 1:] == PAD, -100)
                 loss = F.cross_entropy(model(b[:, :-1]).reshape(-1, vocab),
-                                       b[:, 1:].reshape(-1))
+                                       tgt.reshape(-1), ignore_index=-100)
                 loss.backward()
                 opt.step()
                 tot += loss.item()

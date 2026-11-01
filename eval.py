@@ -23,17 +23,17 @@ VAL_TOKENS = 512 * 1024
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", default="checkpoints/procai_torch.pt")
-    ap.add_argument("--tok_path", default="checkpoints/bpe_tokenizer.json",
+    ap.add_argument("--ckpt", default="checkpoints/procai_v3.pt")
+    ap.add_argument("--tok_path", default="checkpoints/bpe_v3_12000.json",
                     help="tokenizer for GEN speed test (must match ckpt vocab)")
-    ap.add_argument("--cache", default="data/fineweb_ids_bpe8000_s4_80M.npy",
+    ap.add_argument("--cache", default="data/train_v3full_bpe_v3_12000",
                     help="val token source: a frozen-split prefix or an .npy "
-                         "(with or without the .npy suffix). Default is the legacy "
-                         "fineweb tail - for any other run pass e.g. "
-                         "data/train_v3full_bpe_v3_12000")
-    ap.add_argument("--batches", type=int, default=50)
+                         "(with or without the .npy suffix). Default is the v3 "
+                         "split; the 8k lineages need their own (e.g. "
+                         "data/mix_big_bpe_mix8000)")
+    ap.add_argument("--batches", type=int, default=12)
     ap.add_argument("--batch", type=int, default=16)
-    ap.add_argument("--seqlen", type=int, default=128)
+    ap.add_argument("--seqlen", type=int, default=1024)
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--device", default="cpu",
                     help="eval device: cpu (default, inference stays CPU) or cuda")
