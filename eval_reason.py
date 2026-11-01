@@ -90,6 +90,17 @@ def greedy_continue(model, tok, prompt, n=12, ctx=128):
     return tok.decode(out)[len(prompt):]
 
 
+def hit_strict(want, cont):
+    """Word-boundary match. The tracked score is a plain substring test, so
+    "7" is hit by "17"/"70", "1" by any "10", "au" by "because". Numbers and
+    <=3-char answers must stand alone; longer words only need a clean start
+    (so "snow" still counts "snowed"). Reported next to the legacy score, never
+    instead of it: eval_history.jsonl stays comparable."""
+    c = cont.lower()
+    tail = r"(?![a-z0-9])" if (want.isdigit() or len(want) <= 3) else ""
+    return re.search(r"(?<![a-z0-9])" + re.escape(want.lower()) + tail, c) is not None
+
+
 HISTORY = "logs/eval_history.jsonl"
 
 
@@ -110,8 +121,8 @@ def show_history():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", default="checkpoints/procai_torch.pt")
-    ap.add_argument("--tok_path", default="checkpoints/bpe_tokenizer.json")
+    ap.add_argument("--ckpt", default="checkpoints/procai_v3.pt")
+    ap.add_argument("--tok_path", default="checkpoints/bpe_v3_12000.json")
     ap.add_argument("--n", type=int, default=12)
     ap.add_argument("--dtype", default="fp32", choices=["auto", "fp32", "bf16", "int8"],
                     help="fp32 keeps the tracked 18/53; auto = bf16 on cuda")
@@ -138,22 +149,26 @@ def main():
     print(f"ckpt step={ck.get('step')} cfg={ck['cfg']} device={dev} dtype={args.dtype}")
 
     t0 = time.time()
-    hits, total, by_kind = 0, 0, {}
+    hits, strict_hits, total, by_kind = 0, 0, 0, {}
     for prompt, want, kind in TASKS:
         cont = greedy_continue(model, tok, prompt, n=args.n)
         ok = want.lower() in cont.lower()
+        ok_s = hit_strict(want, cont)
         hits += ok
+        strict_hits += ok_s
         total += 1
         k = by_kind.setdefault(kind, [0, 0])
         k[0] += ok
         k[1] += 1
-        print(f"  [{'OK' if ok else '--'}] {prompt!r:60s} -> {cont[:60]!r}")
+        mark = "OK" if ok_s else ("~~" if ok else "--")  # ~~ = substring hit only
+        print(f"  [{mark}] {prompt!r:60s} -> {cont[:60]!r}")
     print(f"SCORE {hits}/{total} ({time.time()-t0:.0f}s) " +
           " ".join(f"{k}={v[0]}/{v[1]}" for k, v in by_kind.items()))
+    print(f"STRICT {strict_hits}/{total} (word-boundary; ~~ rows above are substring-only hits)")
     os.makedirs(os.path.dirname(HISTORY) or ".", exist_ok=True)
     rec = {"ts": time.strftime("%Y-%m-%d %H:%M"), "ckpt": args.ckpt,
            "step": ck.get("step"), "cfg": list(ck["cfg"]),
-           "hits": hits, "total": total,
+           "hits": hits, "strict_hits": strict_hits, "total": total,
            "by_kind": {k: list(v) for k, v in by_kind.items()}}
     with open(HISTORY, "a") as f:
         f.write(json.dumps(rec) + "\n")

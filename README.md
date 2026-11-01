@@ -257,6 +257,8 @@ batch 1 with `--ce_chunks` and `--ckpt_blocks` (that is what they are for).
 | `eval_reason.py` | 53 verifiable tasks (arithmetic, facts, sequences, commonsense, recall) with history in `logs/eval_history.jsonl` |
 | `scripts/longctx_check.py` | long-context harness: RoPE at the old 8192 boundary, chunked prefill == `forward_step` == `forward()`, decode past 8192, prefill throughput, identical-text check, needle-recall curve, decode throughput by dtype x batch |
 | `rft.py` | rejection-sampling fine-tune loop (GSM8K, `#### N` checker) |
+| `sft.py` | supervised fine-tune on a `{"text"}` jsonl, weights-only output. **Reconstruction** of the lost sft1 script - see Known gaps #2 |
+| `scripts/build_corpus.py` | corpus recipes recovered from the collector logs (`mix_v2`, `cosmo_v2`, `code_stack`, `code_swh`, partial `reasoning`) |
 | `scripts/best_watch.sh` | best-VAL checkpoint watcher (env-configurable) |
 | `ideas.md` | research idea lab - live bets, parked experiments, verdict numbers |
 
@@ -353,10 +355,20 @@ PYTHONPATH=src .venv/bin/python eval_reason.py --ckpt checkpoints/procai_v3.pt \
 PYTHONPATH=src .venv/bin/python eval_reason.py --history
 ```
 
-`eval.py` defaults to the legacy 8k fineweb tail. For any v3 checkpoint always
-pass `--cache <split prefix>` and the matching `--tok_path`, otherwise VAL is
-computed over 8k-vocab tokens (meaningless) and the run only fails at the end
-with a tokenizer-vs-checkpoint vocab mismatch.
+`chat.py`, `eval.py` and `eval_reason.py` now default to the v3 checkpoint,
+tokenizer and split, and `eval.py` defaults to the training-log protocol
+(12 batches x 16 x 1024), so a bare `python eval.py` reproduces VAL 2.111. For
+the 8k lineages pass `--ckpt`, `--tok_path` and `--cache` explicitly, otherwise
+VAL is computed over the wrong vocab and the run fails at the end with a
+tokenizer-vs-checkpoint mismatch.
+
+`eval_reason.py` scores a task as a hit when the expected answer is a plain
+*substring* of the 12-token continuation, so `"7"` is hit by `17`, `"1"` by any
+`10`, `"au"` by `because`. The tracked 18/53 uses that rule and stays the
+headline so `eval_history.jsonl` remains comparable; every run now also prints
+and logs `STRICT n/53` (word-boundary match, `strict_hits` in the history) and
+marks the substring-only hits `~~`. Quote the strict number when claiming
+reasoning ability.
 
 ## Post-train (RFT)
 
@@ -399,39 +411,48 @@ trains the BPE, `src/procai/cachev.py` builds the frozen split. Corpora on
 disk now: `mix_v2.jsonl` (9.6 GB / 1.91M docs, the v3 training corpus),
 `cosmo_v2.jsonl`, `code_stack.jsonl`, `code_swh.jsonl`, `reasoning.jsonl`.
 
-## Known gaps (as of 2026-09-28)
+## Known gaps (as of 2026-11-01)
 
-1. **The v3 corpus recipe is not reproducible from the repo.** The part list /
-   concat command that produced `data/mix_v2.jsonl` survives only in
-   `logs/mix_v2.log` and `logs/mix_v2_topup.log`. Same for the reasoning
-   corpus builder (`logs/reasoning.log`) - no script, and the resulting
-   `reasoning_bpe_v3_12000` split is committed but never trained on.
-2. **The SFT script is gone.** `checkpoints/procai_v3_sft1.pt` exists and
-   `logs/sft1.log` records it, but the script that made it is untracked.
-   `rft.py` covers only the rejection-sampling phase.
-3. **`procai-dash.service` is a zombie**: it runs `dashboard.py`, which no
-   longer exists, so it restarts every 10s and appends a traceback to
-   `logs/dashboard.log` (3.9 MB of it). Disable it or restore the script:
-   `systemctl --user disable --now procai-dash.service`.
-4. **The best-VAL watcher can miss the final checkpoint.** It copies on new
-   minimums only and exits on its step target, so the step 120000 VAL of 2.111
-   (better than 2.112) never made it into `procai_v3_best.pt`.
-5. Generation quality is the active bottleneck: 18/53 verifiable tasks,
-   arithmetic still near zero, GSM8K pass@4 = 3.5%. `ideas.md` tracks the bets.
-6. **The working tree is missing its venv and weights.** `.venv/`, all
-   `checkpoints/*.pt` and the raw corpora were moved to the desktop trash on
-   2026-09-28 (`~/.local/share/Trash/files/AI/procai/`). Since then
-   `procai-train.service` restart-loops on the missing `.venv/bin/python` and
-   has overwritten `logs/train_v3.log` with "Failed to execute" lines; the
-   original 14,438-line training log survives only in the trash copy. Restore
-   from the trash (or rebuild the venv) and
-   `systemctl --user disable --now procai-train.service`.
+Status of the 2026-09-28 list after the restore/review pass:
+
+1. **The v3 corpus recipe is only partly reproducible.** `scripts/build_corpus.py`
+   now holds the stream lists and per-part caps recovered from
+   `logs/mix_v2*.log`, `cosmo_v2.log`, `code_stack.log`, `code_swh.log`. It cannot
+   give the same bytes: `mix_v2` run 1 resumed an unlogged ~2.6 GB file, and the
+   reasoning corpus has a known GSM8K part (7,459 docs) and ~1.58M docs whose
+   source was never recorded. Treat a rebuild as a new lineage.
+2. **The SFT script was lost; `sft.py` is a reconstruction.** Same job shape as
+   `logs/sft1.log` (800 steps, weights-only output), but hyper-parameters are
+   defaults, not the original's, and it has not been checked against sft1.
+3. **`procai-dash.service` / `dashboard.py`: not restored.** No spec survives
+   (only the traceback spam). The unit stays disabled; delete
+   `~/.config/systemd/user/procai-dash.service` if you do not want it back.
+4. **Fixed:** the best-VAL watcher used to exit on its step target before checking
+   the last VAL line, which is why step 120000 (VAL 2.111) never reached
+   `procai_v3_best.pt`. `scripts/best_watch.sh` now does the best-check first and
+   exits only once the final save has landed.
+5. Generation quality is the active bottleneck: 18/53 *substring* tasks (see
+   *Evaluate* for the strict score), arithmetic still near zero, GSM8K
+   pass@4 = 3.5%. `ideas.md` tracks the bets.
+6. **Restore status.** The weights, corpora and token caches that went to the
+   trash on 2026-09-28 were put back on 2026-10-26 (nothing is left in the trash
+   for this project). Still gone: the original 14,438-line `logs/train_v3.log`
+   (overwritten by `procai-train.service`'s restart loop), the old `.venv/`
+   (recreate it per *Setup*), and `data/rft_traces.jsonl` / `procai_v3_rft2.pt`, which
+   never existed (the rft2 run died at `kept=2`). `procai-train.service` is
+   **disabled**: v3 finished at step 120000, and the unit's `systemd-inhibit`
+   wrapper also fails with "Access denied" outside an interactive session, so
+   re-enable it only after fixing that.
 7. **Earlier docs overstated the v3 token count** (3.93B, i.e. batch x accum x
    seqlen). `train_torch.py` splits `--batch` into `--accum` micro-batches, so a
    step is 16 x 1024 = 16,384 tokens and the run saw 1.97B tokens. CPU-era
    training (49M `L12` lineage, fp32, b16/s256) ran at ~1.5k tok/s; `--bf16`
    on this CPU is 2.3x slower (no AVX512-BF16), so CPU training never used
    mixed precision.
+8. **Fixed in the 2026-11-01 review:** `train_torch.py` stamped `step=--steps` on
+   the final save even when `--resume` started past it (weights from step N,
+   label < N); `rft.py` trained on pad tokens as if they were token 0 and its
+   default `--out` silently overwrote `procai_v3_rft1.pt`.
 
 ## License
 
