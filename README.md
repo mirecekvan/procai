@@ -11,26 +11,46 @@ layers, so generation costs the same per token at position 100 and position
 | | |
 |---|---|
 | parameters | 93.0M (16 blocks: 14 recurrent + 2 sliding-window attention, `d=640`, vocab 12k) |
-| training | 120,000 steps, 1.97B tokens (~21 tokens/parameter), 1 epoch, from scratch |
-| held-out loss | **2.111** (perplexity 8.3) on a frozen validation split |
+| training | 120,000 steps from scratch (1.97B tokens, ~21 tokens/parameter), then 14,500 continuation steps (0.24B tokens) on synthetic tasks + replay |
 | decode, CPU (i7-11800H) | ~60 tok/s one conversation, ~1,500 tok/s batched (B=128) |
 | decode, GPU (3070 Laptop) | ~190 tok/s one conversation, ~11,900 tok/s batched (B=64) |
 | prompt prefill | 1M tokens in ~45 s on the GPU, under 1 GiB of memory |
-| state per conversation | ~1.35M numbers (~5 MB), independent of length |
+| state per conversation | ~1.35M numbers (~5 MB), independent of length: save, restore and fork it (`docs/USAGE.md`) |
+
+Speeds were measured on the v3 base; the architecture is unchanged in v3.1.
+
+## Two checkpoints
+
+| | **v3** (base) | **v3.1** (continued) |
+|---|---|---|
+| 53 simple tasks, substring (`eval_reason.py`) | 18/53 | **36/53** |
+| same, first thing written must be the answer | 15/53 | **34/53** |
+| held-out arithmetic (400 problems never trained on) | 9 (2 %) | **252 (63 %)** |
+| loss on text without digits | **2.234** | 2.283 (+5 % perplexity) |
+| numbers are tokenized | irregularly (`125` = `' 1','25'`) | one digit per token |
+
+v3.1 is v3 plus a short continuation on synthetic tasks with **loss on the answer only**, the numbers split
+into digits, and a replay of the original corpus. It needs the digit tokenizer, which the release file embeds.
+How it was found and what each stage did: [`docs/REASONING_PLAN.md`](docs/REASONING_PLAN.md).
 
 ## What this is, honestly
 
-A research artifact, not an assistant. It writes fluent English and then gets
-things wrong: on a 53-task check it scores 18/53 by substring match (**17/53**
-with word-boundary matching), and real arithmetic is **0 of 14**. Recall from the
-prompt works inside the 512-token attention window and collapses just outside it
-(measured, `docs/BENCHMARKS.md`). 93M parameters and perplexity 8.3 are the
-limit; the plumbing is not.
+A research artifact, not an assistant. It writes fluent English and then gets things wrong.
 
-What it is good for: a small, fully reproducible, non-transformer baseline whose
-speed and memory behaviour are measured end to end, plus a lab notebook that keeps
-the negative results (multi-token prediction, surprise filtering, four alternative optimizers,
-rejection-sampling fine-tuning, supervised fine-tuning: none beat the base model).
+* **Format was the biggest problem, and it is fixed.** The base model knew most answers but kept writing web
+  text instead of the answer (ranking the right answer first: 31/53; greedy: 17/53). Short answer-first training
+  moved it to 34/53.
+* **It computes short numbers, not numbers.** Held-out 2-3 digit add / subtract are 68-88 %, but products above
+  12x12 are 25 %, division 30 %, and **4-digit addition is 1 of 40**: it learned a procedure for the sizes it was
+  trained on, with no length generalisation. `27 + 35` gets answered `64`.
+* **Facts it does not know stay wrong** (capital of France, largest planet, symbol of gold): that is the 93M
+  parameters, and the 53 tasks are the test set, not training data.
+* Recall from the prompt works inside the 512-token attention window and collapses just outside it
+  (`docs/BENCHMARKS.md`).
+
+What it is good for: a small, fully reproducible, non-transformer baseline whose speed and memory behaviour are
+measured end to end, plus a lab notebook that keeps the negative results (multi-token prediction, surprise
+filtering, four alternative optimizers, rejection-sampling and reasoning-mix fine-tuning).
 
 ## Quickstart
 
@@ -39,23 +59,25 @@ python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-The weights are not in this repository (`checkpoints/procai_v3.pt` is 775 MB and
-is not published yet), so you need either them or a retrain (`docs/TRAINING.md`).
-With a checkpoint and `checkpoints/bpe_v3_12000.json`:
+The weights are not in this repository and are not published yet. `scripts/export_release.py` makes the release
+files (`procai_v3_1_fp32.pt` 373 MB, `procai_v3_1_bf16.pt` 187 MB, identical results, tokenizer embedded,
+loadable with `weights_only=True`). Retraining is described in `docs/TRAINING.md`. With a release file:
 
 ```bash
-python chat.py --prompt "The history of science shows that " --n 100
-python chat.py --device cpu --k 8 --prompt "Once upon a time"   # 8 samples in one batch
+python chat.py --ckpt procai_v3_1_bf16.pt --prompt "What is 27 + 35? Answer:" --n 10
+python chat.py --ckpt procai_v3_1_bf16.pt --device cpu --k 8 --prompt "The history of science shows that "
+python scripts/state_demo.py --ckpt procai_v3_1_fp32.pt --tok_path checkpoints/bpe_v3_12000_digits.json
 ```
 
-`chat.py` uses the GPU when there is one (`--device cpu` to force the CPU, which
-is what the model is designed for).
+`chat.py` uses the GPU when there is one (`--device cpu` for the CPU, which is what the model is designed for).
 
 ## Reproduce the numbers
 
 ```bash
-PYTHONPATH=src python eval.py            # held-out loss, 2.111
-PYTHONPATH=src python eval_reason.py     # 53-task check: SCORE and STRICT
+PYTHONPATH=src python eval_reason.py --ckpt checkpoints/procai_v3_stage3.pt --tok_path checkpoints/bpe_v3_12000_digits.json
+PYTHONPATH=src python scripts/eval_arith.py --ckpt checkpoints/procai_v3_stage3.pt --tok_path checkpoints/bpe_v3_12000_digits.json
+PYTHONPATH=src python scripts/eval_numberless.py --ckpts checkpoints/procai_v3.pt checkpoints/procai_v3_stage3.pt
+PYTHONPATH=src python eval.py            # v3 base held-out loss, 2.111
 python scripts/longctx_check.py          # prefill == step == forward, 1M-token prefill, recall curve
 ```
 
@@ -67,7 +89,9 @@ python scripts/longctx_check.py          # prefill == step == forward, 1M-token 
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | speed, cost per million tokens, long-context behaviour |
 | [`docs/TRAINING.md`](docs/TRAINING.md) | setup, training command, data, evaluation, post-training |
 | [`docs/USAGE.md`](docs/USAGE.md) | generation, CPU vs GPU, dtypes |
-| [`docs/STATUS.md`](docs/STATUS.md) | current results, model lineage, known gaps |
+| [`docs/MODEL_CARD.md`](docs/MODEL_CARD.md) | draft model card for a weights release (files, measured results, limits, open licence questions) |
+| [`docs/REASONING_PLAN.md`](docs/REASONING_PLAN.md) | why the base failed the 53 tasks, what fixed it, stage-by-stage numbers |
+| [`docs/STATUS.md`](docs/STATUS.md) | v3 base results, model lineage, known gaps |
 | [`docs/ideas.md`](docs/ideas.md) | experiment log: bets, parked ideas, verdict numbers |
 
 ## License

@@ -102,6 +102,23 @@ Three things are true at once and they define the next move:
    of work to start. Care: reasoning VAL is a different split, never mix the
    two numbers.
 
+   **RESULT 2026-11-02 (pilot, 2000 steps from v3 step 120000, half LR, no final anneal, control
+   on the original corpus with identical settings):**
+
+   | | VAL original corpus | VAL reasoning split | 53 tasks |
+   |---|---|---|---|
+   | v3 (step 120000, annealed) | 2.111 | 2.247 | 18/53 |
+   | + reasoning mix | 2.301 | **1.945** | 15/53 |
+   | + original corpus (control) | 2.136 | 2.268 | 18/53 |
+
+   Verdict: **a domain shift, not a general gain.** The reasoning mix lowers loss on its own
+   distribution by 0.30 (vs. control) and pays 0.165 on the original one (the control itself
+   drifts +0.025 from re-warming an annealed model); the 53 tasks go down, not up (fact 6 -> 3).
+   More reasoning tokens do not make this model reason; they make it better at reasoning-shaped
+   text. Neither run was annealed at the end, so the gap would shrink somewhat, but not change sign
+   on the original corpus. Do not run it as a full continuation. See `docs/REASONING_PLAN.md` for
+   the plan that targets the actual failure (format + digit-aligned arithmetic).
+
 ## Shelved / dead
 
 - (nothing yet - dead ideas get deleted, not fertilized)

@@ -53,6 +53,14 @@ def load_ckpt_torch(path, device="cpu", threads=None, dtype="auto"):
     return model
 
 
+def tokenizer_for(model, tok_path):
+    """--tok_path wins; else the tokenizer embedded in a release checkpoint; else the v3 default."""
+    if tok_path is None and getattr(model, "tokenizer_json", None):
+        from procai.bpe import BPETokenizer
+        return BPETokenizer.from_json(model.tokenizer_json)
+    return load_tok(tok_path)
+
+
 def generate_torch(model, tok, prompt, n=300, temp=0.8, top_k=40, top_p=0.0,
                    rep_penalty=1.0, ctx=512, prefill_chunk=1024, k=1, report=True):
     """k=1 is the ordinary single conversation (bit-exact generate_stateful).
@@ -119,9 +127,9 @@ def main():
     if not os.path.exists(ckpt):
         print(f"No checkpoint at {ckpt}. Train one (see docs/TRAINING.md) or pass --ckpt/--tok_path.")
         return
-    tok = load_tok(args.tok_path)
     device = resolve_device(args.device)
     model = load_ckpt_torch(ckpt, device=device, dtype=args.dtype)
+    tok = tokenizer_for(model, args.tok_path)
     out = generate_torch(model, tok, args.prompt, n=args.n, temp=args.temp,
                          top_k=args.top_k, top_p=args.top_p,
                          rep_penalty=args.rep_penalty, ctx=args.ctx,

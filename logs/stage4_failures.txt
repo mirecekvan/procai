@@ -1,0 +1,29 @@
+
+
+
+changed stage3 -> stage4 (FIRST):
+  LOST   [arith2] 'What is 7 + 8 + 5? Answer:' -> '30 '
+  LOST   [fact] 'The chemical symbol for water is' -> 'W. The chemical symb'
+  GAINED [seq] '1, 1, 2, 3, 5, 8,' -> '13 '
+
+still wrong in stage4:
+  [arith ] 'What is 100 - 37? Answer:'                  want='63'      got='6 '
+  [arith ] 'What is 144 divided by 12? Answer:'         want='12'      got='14 '
+  [arith ] 'What is 9 times 7? Answer:'                 want='63'      got='71 '
+  [arith2] 'What is 7 + 8 + 5? Answer:'                 want='20'      got='30 '
+  [arith2] 'Two dozen eggs is how many? Answer:'        want='24'      got='18 '
+  [arith2] 'legs. Two spiders have how many? Answer:'   want='16'      got='24 '
+  [fact  ] 'The capital of France is'                   want='paris'   got='Berlin. '
+  [fact  ] 'he largest planet in our solar system is'   want='jupiter' got='Saturn. Saturn is th'
+  [fact  ] 'The chemical symbol for water is'           want='h2o'     got='W. The chemical symb'
+  [fact  ] 'The chemical symbol for gold is'            want='au'      got='G. '
+  [fact  ] 'The planet closest to the Sun is'           want='mercury' got='the Earth. The plane'
+  [fact  ] 'Humans need to breathe in'                  want='oxygen'  got='and out of our bodie'
+  [fact  ] 'A year has how many months? Answer:'        want='12'      got='25 '
+  [seq   ] '100, 90, 80,'                               want='70'      got='100, 100, 100,'
+  [seq   ] 'Red, orange, yellow, green, blue,'          want='indigo'  got='purple, brown, bluis'
+  [common] 'Fire is'                                    want='hot'     got='a very important par'
+  [common] 'Ice is'                                     want='cold'    got='the most common form'
+  [common] 'A bird can'                                 want='fly'     got='swim. '
+  [common] 'A place where books are kept is a'          want='library' got='bookstore. '
+  [recall] 'vers, drums, lanterns. The last item was'   want='lanterns' got='lantern '

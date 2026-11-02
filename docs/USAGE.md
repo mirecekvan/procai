@@ -44,3 +44,20 @@ $ chat.py --device cuda --k 8 --prompt "..." --n 200
 
 `eval.py` and `eval_reason.py` take the same `--device`; the 53-task score is
 identical on both (18/53) and runs 30 s -> 11 s on the GPU.
+
+## Save, restore and fork a conversation
+
+The whole memory of a conversation is the model's streaming state: at most
+~1.35M numbers (5.5 MB in fp32, fewer for a prompt shorter than the 512 window),
+independent of how long the conversation was. `procai.state` writes it to a file
+and reads it back; `repeat_state` branches one conversation into k.
+
+```bash
+python scripts/state_demo.py --prompt "The history of science shows that " --k 4
+```
+
+The demo feeds the prompt once, saves the state, restores it, and checks that the
+restored continuation is identical (greedy) to both the in-memory one and the
+ordinary prompt-to-text path; then it forks k sampled continuations from the
+saved state without re-reading the prompt. The state file loads with
+`weights_only=True`.

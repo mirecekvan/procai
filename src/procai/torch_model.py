@@ -651,7 +651,10 @@ def model_from_ckpt(ckpt_path, map_location="cpu"):
     (apply_dtype("auto"), model_device) then saw a CPU model and silently
     picked the wrong optimisation.
     """
-    ck = torch.load(ckpt_path, map_location=map_location, weights_only=False)
+    try:  # plain tensors/dicts/ints load without running pickle code (release files)
+        ck = torch.load(ckpt_path, map_location=map_location, weights_only=True)
+    except Exception:  # older training ckpts carry objects weights_only refuses
+        ck = torch.load(ckpt_path, map_location=map_location, weights_only=False)
     cfg = ck.get("cfg", (8000, 512, 8))
     if len(cfg) == 3:
         vocab, d, layers = cfg
@@ -676,6 +679,7 @@ def model_from_ckpt(ckpt_path, map_location="cpu"):
     if allowed:
         print(f"note: {len(allowed)} new gate biases start fresh (forget-bias upgrade)")
     model.load_state_dict(ck["sd"], strict=False)
+    model.tokenizer_json = ck.get("tokenizer_json")  # release files embed their tokenizer
     if isinstance(map_location, (str, torch.device)):
         model.to(map_location)   # see the docstring: map_location is the real target
     return model.eval(), ck

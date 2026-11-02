@@ -84,10 +84,13 @@ def greedy_continue(model, tok, prompt, n=12, ctx=128):
     from procai.torch_model import model_device
     dev = model_device(model)
     out = tok.encode(prompt)
+    n0 = len(out)
     for _ in range(n):
         w = torch.tensor([out[-ctx:]], dtype=torch.long, device=dev)
         out.append(int(model(w)[0, -1].argmax()))
-    return tok.decode(out)[len(prompt):]
+    # decode only the NEW ids. decode(out)[len(prompt):] was off by one: the tokenizer
+    # adds a leading space, so the last character of the prompt leaked into the answer
+    return tok.decode(out[n0:])
 
 
 def hit_strict(want, cont):
@@ -99,6 +102,22 @@ def hit_strict(want, cont):
     c = cont.lower()
     tail = r"(?![a-z0-9])" if (want.isdigit() or len(want) <= 3) else ""
     return re.search(r"(?<![a-z0-9])" + re.escape(want.lower()) + tail, c) is not None
+
+
+def hit_first(want, cont):
+    """The FIRST answer the model writes must be the expected one. This is the honest score:
+    the other two accept the answer anywhere in 12 tokens, so a model that echoes the question
+    ("144 / 12 =" for 144 / 12) or lists numbers ("10, 11, 12, ...") can pass by luck.
+    Numbers: the first number in the continuation. Words: the first word (a longer expected
+    word may be followed by a suffix: snow -> snowy)."""
+    c, w = cont.lower(), want.lower()
+    if re.fullmatch(r"\d+", w):
+        m = re.search(r"\d+", c)
+        return bool(m) and m.group(0) == w
+    m = re.search(r"[a-z0-9]+", c)
+    if not m:
+        return False
+    return m.group(0) == w or (len(w) > 3 and m.group(0).startswith(w))
 
 
 HISTORY = "logs/eval_history.jsonl"
@@ -130,6 +149,7 @@ def main():
                     help="cuda only makes this benchmark ~7x faster to run; the "
                          "score is the same (greedy, no sampling)")
     ap.add_argument("--history", action="store_true", help="print score table and exit")
+    ap.add_argument("--no_log", action="store_true", help="do not append to logs/eval_history.jsonl")
     args = ap.parse_args()
 
     if args.history:
@@ -149,13 +169,14 @@ def main():
     print(f"ckpt step={ck.get('step')} cfg={ck['cfg']} device={dev} dtype={args.dtype}")
 
     t0 = time.time()
-    hits, strict_hits, total, by_kind = 0, 0, 0, {}
+    hits, strict_hits, first_hits, total, by_kind = 0, 0, 0, 0, {}
     for prompt, want, kind in TASKS:
         cont = greedy_continue(model, tok, prompt, n=args.n)
         ok = want.lower() in cont.lower()
         ok_s = hit_strict(want, cont)
         hits += ok
         strict_hits += ok_s
+        first_hits += hit_first(want, cont)
         total += 1
         k = by_kind.setdefault(kind, [0, 0])
         k[0] += ok
@@ -165,10 +186,13 @@ def main():
     print(f"SCORE {hits}/{total} ({time.time()-t0:.0f}s) " +
           " ".join(f"{k}={v[0]}/{v[1]}" for k, v in by_kind.items()))
     print(f"STRICT {strict_hits}/{total} (word-boundary; ~~ rows above are substring-only hits)")
+    print(f"FIRST {first_hits}/{total} (the first number/word written is the answer: no echo, no lists)")
+    if args.no_log:
+        return
     os.makedirs(os.path.dirname(HISTORY) or ".", exist_ok=True)
     rec = {"ts": time.strftime("%Y-%m-%d %H:%M"), "ckpt": args.ckpt,
            "step": ck.get("step"), "cfg": list(ck["cfg"]),
-           "hits": hits, "strict_hits": strict_hits, "total": total,
+           "hits": hits, "strict_hits": strict_hits, "first_hits": first_hits, "total": total,
            "by_kind": {k: list(v) for k, v in by_kind.items()}}
     with open(HISTORY, "a") as f:
         f.write(json.dumps(rec) + "\n")

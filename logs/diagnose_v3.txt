@@ -1,0 +1,36 @@
+
+
+
+ckpt checkpoints/procai_v3.pt step=120000
+
+== E. how numbers are tokenized
+  '17 + 25 = 42'     -> [' 17', ' +', ' 25', ' =', ' 42']
+  '144 / 12 = 12'    -> [' 14', '4', ' /', ' 12', ' =', ' 12']
+  '125'              -> [' 1', '25']
+  '84721'            -> [' 8', '47', '21']
+  '2024'             -> [' 20', '24']
+
+== A. decode offset in eval_reason.greedy_continue
+  prompt 'The capital of France is' (len 24), decode(encode(prompt)) = ' The capital of France is' (len 25)
+  => decode(out)[len(prompt):] starts with the prompt's last char 's'
+
+== B. knowledge: rank the right answer among same-kind answers (log-prob)
+  arith   ranks gold first 0/8   (chance ~0.6)
+  arith2  ranks gold first 0/6   (chance ~0.5)
+  fact    ranks gold first 10/14   (chance ~1.0)
+  seq     ranks gold first 8/10   (chance ~0.8)
+  common  ranks gold first 6/7   (chance ~1.0)
+  recall  ranks gold first 7/8   (chance ~0.9)
+  ALL     31/53
+
+== C. greedy, 3 solved examples of the same kind in front (leave-one-out)
+  arith   zero-shot 1/8  few-shot 1/8
+  arith2  zero-shot 0/6  few-shot 0/6
+  fact    zero-shot 5/14  few-shot 3/14
+  seq     zero-shot 7/10  few-shot 5/10
+  common  zero-shot 1/7  few-shot 1/7
+  recall  zero-shot 3/8  few-shot 3/8
+  ALL     zero-shot 17/53  few-shot 13/53   (strict word-boundary, no prompt echo)
+
+== D. arithmetic probe (few-shot 5, 60 random 2-digit +/-)
+  0/60 correct  (chance level is ~0)

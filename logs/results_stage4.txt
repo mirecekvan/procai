@@ -1,0 +1,21 @@
+== stage4  (checkpoints/procai_v3_stage4.pt, tokenizer checkpoints/bpe_v3_12000_digits.json)  2026-11-02 17:14
+-- 53 tasks
+ckpt step=138000
+SCORE 35/53 (10s) arith=6/8 arith2=3/6 fact=8/14 seq=8/10 common=3/7 recall=7/8
+STRICT 35/53 (word-boundary; ~~ rows above are substring-only hits)
+FIRST 33/53 (the first number/word written is the answer: no echo, no lists)
+-- held-out arithmetic (40 per tier)
+add2      25/40
+sub2      36/40
+add3      25/40
+sub3      28/40
+times12   28/40
+times25   14/40
+div       13/40
+sum3      22/40
+prec      20/40
+word2     39/40
+add4       0/40
+HELD-OUT TOTAL (in-range tiers) 250/400  = 62%
+-- held-out loss, digit-tokenized replay split
+VAL loss=2.120 ppl=8.3 (12 batches, 10s)

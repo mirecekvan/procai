@@ -1,0 +1,6 @@
+07:45 ckpt step=121000 SCORE 26/53 (14s) arith=2/8 arith2=2/6 fact=5/14 seq=7/10 common=4/7 recall=6/8 STRICT 26/53 (word-boundary; ~~ rows above are substring-only hits) 
+08:12 ckpt step=122000 SCORE 26/53 (14s) arith=2/8 arith2=2/6 fact=6/14 seq=7/10 common=3/7 recall=6/8 STRICT 26/53 (word-boundary; ~~ rows above are substring-only hits) 
+08:38 ckpt step=123000 SCORE 26/53 (14s) arith=2/8 arith2=2/6 fact=6/14 seq=6/10 common=4/7 recall=6/8 STRICT 26/53 (word-boundary; ~~ rows above are substring-only hits) 
+09:06 ckpt step=124000 SCORE 28/53 (14s) arith=2/8 arith2=3/6 fact=6/14 seq=7/10 common=3/7 recall=7/8 STRICT 28/53 (word-boundary; ~~ rows above are substring-only hits) 
+09:32 ckpt step=125000 SCORE 30/53 (13s) arith=3/8 arith2=2/6 fact=8/14 seq=8/10 common=2/7 recall=7/8 STRICT 30/53 (word-boundary; ~~ rows above are substring-only hits) 
+09:58 ckpt step=126000 SCORE 31/53 (13s) arith=3/8 arith2=2/6 fact=8/14 seq=8/10 common=3/7 recall=7/8 STRICT 31/53 (word-boundary; ~~ rows above are substring-only hits) 

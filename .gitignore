@@ -32,3 +32,6 @@ huggingface_token*
 # OS
 .DS_Store
 Thumbs.db
+
+# Release artifacts (scripts/export_release.py)
+release/
