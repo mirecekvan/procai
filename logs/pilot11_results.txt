@@ -1,0 +1,10 @@
+procai_v3 on train_v3full: VAL loss=2.111
+procai_v3 on reasoning: VAL loss=2.247
+procai_v3 53-task: SCORE 18/53 (10s) arith=1/8 arith2=0/6 fact=6/14 seq=7/10 common=1/7 recall=3/8 STRICT 17/53 (word-boundary; ~~ rows above are substring-only hits) 
+pilot11_reasoning on train_v3full: VAL loss=2.301
+pilot11_reasoning on reasoning: VAL loss=1.945
+pilot11_reasoning 53-task: SCORE 15/53 (10s) arith=1/8 arith2=0/6 fact=3/14 seq=7/10 common=2/7 recall=2/8 STRICT 15/53 (word-boundary; ~~ rows above are substring-only hits) 
+pilot11_control on train_v3full: VAL loss=2.136
+pilot11_control on reasoning: VAL loss=2.268
+pilot11_control 53-task: SCORE 18/53 (10s) arith=1/8 arith2=0/6 fact=4/14 seq=7/10 common=2/7 recall=4/8 STRICT 18/53 (word-boundary; ~~ rows above are substring-only hits) 
+EVALDONE

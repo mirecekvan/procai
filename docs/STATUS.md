@@ -32,7 +32,8 @@ doubt use `procai_v3.pt`; when comparing across runs use the `*_best.pt` line.
 |---|---|---|---|---|---|
 | `procai_L12_mix` | 49.1M | 8000 | 3.648 (legacy tail) | 3/53 | superseded |
 | `procai_L12_big` | 49.1M | 8000 | 3.452 (frozen split) | 3/53 | superseded |
-| `procai_v3` | 93.0M | 12000 | **2.111** (frozen split) | **18/53** | **in use** |
+| `procai_v3` | 93.0M | 12000 | **2.111** (frozen split) | **18/53** | base |
+| `procai_v3_1` (stage 3) | 93.0M | 12000, digit-split numbers | 2.127 (digit-split replay split) | **36/53** (34 first-answer) | **release candidate**, see `docs/REASONING_PLAN.md` |
 
 Frozen-val numbers only compare inside a lineage (same split, same protocol),
 and the 8k lineages predate the 53-task benchmark, so their 53-task numbers come

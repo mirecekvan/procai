@@ -1,0 +1,24 @@
+
+
+
+stage3: tasks where the FIRST answer is wrong
+[arith ] 'What is 100 - 37? Answer:'                        want='63'      got='6 '
+[arith ] 'What is 144 divided by 12? Answer:'               want='12'      got='14 '
+[arith ] 'What is 9 times 7? Answer:'                       want='63'      got='71 '
+[arith2] 'Two dozen eggs is how many? Answer:'              want='24'      got='18 '
+[arith2] 'has 8 legs. Two spiders have how many? Answer:'   want='16'      got='22 '
+[fact  ] 'The capital of France is'                         want='paris'   got='Louis XIV. The capital'
+[fact  ] 'The largest planet in our solar system is'        want='jupiter' got='Saturn. Saturn is the '
+[fact  ] 'The chemical symbol for gold is'                  want='au'      got='Cu. '
+[fact  ] 'The planet closest to the Sun is'                 want='mercury' got='the sun. The planet is'
+[fact  ] 'Humans need to breathe in'                        want='oxygen'  got='and out of our bodies '
+[fact  ] 'A year has how many months? Answer:'              want='12'      got='24 '
+[seq   ] '1, 1, 2, 3, 5, 8,'                                want='13'      got='11 '
+[seq   ] '100, 90, 80,'                                     want='70'      got='100, 100, 100,'
+[seq   ] 'Red, orange, yellow, green, blue,'                want='indigo'  got='purple, brown, brownie'
+[common] 'Fire is'                                          want='hot'     got='a very important part '
+[common] 'Ice is'                                           want='cold'    got='a very important facto'
+[common] 'A bird can'                                       want='fly'     got='swim. '
+[common] 'A place where books are kept is a'                want='library' got='bookstore. The booksto'
+[recall] 'rs, rivers, drums, lanterns. The last item was'   want='lanterns' got='lantern '
+19 wrong, 34 right

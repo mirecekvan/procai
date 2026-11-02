@@ -1,0 +1,26 @@
+
+
+
+22 of 53 tasks: gold NOT first even when ranked against alternatives
+[arith ] ...'What is 17 + 25? Answer:'                               gold='42'       model prefers='12'       (gold rank 9/13)
+[arith ] ...'What is 100 - 37? Answer:'                              gold='63'       model prefers='50'       (gold rank 8/13)
+[arith ] ...'What is 12 times 8? Answer:'                            gold='96'       model prefers='12'       (gold rank 5/13)
+[arith ] ...'What is 144 divided by 12? Answer:'                     gold='12'       model prefers='14'       (gold rank 4/12)
+[arith ] ...'What is 15 + 27 + 8? Answer:'                           gold='50'       model prefers='12'       (gold rank 6/13)
+[arith ] ...'What is 9 times 7? Answer:'                             gold='63'       model prefers='10'       (gold rank 4/13)
+[arith ] ...'What is 50 divided by 5? Answer:'                       gold='10'       model prefers='50'       (gold rank 4/12)
+[arith ] ...'What is 200 - 75? Answer:'                              gold='125'      model prefers='50'       (gold rank 4/13)
+[arith2] ...' 3 apples. She buys 4 more. How many apples? Answer:'   gold='7'        model prefers='6'        (gold rank 5/10)
+[arith2] ...'A box has 5 red and 3 blue balls. Total? Answer:'       gold='8'        model prefers='7'        (gold rank 2/10)
+[arith2] ...'10 pages on Monday and 15 on Tuesday. Total? Answer:'   gold='25'       model prefers='8'        (gold rank 8/11)
+[arith2] ...'What is 7 + 8 + 5? Answer:'                             gold='20'       model prefers='7'        (gold rank 11/12)
+[arith2] ...'Two dozen eggs is how many? Answer:'                    gold='24'       model prefers='7'        (gold rank 5/11)
+[arith2] ...'pider has 8 legs. Two spiders have how many? Answer:'   gold='16'       model prefers='8'        (gold rank 4/12)
+[fact  ] ...'The capital of France is'                               gold='Paris'    model prefers='Berlin'   (gold rank 2/14)
+[fact  ] ...'The largest planet in our solar system is'              gold='Jupiter'  model prefers='Mercury'  (gold rank 2/14)
+[fact  ] ...'The chemical symbol for gold is'                        gold='Au'       model prefers='12'       (gold rank 4/14)
+[fact  ] ...'A year has how many months? Answer:'                    gold='12'       model prefers='2'        (gold rank 2/20)
+[seq   ] ...'1, 1, 2, 3, 5, 8,'                                      gold='13'       model prefers='11'       (gold rank 2/14)
+[seq   ] ...'100, 90, 80,'                                           gold='70'       model prefers='80'       (gold rank 4/16)
+[common] ...'Ice is'                                                 gold='cold'     model prefers='hot'      (gold rank 2/7)
+[recall] ...' chairs, rivers, drums, lanterns. The third item was'   gold='rivers'   model prefers='lanterns' (gold rank 5/8)

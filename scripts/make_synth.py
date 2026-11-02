@@ -1,0 +1,426 @@
+"""Synthetic training tasks in the SAME FAMILIES as eval_reason.py, different instances.
+
+Why: ranking the right answer first works for most families (scripts/diagnose.py: 31/53
+by log-prob) while greedy decoding gets 17/53 - the model has the answer but a base LM
+continues web text instead of answering. Short "prompt answer" documents teach the format;
+the arithmetic / recall / sequence families also train an actual algorithm.
+
+Held-out rule: the 53 eval prompts are the TEST SET. Nothing here may equal one of them
+(checked below, hard failure) and the eval's own facts / instances are excluded by name, so
+the score measures format + generalisation, not memorisation of the test. Facts the model
+does not already know cannot be taught this way without leaking the test, so the fact
+family only uses OTHER facts.
+
+  .venv/bin/python scripts/make_synth.py --n 2000000 --out data/synth_v1.jsonl
+"""
+import argparse
+import json
+import os
+import random
+import sys
+import zlib
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from eval_reason import TASKS  # noqa: E402
+
+EVAL_PROMPTS = {p.strip().lower() for p, _, _ in TASKS}
+EVAL_FULL = {(p + " " + w).strip().lower() for p, w, _ in TASKS}
+
+NAMES_F = ["Mia", "Lisa", "Emma", "Sara", "Nina", "Eva", "Zoe", "Ella", "Ruby", "Lucy", "Hana", "Kate"]
+NAMES_M = ["Tom", "Ben", "Max", "Sam", "Leo", "Jack", "Adam", "Noah", "Finn", "Oscar", "Peter", "Dan"]
+ITEMS = ["apples", "pears", "cookies", "marbles", "stickers", "books", "pencils", "coins", "cards",
+         "candies", "shells", "stamps", "balloons", "oranges", "eggs", "cups", "toys", "flowers"]
+COLORS = ["red", "blue", "green", "yellow", "white", "black", "pink", "orange", "purple"]
+DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September",
+          "October", "November", "December"]
+NUMW = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"]
+RAINBOW = ["Red", "orange", "yellow", "green", "blue", "indigo", "violet"]
+NOUNS = ("river chair drum lantern apple table window garden bridge candle pillow mirror basket "
+         "hammer ladder blanket kettle pencil button ribbon saddle anchor barrel compass feather "
+         "magnet needle orchard pebble quilt rocket spoon tunnel umbrella violin wagon whistle "
+         "zipper bucket cabin dolphin engine fabric glacier harbor island jungle kitchen meadow "
+         "napkin ocean pocket rabbit signal tractor valley wallet yogurt").split()
+THINGS = ["keys", "book", "phone", "hat", "coat", "ball", "map", "bag", "cup", "lamp", "glasses", "scarf"]
+PLACES = [("drawer", "in"), ("shelf", "on"), ("table", "on"), ("box", "in"), ("closet", "in"),
+          ("desk", "on"), ("basket", "in"), ("bed", "on"), ("bag", "in"), ("counter", "on")]
+OBJECTS = ["marble", "button", "coin", "key", "stone", "shell", "ring", "feather", "ticket", "seed"]
+WEATHER = [("rained", "rainy"), ("snowed", "snowy"), ("was sunny", "sunny"), ("was windy", "windy"),
+           ("was cloudy", "cloudy"), ("was foggy", "foggy")]
+LEGS = [("spider", "spiders", 8), ("dog", "dogs", 4), ("bird", "birds", 2), ("ant", "ants", 6),
+        ("cat", "cats", 4), ("beetle", "beetles", 6), ("horse", "horses", 4), ("crab", "crabs", 10)]
+SMALLW = ["Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten"]
+
+# facts: (prompt, answer) - none of them is one of the 14 eval facts
+CAPITALS = [("Italy", "Rome"), ("Spain", "Madrid"), ("Japan", "Tokyo"), ("Egypt", "Cairo"), ("Canada", "Ottawa"),
+            ("Russia", "Moscow"), ("China", "Beijing"), ("Greece", "Athens"), ("Portugal", "Lisbon"),
+            ("Austria", "Vienna"), ("Poland", "Warsaw"), ("Norway", "Oslo"), ("Sweden", "Stockholm"),
+            ("Ireland", "Dublin"), ("Turkey", "Ankara"), ("Kenya", "Nairobi"), ("Australia", "Canberra"),
+            ("Argentina", "Buenos Aires"), ("Cuba", "Havana"), ("India", "New Delhi"), ("Peru", "Lima"),
+            ("Chile", "Santiago"), ("Finland", "Helsinki"), ("Hungary", "Budapest"), ("Belgium", "Brussels"),
+            ("Switzerland", "Bern"), ("Denmark", "Copenhagen"), ("Netherlands", "Amsterdam")]
+SYMBOLS = [("silver", "Ag"), ("iron", "Fe"), ("oxygen", "O"), ("sodium", "Na"), ("carbon", "C"),
+           ("hydrogen", "H"), ("helium", "He"), ("copper", "Cu"), ("lead", "Pb"), ("potassium", "K"),
+           ("nitrogen", "N"), ("calcium", "Ca"), ("zinc", "Zn"), ("tin", "Sn")]
+OPPOSITES = [("up", "down"), ("big", "small"), ("fast", "slow"), ("happy", "sad"), ("old", "young"),
+             ("full", "empty"), ("open", "closed"), ("early", "late"), ("wet", "dry"), ("tall", "short"),
+             ("rich", "poor"), ("hard", "soft"), ("near", "far"), ("inside", "outside"), ("win", "lose"),
+             ("cold", "warm"), ("good", "bad"), ("light", "heavy"), ("left", "right"), ("true", "false")]
+FACTS = [("The red planet is", "Mars"), ("The planet with rings is", "Saturn"), ("The third planet from the Sun is", "Earth"),
+         ("The Earth orbits the", "Sun"), ("The Moon orbits the", "Earth"), ("The largest ocean is the", "Pacific"),
+         ("The longest river in Africa is the", "Nile"), ("Mount Fuji is in", "Japan"), ("A week has how many days? Answer:", "7"),
+         ("A day has how many hours? Answer:", "24"), ("An hour has how many minutes? Answer:", "60"),
+         ("A minute has how many seconds? Answer:", "60"), ("The sun sets in the", "west"),
+         ("Humans see with their", "eyes"), ("Humans hear with their", "ears"), ("Plants need sunlight and", "water"), ("A triangle has how many sides? Answer:", "3"),
+         ("A square has how many sides? Answer:", "4"), ("A spider has how many legs? Answer:", "8"),
+         ("Bees make", "honey"), ("Cows give us", "milk"), ("The Statue of Liberty is in the city of New", "York"),
+         ("The Amazon is a famous", "river"), ("The Sahara is a large", "desert"), ("A baby dog is called a", "puppy"),
+         ("A baby cat is called a", "kitten"), ("A baby cow is called a", "calf")]
+COMMON_ADJ = [("Snow is", "white"), ("Grass is", "green"), ("Lemons taste", "sour"), ("A stone is", "hard"),
+              ("A feather is", "light"), ("Honey tastes", "sweet"), ("Salt tastes", "salty"), ("The night is", "dark"),
+              ("Water is", "wet"), ("A rock is", "heavy"), ("A knife is", "sharp"), ("A pillow is", "soft"),
+              ("The ocean is", "deep"), ("Elephants are", "big"), ("Mice are", "small"), ("A cheetah is", "fast"),
+              ("A snail is", "slow"), ("Bananas are", "yellow"), ("Tomatoes are", "red"), ("Coal is", "black"),
+              ("Milk is", "white"), ("The sun is", "hot"), ("A lion is", "dangerous"), ("Soup is usually", "hot")]
+COMMON_CAN = [("A fish can", "swim"), ("A dog can", "bark"), ("A frog can", "jump"), ("A cat can", "purr"),
+              ("A snake can", "crawl"), ("A cow can", "moo"), ("A duck can", "swim"), ("A monkey can", "climb"),
+              ("A horse can", "run"), ("A plane can", "fly")]
+COMMON_PLACE = [("A place where you sleep is a", "bedroom"), ("A place where food is cooked is a", "kitchen"),
+                ("A place where sick people are treated is a", "hospital"), ("A place where children learn is a", "school"),
+                ("A place where planes land is an", "airport"), ("A place where money is kept is a", "bank"),
+                ("A place where animals are shown is a", "zoo"), ("A place where you buy bread is a", "bakery"),
+                ("A place where films are shown is a", "cinema"), ("A place where you swim is a", "pool")]
+COMMON_TOOL = [("You cut paper with", "scissors"), ("You write with a", "pen"), ("You eat soup with a", "spoon"),
+               ("You wear shoes on your", "feet"), ("You wear a hat on your", "head"), ("You smell with your", "nose"),
+               ("You tell time with a", "clock"), ("You open a door with a", "key"), ("You drink water from a", "glass"),
+               ("Bees live in a", "hive"), ("Hens lay", "eggs"), ("Spiders spin", "webs"), ("Bears sleep through the", "winter")]
+
+
+CAPITALS += [("Mexico", "Mexico City"), ("Iraq", "Baghdad"), ("Iran", "Tehran"), ("Vietnam", "Hanoi"),
+             ("Thailand", "Bangkok"), ("Nigeria", "Abuja"), ("Ukraine", "Kyiv"), ("Romania", "Bucharest"),
+             ("Serbia", "Belgrade"), ("Croatia", "Zagreb"), ("Colombia", "Bogota"), ("Morocco", "Rabat"),
+             ("Ghana", "Accra"), ("Iceland", "Reykjavik"), ("Estonia", "Tallinn"), ("Latvia", "Riga"),
+             ("Lithuania", "Vilnius"), ("Slovakia", "Bratislava"), ("Bulgaria", "Sofia"), ("Venezuela", "Caracas")]
+SYMBOLS += [("platinum", "Pt"), ("neon", "Ne"), ("chlorine", "Cl"), ("magnesium", "Mg"), ("aluminum", "Al"),
+            ("nickel", "Ni"), ("sulfur", "S"), ("phosphorus", "P"), ("uranium", "U"), ("fluorine", "F"),
+            ("lithium", "Li"), ("silicon", "Si"), ("argon", "Ar"), ("iodine", "I")]
+COMMON_ADJ += [("Lava is", "hot"), ("The desert is", "dry"), ("A rainforest is", "wet"), ("A mountain is", "tall"),
+               ("A needle is", "sharp"), ("A balloon is", "light"), ("Seawater is", "salty"), ("Lemon juice is", "sour"),
+               ("A turtle is", "slow"), ("A rocket is", "fast"), ("A diamond is", "hard"), ("A pillow is", "soft"),
+               ("Steam is", "hot"), ("A freezer is", "cold"), ("A feather is", "light"), ("An elephant is", "huge")]
+COMMON_CAN += [("A bee can", "sting"), ("A kangaroo can", "jump"), ("A whale can", "swim"), ("A parrot can", "talk"),
+               ("A rabbit can", "hop"), ("An eagle can", "soar"), ("A dolphin can", "swim"), ("A cat can", "climb")]
+COMMON_PLACE += [("A place where you buy medicine is a", "pharmacy"), ("A place where you catch a train is a", "station"),
+                 ("A place where plays are performed is a", "theater"), ("A place where cars are parked is a", "garage"),
+                 ("A place where you wash clothes is a", "laundry"), ("A place where you swim in the sea is a", "beach")]
+COMMON_TOOL += [("You sweep the floor with a", "broom"), ("You dig a hole with a", "shovel"), ("You hit a nail with a", "hammer"),
+                ("You brush your teeth with a", "toothbrush"), ("You cut bread with a", "knife"), ("You sit on a", "chair"),
+                ("You sleep in a", "bed"), ("Cows eat", "grass"), ("Rabbits eat", "carrots"), ("Fish live in", "water"),
+                ("Dogs wag their", "tails"), ("Bees collect", "nectar"), ("You listen to music with", "headphones"),
+                ("You keep food cold in a", "fridge"), ("You see in the dark with a", "flashlight")]
+
+
+def pick(rng, xs):
+    return xs[rng.randrange(len(xs))]
+
+
+def pron(name):
+    return "She" if name in NAMES_F else "He"
+
+
+# the eval's arithmetic instances in canonical form; a commuted copy is the same fact
+BLACK = {("+", (17, 25)), ("-", (100, 37)), ("*", (8, 12)), ("/", (144, 12)), ("+", (8, 15, 27)),
+         ("*", (7, 9)), ("/", (50, 5)), ("-", (200, 75)), ("+", (5, 7, 8))}
+
+# Held-out slice of the problem space. 2-digit addition has only 10^4 pairs and the generator
+# draws ~10^5 of them, so every pair would be seen in training and "held out" would mean nothing.
+# Instead ~10% of all instances (by hash of the operands) are NEVER generated for training;
+# scripts/eval_arith.py draws its test problems from exactly that slice, so a correct answer
+# there cannot be a memorised one.
+MODE = "train"  # "train": skip held-out instances; "test": only held-out instances
+
+
+def held(key):
+    return zlib.crc32(repr(key).encode()) % 10 == 0
+
+
+def usable(key):
+    return held(key) if MODE == "test" else (not held(key) and key not in BLACK)
+
+
+def _until(rng, fn):
+    while True:
+        key, out = fn(rng)
+        if usable(key):
+            return out
+
+
+def _carries(a, b, sub=False):
+    """Number of column carries (borrows) when adding (subtracting) a and b by hand."""
+    n = c = 0
+    while a or b or c:
+        da, db = a % 10, b % 10
+        t = da - db - c if sub else da + db + c
+        c = int(t < 0) if sub else int(t > 9)
+        n += c
+        a //= 10
+        b //= 10
+    return n
+
+
+BALANCE = False  # --balance: uniform over the number of carries instead of over the operands
+_W = {}
+
+
+def _carry_weight(hi, sub, k):
+    """1 / P(k carries) under uniform operands: accepting with this weight flattens the histogram.
+    Random operands almost never have 2-3 carries, which is exactly where a model that learned
+    'no carry' fails (Lee et al. 2023 sample by carry count for this reason)."""
+    key = (hi, sub)
+    if key not in _W:
+        r = random.Random(7)
+        cnt = {}
+        for _ in range(20000):
+            a, b = r.randint(0, hi), r.randint(0, hi)
+            if sub:
+                a, b = max(a, b), min(a, b)
+            q = _carries(a, b, sub)
+            cnt[q] = cnt.get(q, 0) + 1
+        top = max(cnt.values())
+        _W[key] = {q: n / top for q, n in cnt.items()}  # acceptance prob = P(q)/maxP inverted below
+    return _W[key].get(k, 1.0)
+
+
+def _balanced(rng, hi, sub):
+    while True:
+        a, b = rng.randint(0, hi), rng.randint(0, hi)
+        if sub:
+            a, b = max(a, b), min(a, b)
+        if not BALANCE or rng.random() < min(1.0, 0.05 / max(_carry_weight(hi, sub, _carries(a, b, sub)), 1e-3)):
+            return a, b
+
+
+def _add(rng, hi=None):
+    hi = hi or (99 if rng.random() < 0.55 else 999)
+    a, b = _balanced(rng, hi, False)
+    return ("+", tuple(sorted((a, b)))), (f"What is {a} + {b}? Answer:", str(a + b))
+
+
+def _sub(rng, hi=None):
+    hi = hi or (99 if rng.random() < 0.55 else 999)
+    a, b = _balanced(rng, hi, True)
+    return ("-", (a, b)), (f"What is {a} - {b}? Answer:", str(a - b))
+
+
+def _mul(rng, hi=None):
+    hi = hi or (12 if rng.random() < 0.7 else 25)
+    a, b = rng.randint(2, hi), rng.randint(2, hi)
+    return ("*", tuple(sorted((a, b)))), (f"What is {a} times {b}? Answer:", str(a * b))
+
+
+def _div(rng, hi=None):
+    hi = hi or (12 if rng.random() < 0.7 else 25)
+    b, q = rng.randint(2, hi), rng.randint(2, 25)
+    return ("/", (b * q, b)), (f"What is {b * q} divided by {b}? Answer:", str(q))
+
+
+def _add3(rng, hi=None):
+    hi = hi or (40 if rng.random() < 0.7 else 99)
+    a, b, c = rng.randint(1, hi), rng.randint(1, hi), rng.randint(1, hi)
+    return ("+", tuple(sorted((a, b, c)))), (f"What is {a} + {b} + {c}? Answer:", str(a + b + c))
+
+
+def _prec(rng, hi=None):
+    """Order of operations: the answer needs two steps in the right order."""
+    form = rng.randrange(4)
+    a, b, c = rng.randint(2, 12), rng.randint(2, 12), rng.randint(2, 12)
+    if form == 0:
+        t, v = f"{a} + {b} times {c}", a + b * c
+    elif form == 1:
+        t, v = f"({a} + {b}) times {c}", (a + b) * c
+    elif form == 2:
+        t, v = f"{a} times {b} + {c}", a * b + c
+    else:
+        a, b = max(a * b, c), min(a * b, c)  # a - b >= 0 with a product on the left
+        t, v = f"{a} - {b} + {c}", a - b + c
+    return ("p", form, a, b, c), (f"What is {t}? Answer:", str(v))
+
+
+ARITH_TIERS = {"add2": lambda r: _add(r, 99), "sub2": lambda r: _sub(r, 99), "add3": lambda r: _add(r, 999),
+               "sub3": lambda r: _sub(r, 999), "times12": lambda r: _mul(r, 12), "times25": lambda r: _mul(r, 25),
+               "div": _div, "sum3": _add3, "prec": _prec}
+
+
+def gen_arith(rng):
+    fn = rng.choices([_add, _sub, _mul, _div, _add3], [28, 25, 20, 15, 12])[0]
+    return _until(rng, fn)
+
+
+def gen_multi(rng):
+    """Multi-step: operator precedence and two-step word problems."""
+    if rng.random() < 0.5:
+        return _until(rng, _prec)
+    def two_step(r):
+        n = pick(r, NAMES_F + NAMES_M); it = pick(r, ITEMS)
+        a, b = r.randint(2, 30), r.randint(1, 20); c = r.randint(1, a + b)
+        return ("w2", a, b, c), (f"{n} has {a} {it}. {pron(n)} buys {b} more and gives away {c}. "
+                                 f"How many {it} now? Answer:", str(a + b - c))
+    return _until(rng, two_step)
+
+
+def gen_arith2(rng):
+    r = rng.random()
+    def add(rr):
+        n = pick(rr, NAMES_F + NAMES_M); it = pick(rr, ITEMS); a, b = rr.randint(1, 20), rr.randint(1, 20)
+        return ("wa", a, b), (f"{n} has {a} {it}. {pron(n)} buys {b} more. How many {it}? Answer:", str(a + b))
+    def sub(rr):
+        n = pick(rr, NAMES_F + NAMES_M); it = pick(rr, ITEMS); a = rr.randint(3, 25); b = rr.randint(1, a)
+        return ("ws", a, b), (f"{n} had {a} {it}. {pron(n)} gave away {b}. How many {it} are left? Answer:", str(a - b))
+    def bag(rr):
+        c1, c2 = rr.sample(COLORS, 2); it = pick(rr, ["balls", "beads", "cubes", "blocks"]); a, b = rr.randint(1, 15), rr.randint(1, 15)
+        return ("wb", a, b), (f"A bag has {a} {c1} and {b} {c2} {it}. Total? Answer:", str(a + b))
+    def pages(rr):
+        n = pick(rr, NAMES_F + NAMES_M); d1, d2 = rr.sample(DAYS, 2); a, b = rr.randint(5, 30), rr.randint(5, 30)
+        return ("wp", a, b), (f"{n} read {a} pages on {d1} and {b} on {d2}. Total? Answer:", str(a + b))
+    def legs(rr):
+        s_, p_, k = pick(rr, LEGS); m = rr.randint(2, 10)
+        return ("wl", k, m), (f"A {s_} has {k} legs. {SMALLW[m - 2]} {p_} have how many? Answer:", str(k * m))
+    def dozen(rr):
+        n = rr.randint(1, 10); it = pick(rr, ["eggs", "roses", "donuts", "pencils", "buns"])
+        return ("wd", n), (f"{NUMW[n - 1].capitalize()} dozen {it} is how many? Answer:", str(12 * n))
+    fn = (add if r < 0.22 else sub if r < 0.40 else bag if r < 0.55 else pages if r < 0.68
+          else legs if r < 0.85 else dozen)
+    return _until(rng, fn)
+
+
+def gen_fact(rng):
+    r = rng.random()
+    if r < 0.28:
+        c, cap = pick(rng, CAPITALS); return f"The capital of {c} is", cap
+    if r < 0.42:
+        e, s = pick(rng, SYMBOLS); return f"The chemical symbol for {e} is", s
+    if r < 0.57:
+        a, b = pick(rng, OPPOSITES)
+        if rng.random() < 0.5: a, b = b, a
+        return f"The opposite of {a} is", b
+    p, a = pick(rng, FACTS); return p, a
+
+
+def gen_seq(rng):
+    r = rng.random()
+    if r < 0.45:
+        s, d = rng.randint(0, 40), rng.choice([1, 2, 3, 4, 5, 10, -1, -2, -5, -10])
+        xs = [s + d * i for i in range(7)]
+        if min(xs) < 0: return gen_seq(rng)
+        k = rng.randint(4, 6); return ", ".join(map(str, xs[:k])) + ",", str(xs[k])
+    if r < 0.55:
+        a, b = rng.randint(1, 3), rng.randint(1, 3); xs = [a, b]
+        while len(xs) < 8: xs.append(xs[-1] + xs[-2])
+        k = rng.randint(5, 7); return ", ".join(map(str, xs[:k])) + ",", str(xs[k])
+    if r < 0.62:
+        xs = [2 ** i for i in range(1, 9)]; k = rng.randint(3, 6); return ", ".join(map(str, xs[:k])) + ",", str(xs[k])
+    if r < 0.72:
+        i = rng.randrange(7); k = rng.randint(3, 4)
+        return ", ".join(DAYS[(i + j) % 7] for j in range(k)) + ",", DAYS[(i + k) % 7]
+    if r < 0.82:
+        i = rng.randrange(12); k = rng.randint(3, 4)
+        return ", ".join(MONTHS[(i + j) % 12] for j in range(k)) + ",", MONTHS[(i + k) % 12]
+    if r < 0.92:
+        i = rng.randrange(0, 8); k = rng.randint(3, 4)
+        return ", ".join(NUMW[i + j] for j in range(k)) + ",", NUMW[i + k]
+    i = rng.randrange(0, 3); k = rng.randint(3, 4)
+    seq = [c for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"][i * 3:]
+    return ", ".join(seq[:k]) + ",", seq[k]
+
+
+def gen_common(rng):
+    r = rng.random()
+    pool = (COMMON_ADJ if r < 0.4 else COMMON_CAN if r < 0.6 else COMMON_PLACE if r < 0.8 else COMMON_TOOL)
+    return pick(rng, pool)
+
+
+def gen_recall(rng):
+    r = rng.random()
+    if r < 0.28:
+        k = rng.randint(4, 7); ws = rng.sample(NOUNS, k)
+        ords = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh"]
+        if rng.random() < 0.3:
+            return f"Meeting notes: {', '.join(ws)}. The last item was", ws[-1]
+        j = rng.randrange(min(k, 5)); return f"Meeting notes: {', '.join(ws)}. The {ords[j]} item was", ws[j]
+    if r < 0.42:
+        n = str(rng.randint(100, 999999)); return f"Remember this number: {n}. The number was", n
+    if r < 0.58:
+        a, b = rng.sample(NAMES_F + NAMES_M, 2); t = pick(rng, THINGS)
+        (p1, w1), (p2, w2) = rng.sample(PLACES, 2)
+        verb = "them" if t.endswith("s") else "it"; be = "are" if t.endswith("s") else "is"
+        return (f"{a} put the {t} {w1} the {p1}. {b} moved {verb} to the {p2}. "
+                f"The {t} {be} now {w2} the"), p2
+    if r < 0.72:
+        c1, c2 = rng.sample(COLORS, 2); o1, o2 = rng.sample(OBJECTS, 2); art = lambda w: "an" if w[0] in "aeiou" else "a"
+        pick_first = rng.random() < 0.5
+        c, o = (c1, o1) if pick_first else (c2, o2)
+        return (f"The {c1} box contains {art(o1)} {o1}. The {c2} box contains {art(o2)} {o2}. "
+                f"The {c} box contains {art(o)}"), o
+    if r < 0.86:
+        a, b, c = rng.sample(NAMES_F + NAMES_M, 3)
+        adj = rng.choice([("taller", "tallest", "shortest"), ("older", "oldest", "youngest"),
+                          ("faster", "fastest", "slowest"), ("heavier", "heaviest", "lightest")])
+        if rng.random() < 0.5:
+            return f"{a} is {adj[0]} than {b}. {b} is {adj[0]} than {c}. The {adj[1]} is", a
+        return f"{a} is {adj[0]} than {b}. {b} is {adj[0]} than {c}. The {adj[2]} is", c
+    if r < 0.94:
+        d = rng.randint(0, 4); w = rng.sample(WEATHER, 3); q = rng.randrange(3)
+        s = " ".join(f"On {DAYS[d + i]} it {w[i][0]}." if w[i][0] == "rained" or w[i][0] == "snowed"
+                      else f"On {DAYS[d + i]} it {w[i][0]}." for i in range(3))
+        return f"{s} {DAYS[d + q]} was", w[q][1]
+    ws = rng.sample(COLORS + ["tiger", "river", "seven", "stone", "silver", "cloud"], 3)
+    return f"The password is {' '.join(ws)}. The password is {' '.join(ws[:2])}", ws[2]
+
+
+FAMILIES = [(gen_arith, 28), (gen_multi, 10), (gen_arith2, 12), (gen_fact, 8), (gen_seq, 9), (gen_common, 7), (gen_recall, 20)]
+# stage 2: the same families, numbers-heavy (profile "arith"); facts / common stay as format keepers
+PROFILES = {"default": FAMILIES,
+            # stage 4: balanced, for answer-only training (short-answer families need weight to keep their format)
+            "mixed": [(gen_arith, 26), (gen_multi, 8), (gen_arith2, 8), (gen_fact, 16), (gen_seq, 10),
+                      (gen_common, 18), (gen_recall, 14)],
+            "arith": [(gen_arith, 52), (gen_multi, 16), (gen_arith2, 14), (gen_seq, 6), (gen_recall, 8),
+                      (gen_fact, 2), (gen_common, 2)]}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--n", type=int, default=2_000_000)
+    ap.add_argument("--out", default="data/synth_v1.jsonl")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--profile", choices=sorted(PROFILES), default="default")
+    ap.add_argument("--balance", action="store_true", help="carry-balanced addition / subtraction")
+    args = ap.parse_args()
+    global BALANCE
+    BALANCE = args.balance
+    rng = random.Random(args.seed)
+    gens, weights = zip(*PROFILES[args.profile])
+    counts = {g.__name__: 0 for g in gens}
+    dropped = 0
+    os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+    with open(args.out, "w") as f:
+        written = 0
+        while written < args.n:
+            fn = rng.choices(gens, weights)[0]
+            p, a = fn(rng)
+            end = "." if (rng.random() < 0.25 and not a.isdigit() and not p.endswith(",")) else ""
+            text = f"{p} {a}{end}"
+            low = text.lower()
+            # an eval item, or a text that CONTAINS an eval prompt or prompt+answer (a longer sequence
+            # "one, two, three, four, five" contains the test "one, two, three," -> "four")
+            if any(e in low for e in EVAL_PROMPTS) or any(e in low for e in EVAL_FULL):
+                dropped += 1
+                continue
+            f.write(json.dumps({"text": text, "prefix": p}) + "\n")
+            counts[fn.__name__] += 1
+            written += 1
+    print(f"wrote {written} examples to {args.out}; dropped {dropped} that equalled an eval item")
+    print({k: v for k, v in counts.items()})
+
+
+if __name__ == "__main__":
+    main()

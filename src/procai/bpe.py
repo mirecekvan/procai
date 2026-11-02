@@ -32,6 +32,11 @@ class BPETokenizer:
     def load(path):
         return BPETokenizer(Tokenizer.from_file(path))
 
+    @staticmethod
+    def from_json(text):
+        """Tokenizer from its JSON text (release checkpoints carry it inside the .pt)."""
+        return BPETokenizer(Tokenizer.from_str(text))
+
 
 def ensure_bpe(corpus_path, save_path="checkpoints/bpe_tokenizer.json", vocab_size=8000):
     if os.path.exists(save_path):

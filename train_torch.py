@@ -196,6 +196,16 @@ def main():
                     help="end the run at this step while the LR schedule keeps using "
                          "--steps (pilots: probe a long run's stable phase without "
                          "spending the whole run)")
+    ap.add_argument("--mix_prefix", type=str, default=None,
+                    help="second token source (PREFIX_train.npy, e.g. synthetic tasks): "
+                         "each batch row comes from it with probability --mix_frac")
+    ap.add_argument("--mix_frac", type=float, default=0.0)
+    ap.add_argument("--sched_from", type=int, default=None,
+                    help="restart the LR schedule at this step: the schedule sees "
+                         "(step - sched_from) of (--steps - sched_from). For continued "
+                         "training of an already-annealed ckpt.")
+    ap.add_argument("--rewarm", type=int, default=0,
+                    help="with --sched_from: linear LR ramp over this many steps from the restart")
     ap.add_argument("--resume", action="store_true", help="continue from ckpt step")
     ap.add_argument("--save_every", type=int, default=250)
     ap.add_argument("--val_every", type=int, default=1000,
@@ -374,6 +384,10 @@ def main():
         opts = [("adam", make_adam(raw_model.parameters(), lr=args.lr), args.lr)]
     is_schedulefree = args.optim == "schedulefree"
     N = len(ids)
+    mix_ids = None
+    if args.mix_prefix and args.mix_frac > 0:
+        mix_ids = onp.load(args.mix_prefix + "_train.npy", mmap_mode="r")
+        print(f"mix: {args.mix_frac:.0%} of rows from {args.mix_prefix} ({len(mix_ids)} tokens)")
     start = 1
     if args.resume:
         if not os.path.exists(args.ckpt):
@@ -514,9 +528,13 @@ def main():
         _save_thread[0] = threading.Thread(target=_write, daemon=True)
         _save_thread[0].start()
 
+    s0 = args.sched_from or 0
+
     def set_lrs(step):
-        ramp = min(1.0, step / max(1, args.warmup))
-        f = 1.0 if is_schedulefree else lr_factor(step, args.steps, args.schedule, args.decay_frac)
+        ramp = (min(1.0, (step - s0) / max(1, args.rewarm)) if args.rewarm
+                else min(1.0, step / max(1, args.warmup)))
+        f = 1.0 if is_schedulefree else lr_factor(step - s0, args.steps - s0,
+                                                 args.schedule, args.decay_frac)
         for _, o, base in opts:
             for pg in o.param_groups:
                 pg["lr"] = base * f * ramp
@@ -555,7 +573,13 @@ def main():
         return mb[keep]
 
     def micro_loss(mb):
-        """Loss for one micro-batch (no backward, no zero_grad)."""
+        """Loss for one micro-batch (no backward, no zero_grad).
+
+        Rows from --mix_prefix may mark context-only tokens (a synthetic task's question) as -(id+1):
+        they are fed to the model as ordinary ids but excluded from the loss, so the gradient comes
+        from the answer instead of from predicting random operands (irreducible noise)."""
+        keep = mb >= 0
+        mb = torch.where(keep, mb, -mb - 1)
         with torch.autocast(dev_type, dtype=torch.bfloat16, enabled=args.bf16):
             if args.mtp:
                 outs = model.forward_mtp(mb[:, :-1], extra=args.mtp)
@@ -570,21 +594,22 @@ def main():
                     w *= 0.5
                 return loss
             logits = model(mb[:, :-1])
-            tgt = mb[:, 1:]
+            tgt = mb[:, 1:].masked_fill(~keep[:, 1:], -100)
             k = args.loss_ignore_first
             if k:
                 logits, tgt = logits[:, k:], tgt[:, k:]
             if args.ce_chunks > 1:
-                tot, n = 0.0, 0
+                tot, n, off = 0.0, 0, 0
                 for chunk in logits.split(logits.shape[1] // args.ce_chunks + 1, dim=1):
-                    j = n // mb.shape[0]
-                    tc = tgt[:, j:j + chunk.shape[1]]
+                    tc = tgt[:, off:off + chunk.shape[1]]
                     tot = tot + F.cross_entropy(
                         chunk.float().reshape(-1, tok.vocab_size), tc.reshape(-1),
-                        reduction="sum")
-                    n += tc.numel()
-                return tot / max(1, n)
-            return F.cross_entropy(logits.float().reshape(-1, tok.vocab_size), tgt.reshape(-1))
+                        reduction="sum", ignore_index=-100)
+                    n = n + (tc != -100).sum()
+                    off += chunk.shape[1]
+                return tot / (n.clamp(min=1) if torch.is_tensor(n) else max(1, n))
+            return F.cross_entropy(logits.float().reshape(-1, tok.vocab_size), tgt.reshape(-1),
+                                   ignore_index=-100)
 
     t0 = time.time()
     print(f"precision: {'bf16-mixed (fp32 master, fp32 VAL)' if args.bf16 else 'fp32'}")
@@ -593,7 +618,14 @@ def main():
     for step in range(start, end + 1):
         set_lrs(step)
         starts = rng.integers(0, N - args.seqlen - 1, size=args.batch)
-        b = torch.tensor(onp.stack([ids[s:s + args.seqlen] for s in starts]), dtype=torch.long)
+        if mix_ids is not None:
+            use_mix = rng.random(args.batch) < args.mix_frac
+            mstarts = rng.integers(0, len(mix_ids) - args.seqlen - 1, size=args.batch)
+            rows = [mix_ids[m:m + args.seqlen] if u else ids[s:s + args.seqlen]
+                    for s, m, u in zip(starts, mstarts, use_mix)]
+        else:
+            rows = [ids[s:s + args.seqlen] for s in starts]
+        b = torch.tensor(onp.stack(rows), dtype=torch.long)
         if args.device == "cuda":
             b = b.pin_memory().to(device, non_blocking=True)
         else:

@@ -1,0 +1,12 @@
+
+
+
+192 digit-free windows of 1024 tokens; 288 digit-bearing token ids excluded
+procai_v3.pt               loss on digit-free text = 2.2342
+procai_v3_night.pt         loss on digit-free text = 2.2649
+procai_v3_stage2.pt        loss on digit-free text = 2.2745
+procai_v3.pt               loss on digit-free text = 2.2342
+procai_v3_stage2.pt        loss on digit-free text = 2.2745
+procai_v3_stage3.pt        loss on digit-free text = 2.2828
+procai_v3_stage3.pt        loss on digit-free text = 2.2828
+procai_v3_stage4.pt        loss on digit-free text = 2.2755
