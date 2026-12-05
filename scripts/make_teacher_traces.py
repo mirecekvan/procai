@@ -1,0 +1,159 @@
+"""VOPD-lite teacher traces: a strong teacher writes step-by-step solutions, the
+exact verifier keeps the correct ones, sft.py trains on them with prefix-masked
+(answer-only) loss.
+
+Why: ProcAI RFT starved (GSM8K pass@4 3.5%) - the student cannot generate its
+own training signal. A teacher (Qwen3-4B) can; the verifier keeps it honest.
+
+  .venv/bin/python scripts/make_teacher_traces.py --n 150 --out data/teacher_v1.jsonl --backend ollama
+  .venv/bin/python scripts/make_teacher_traces.py --n 50 --out /tmp/t.jsonl --backend mock --gsm_frac 0  # tests: no model, no network
+
+Output: jsonl of {"text": prompt+trace, "prefix": prompt, "pass_rate": c/k}.
+"""
+import argparse
+import json
+import os
+import random
+import re
+import sys
+import zlib
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import make_synth as ms  # noqa: E402
+
+ms.MODE = "train"  # NEVER the held-out slice: same discipline as make_synth.py
+
+
+def gold_answer(a):  # GSM8K #### verifier, same as rft.py
+    mm = re.search(r"####\s*(-?[\d,.]+)", a)
+    return mm.group(1).replace(",", "").strip() if mm else None
+
+
+def first_number_ok(trace, want):  # fallback verifier if no #### marker (eval_reason.hit_first)
+    m = re.search(r"\d+", trace)
+    return bool(m) and m.group(0) == want
+
+
+def check_trace(trace, want):  # #### marker wins (CoT traces contain intermediate numbers); first-number fallback
+    g = gold_answer(trace)
+    if g is not None:
+        return g == want
+    return first_number_ok(trace, want)
+
+
+class Teacher:
+    def sample(self, prompt, k, n, temp):
+        raise NotImplementedError  # -> list of k continuations
+
+
+class OllamaTeacher(Teacher):  # needs `ollama serve` + `ollama pull qwen3:4b`
+    def __init__(self, model="qwen3:4b", host="http://localhost:11434"):
+        self.model, self.host = model, host
+
+    def sample(self, prompt, k, n, temp):
+        import urllib.request
+        out = []
+        for _ in range(k):
+            req = urllib.request.Request(
+                self.host + "/api/generate",
+                data=json.dumps({"model": self.model, "prompt": prompt, "stream": False,
+                                 "options": {"temperature": temp, "num_predict": n}}).encode(),
+                headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=600) as r:
+                    out.append(json.loads(r.read())["response"])
+            except Exception as e:
+                raise SystemExit(f"ollama {self.model} @ {self.host} failed: {str(e)[:200]} "
+                                 f"(is `ollama serve` up? did you `ollama pull {self.model}`?)")
+        return out
+
+
+class HFTeacher(Teacher):  # transformers-local; bf16 wants ~10GB, quantize for 8GB cards
+    def __init__(self, model="Qwen/Qwen3-4B"):
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        self.tok = AutoTokenizer.from_pretrained(model)
+        self.mdl = AutoModelForCausalLM.from_pretrained(model, dtype="auto", device_map="auto")
+        if self.tok.pad_token_id is None:
+            self.tok.pad_token_id = self.tok.eos_token_id
+
+    def sample(self, prompt, k, n, temp):
+        import torch
+        inp = self.tok(prompt, return_tensors="pt").to(self.mdl.device)
+        with torch.no_grad():
+            gen = self.mdl.generate(**inp, do_sample=True, temperature=temp,
+                                    max_new_tokens=n, num_return_sequences=k,
+                                    pad_token_id=self.tok.pad_token_id)
+        return [self.tok.decode(g[inp.input_ids.shape[1]:], skip_special_tokens=True) for g in gen]
+
+
+class MockTeacher(Teacher):  # deterministic, tests only: pass_rate cycles 1.0/.5/.25/0 by prompt hash
+    def __init__(self, answer_fn):
+        self.answer_fn = answer_fn
+
+    def sample(self, prompt, k, n, temp):
+        want = self.answer_fn(prompt)
+        wrong = str(int(want) + 1) if want and want.isdigit() else "wrong"
+        r = zlib.crc32(prompt.encode()) % 4
+        out = []
+        for j in range(k):
+            ok = True if r == 0 else (j % 2 == 0) if r == 1 else (j == 0) if r == 2 else False
+            v = want if ok else wrong
+            out.append(f"Working through it step by step, the result is {v}. #### {v}")
+        return out
+
+
+def build_prompts(n, gsm_frac, seed):
+    rng = random.Random(seed)
+    n_gsm, recs = int(n * gsm_frac), []
+    for _ in range(n - n_gsm):  # synth: multi-step + word arithmetic, MODE=train
+        p, a = (ms.gen_multi if rng.random() < 0.5 else ms.gen_arith2)(rng)
+        recs.append((p + " Let's think step by step, then write the final answer as #### <number>. ", a, "synth"))
+    if n_gsm:
+        from datasets import load_dataset
+        ds = load_dataset("openai/gsm8k", "main", split="train")
+        idx = rng.sample(range(len(ds)), min(n_gsm, len(ds)))
+        for i in idx:
+            q, want = ds[i]["question"].strip(), gold_answer(ds[i]["answer"])
+            if want is not None:
+                recs.append((q + "\nSolve step by step, then write the final answer as #### <number>.\nAnswer: ",
+                             want, "gsm8k"))
+    rng.shuffle(recs)
+    return recs
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--n", type=int, default=150)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--k", type=int, default=4)
+    ap.add_argument("--backend", choices=["ollama", "hf", "mock"], default="ollama")
+    ap.add_argument("--model", default=None, help="override backend default (qwen3:4b / Qwen/Qwen3-4B)")
+    ap.add_argument("--temp", type=float, default=0.8)
+    ap.add_argument("--max_tokens", type=int, default=150)
+    ap.add_argument("--gsm_frac", type=float, default=0.5, help="fraction of prompts from GSM8K-train (0 = synth only)")
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args()
+    recs = build_prompts(args.n, args.gsm_frac, args.seed)
+    answers = {p: w for p, w, _ in recs}
+    teacher = {"ollama": OllamaTeacher, "hf": HFTeacher, "mock": MockTeacher}[args.backend]
+    teacher = MockTeacher(answers.get) if args.backend == "mock" else teacher(**({"model": args.model} if args.model else {}))
+    os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+    kept, tot_c, tot_k = 0, 0, 0
+    with open(args.out, "w") as f:
+        for i, (prompt, want, kind) in enumerate(recs):
+            conts = teacher.sample(prompt, k=args.k, n=args.max_tokens, temp=args.temp)
+            good = [c for c in conts if check_trace(c, want)]
+            tot_c += len(good)
+            tot_k += len(conts)
+            if good:  # first correct wins, as in rft.py
+                f.write(json.dumps({"text": prompt + good[0], "prefix": prompt,
+                                    "pass_rate": len(good) / len(conts), "source": kind}) + "\n")
+                kept += 1
+            if (i + 1) % 25 == 0:
+                print(f"gen {i+1}/{len(recs)} kept={kept} pass@1={tot_c/max(1,tot_k):.2f}", flush=True)
+    print(f"kept {kept}/{len(recs)} first-correct traces -> {args.out} (pass@1 {tot_c/max(1,tot_k):.2f})")
+
+
+if __name__ == "__main__":
+    main()
