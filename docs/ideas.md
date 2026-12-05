@@ -253,3 +253,47 @@ looping adds nothing at 93M; the loop needs asymmetry to be worth anything (see
 the T-Ladder / Cross-Pass Forcing sketches, which give pass 2 what pass 1 cannot
 compute). Code kept (`forward_loop`, `freeze_for_loop`, `scripts/loop_smoke.py`)
 as the scaffold for those.
+
+## 18. Teacher-trace distillation (VOPD): frontier traces into 93M via SFT (ACTIVE 2026-12-06)
+
+Attacks #10 from the other side: instead of waiting for the base model to
+produce correct chains (3.5 % yield), buy them from a frontier teacher
+(DeepSeek V4.1 Flash API, low effort) and train prefix-masked answer-only SFT
+(`sft.py`, `--weight_hard`). Also the "show your work" mode `REASONING_PLAN.md`
+asked for. Metric: `eval_scratch.py` work-mode + FIRST 53 + held-out arith
+after a 400-step pilot from v3.1; data-side: kept-rate and hardness mix.
+
+Pipeline (`scripts/make_teacher_traces.py`): v1 loose prompt / v2 7-rule prompt /
+v3 compact LEDGER (GIVEN/WANT/FIRST + named one-equation steps + inverse CHECK +
+bare `####` line, example-led). Gates: last-`####`-wins + numeric normalisation,
+version-aware format gate (ASCII, hedge ban-list, one `=` per step), every
+stepped equation re-executed in Python. Keep best-2 shortest valid, STaR
+rationalisation retry with the gold answer on all-fail, ThreadPool workers,
+retry-with-backoff on API 429s and empty (shed-load) responses.
+
+Two hard lessons already. (1) Verbose rule-heavy prompts make frontier teachers
+burn ~1900 hidden reasoning tokens and emit nothing - the prompt must show the
+shape by example, strictness belongs in the offline gates. (2) v3 keeps 122/200
+but only 19 are GSM8K (vs v1's balanced 78/165) - strict gates collapse
+hard-problem coverage, and the v3 full run additionally ate unretried 429s (it
+launched before the retry commit). v1 is balanced but teaches LaTeX/`$`/comma
+slop (no format gate). So neither set is the answer yet: v3's cleanliness with
+v1's hardness mix is the target. SFT pilot (v1 vs v3 data, 400 steps) queued
+behind the GPU run of #19; per-gate GSM8K diagnosis running.
+
+## 19. Asymmetric loops: T-Ladder / Cross-Pass Forcing at tiny scale (RUNNING 2026-12-06)
+
+Follows the #17 null: pass 2 must get what pass 1 cannot compute. Two
+mechanisms, ~5d new params total: T-Ladder (pass-conditioned gate biases,
+pass 0 fast tau~4 / pass 1 slow tau~150, shared across looped PGLR blocks)
+and CPF (pass-1 scan forced by the pass-0 H trajectory, `sigmoid(carry)`).
+Validation before any 93M run: `scripts/loop_tiny.py`, d=128 pilot-faithful
+protocol (1-pass base per seed, then frozen-backbone loop fine-tunes
+reset/tlader/cpf from identical weights), prescribed-distance recall + 2-hop
+task, 8 seeds, pre-registered kill rules (T-Ladder: beyond-window gain
+< +10pp or beta_sep < 0.5 or in-window drop > 3pp; CPF: gain < +5pp or
+carry -> 0 or drop > 2pp). From-scratch training cannot serve as control
+(n=1: 2-pass reset stalls at chance from scratch while both mechanisms
+learn - trainability, not a bug; the overfit test passes). Status: running
+on GPU (~3.5 h); verdict goes here when the 8-seed means land. No
+interpretation of partial seeds - the kill rules apply to means only.
