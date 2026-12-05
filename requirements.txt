@@ -1,7 +1,9 @@
+# Tested with torch 2.15, tokenizers 0.23, numpy 2.5, datasets 5.1 on Python 3.14.
+# Any recent Python (>=3.10) should work.
 torch>=2.5
-tokenizers
-numpy
+tokenizers>=0.19
+numpy>=1.24
 # data collection and rft.py only:
-datasets
+datasets>=2.0
 # the-stack-v2 fetcher only:
 # boto3

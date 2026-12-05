@@ -4,8 +4,11 @@
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install torch datasets tokenizers numpy        # + boto3 for the SWH code fetcher
+pip install -r requirements.txt        # + boto3 by hand for the SWH code fetcher
 ```
+
+`eval.py` and `eval_reason.py` import `procai`, so they need `PYTHONPATH=src` (as in the
+commands below).
 
 ## Train
 
@@ -48,20 +51,21 @@ PYTHONPATH=src .venv/bin/python eval_reason.py --ckpt checkpoints/procai_v3.pt \
 PYTHONPATH=src .venv/bin/python eval_reason.py --history
 ```
 
-`chat.py`, `eval.py` and `eval_reason.py` now default to the v3 checkpoint,
-tokenizer and split, and `eval.py` defaults to the training-log protocol
-(12 batches x 16 x 1024), so a bare `python eval.py` reproduces VAL 2.111. For
-the 8k lineages pass `--ckpt`, `--tok_path` and `--cache` explicitly, otherwise
-VAL is computed over the wrong vocab and the run fails at the end with a
+`chat.py`, `eval.py` and `eval_reason.py` default to the v3 checkpoint, tokenizer
+and split, and `eval.py` defaults to the training-log protocol (12 batches x 16 x 1024),
+so a bare `python eval.py` reproduces VAL 2.111. To evaluate the release instead, pass
+`--ckpt release/procai_v3_1_bf16.pt` (tokenizer embedded; the v3.1 numbers are 36/53 and
+34 FIRST). For the 8k lineages pass `--ckpt`, `--tok_path` and `--cache` explicitly,
+otherwise VAL is computed over the wrong vocab and the run fails at the end with a
 tokenizer-vs-checkpoint mismatch.
 
 `eval_reason.py` scores a task as a hit when the expected answer is a plain
 *substring* of the 12-token continuation, so `"7"` is hit by `17`, `"1"` by any
-`10`, `"au"` by `because`. The tracked 18/53 uses that rule and stays the
-headline so `eval_history.jsonl` remains comparable; every run now also prints
-and logs `STRICT n/53` (word-boundary match, `strict_hits` in the history) and
-marks the substring-only hits `~~`. Quote the strict number when claiming
-reasoning ability.
+`10`, `"au"` by `because`. The headline 36/53 uses that rule (the v3 base scored
+18/53 under it) so `eval_history.jsonl` stays comparable; every run also prints
+and logs `STRICT n/53` (word-boundary match, `strict_hits` in the history),
+`FIRST n/53` (the answer must come first) and marks the substring-only hits `~~`.
+Quote FIRST when claiming the model answers rather than mentions.
 
 ## Post-train (RFT)
 
@@ -89,8 +93,9 @@ WATCH_BEST=checkpoints/procai_v3_best.pt WATCH_BESTVAL=logs/best_val_v3.txt \
 WATCH_TARGET=120000 scripts/best_watch.sh
 ```
 
-systemd user units: `procai-train.service` (training, auto-restart),
-`procai-best.service` (watcher), `procai-dash.service` (**broken**, see below).
+Training ran under systemd user units: `procai-train.service` (training, auto-restart)
+and `procai-best.service` (watcher). Both are idle now that v3 finished; `procai-dash`
+was retired without a replacement.
 
 ## Data and weights
 

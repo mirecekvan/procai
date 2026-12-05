@@ -298,7 +298,7 @@ def main():
         print(f"loaded cached ids: {legacy_cache}, tokens: {len(ids)}")
     else:
         raw = open(data_path).read()
-        # po castech: jednorazovy encode 300MB+ textu by sezral >12 GB RAM (OOM)
+        # chunked: a one-shot encode of 300MB+ text would eat >12 GB RAM (OOM)
         CH = 4 * 1024 * 1024
         parts = []
         for i in range(0, len(raw), CH):

@@ -1,8 +1,9 @@
 # ProcAI architecture and code map
 
-## The model (v3, 93.0M parameters)
+## The model (93.0M parameters)
 
-No attention over the whole context. Each of the 16 blocks is
+v3.1 continues the v3 base with the same architecture. No attention over the whole context:
+each of the 16 blocks is
 
 ```
 x -> RMSNorm -> depthwise causal conv (k=4) -> residual (x0.5)
@@ -43,8 +44,6 @@ arithmetic and facts, not the plumbing.
 
 ## Code map
 
-## Layout
-
 | path | what |
 |---|---|
 | `src/procai/torch_model.py` | `ProcLM` (pure PGLR) and `ProcLMv2` (hybrid with sliding-window attention); parallel associative scan (with incoming `h0`); exact `O(1)` streaming via `forward_step` and exact parallel prefill via `prefill`/`forward_chunk`; v1 -> v2 surgery loader |
@@ -62,6 +61,13 @@ arithmetic and facts, not the plumbing.
 | `scripts/longctx_check.py` | long-context harness: RoPE at the old 8192 boundary, chunked prefill == `forward_step` == `forward()`, decode past 8192, prefill throughput, identical-text check, needle-recall curve, decode throughput by dtype x batch |
 | `rft.py` | rejection-sampling fine-tune loop (GSM8K, `#### N` checker) |
 | `sft.py` | supervised fine-tune on a `{"text"}` jsonl, weights-only output. **Reconstruction** of the lost sft1 script - see `docs/STATUS.md` Known gaps #2 |
+| `src/procai/state.py` | save / restore / fork the streaming state of a conversation |
+| `scripts/make_synth.py` | synthetic task generator for the v3.1 continuation (arithmetic, word problems, sequences, recall) |
+| `scripts/eval_arith.py` | held-out arithmetic tiers: what is computed vs memorised |
+| `scripts/eval_numberless.py` | forgetting check: loss on digit-free text, same ids under both tokenizers |
+| `scripts/export_release.py` | training checkpoint -> release files with embedded tokenizer (`release/`) |
+| `scripts/state_demo.py` | save / restore / fork demo on a release checkpoint |
+| `scripts/diagnose.py` | ranking / few-shot / arithmetic probes behind `docs/REASONING_PLAN.md` |
 | `scripts/build_corpus.py` | corpus recipes recovered from the collector logs (`mix_v2`, `cosmo_v2`, `code_stack`, `code_swh`, partial `reasoning`) |
 | `scripts/best_watch.sh` | best-VAL checkpoint watcher (env-configurable) |
 | `docs/ideas.md` | research idea lab - live bets, parked experiments, verdict numbers |

@@ -1,7 +1,7 @@
 # Model card: ProcAI v3.1 (93M)
 
-> Draft. Nothing here has been published yet. Items marked **TODO(owner)** need a decision from the person
-> releasing the weights. Every number is measured in this repository; the commands are in the README.
+> Weights: Apache-2.0. Code: MIT (see `LICENSE`). Every number is measured in this repository; the commands
+> are in the README.
 
 ## Summary
 
@@ -78,10 +78,11 @@ separate `code_stack`, `code_swh` and `cosmo_v2` files (~5 GB together) were con
 * English only. Recall beyond ~500 tokens does not work (window size), whatever the context length.
 * Numbers longer than ~3 digits and products beyond ~12x12 are unreliable (see above).
 * About 5 % more perplexity on ordinary text than the v3 base: the price of the continuation.
-* **Data licences are not cleared.** The source datasets carry different licences (and some are gated). The code in
-  this repository is MIT; **TODO(owner):** check each source's terms before choosing a licence for the weights.
+* The code in this repository is MIT; the weights are released under Apache-2.0. The source datasets carry
+  different licences (and some are gated), which were not individually cleared before this release.
 * The training log of the base run (14,438 lines) was lost; its final numbers were re-verified from the checkpoint.
 
 ## Citation
 
-**TODO(owner):** name, year, URL.
+Miroslav Vaněk (mirecekvan), 2026. ProcAI v3.1: a 93M-parameter non-transformer language model.
+https://github.com/mirecekvan/procai
