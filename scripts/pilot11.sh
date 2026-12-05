@@ -11,7 +11,10 @@ COMMON="--tok_path checkpoints/bpe_v3_12000.json --d 640 --layers 16 --tie --hyb
 for run in reasoning control; do
   if [ $run = reasoning ]; then PFX=data/reasoning_bpe_v3_12000; else PFX=data/train_v3full_bpe_v3_12000; fi
   CK=checkpoints/pilot11_$run.pt
-  [ -f $CK ] || cp checkpoints/procai_v3.pt $CK
+  [ -f ${PFX}_train.npy ] || { echo "need local $PFX split (git-ignored .npy)"; exit 1; }
+  [ -f $CK ] || { [ -f checkpoints/procai_v3.pt ] \
+    || { echo "need checkpoints/procai_v3.pt (local training checkpoint)"; exit 1; }; \
+    cp checkpoints/procai_v3.pt $CK; }
   .venv/bin/python train_torch.py $COMMON --cache_prefix $PFX --ckpt $CK >> logs/pilot11_$run.log 2>&1
   echo "TRAIN $run exit=$?" >> logs/pilot11_status.txt
 done

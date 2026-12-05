@@ -10,7 +10,6 @@ v3 weights load unchanged; the model just has to learn to read numbers this way.
 
   .venv/bin/python scripts/make_digit_tokenizer.py
 """
-import json
 import sys
 
 from tokenizers import Regex, Tokenizer

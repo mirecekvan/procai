@@ -9,7 +9,7 @@ Usage in train_torch.py: --optim muon --muon_lr 0.02
 import torch
 
 
-def _ns_orthogonalize(g, steps=5, use_bf16=False):
+def _ns_orthogonalize(g, steps=3, use_bf16=False):
     """Newton-Schulz orthogonalization (~identity spectral norm). g: 2D.
 
     Cost is dominated by the out*out Gram (X @ X.mT). When out > in, run the
@@ -32,7 +32,7 @@ def _ns_orthogonalize(g, steps=5, use_bf16=False):
 
 
 class Muon(torch.optim.Optimizer):
-    def __init__(self, params, lr=0.02, momentum=0.95, ns_steps=5, weight_decay=0.0,
+    def __init__(self, params, lr=0.02, momentum=0.95, ns_steps=3, weight_decay=0.0,
                  ns_bf16=False):
         defaults = dict(lr=lr, momentum=momentum, ns_steps=ns_steps,
                         weight_decay=weight_decay, ns_bf16=ns_bf16)

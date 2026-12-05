@@ -63,15 +63,20 @@ def main():
     ap.add_argument("--seqlen", type=int, default=512)
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--warmup", type=int, default=40)
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default="auto")
     ap.add_argument("--log_every", type=int, default=50)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--force", action="store_true",
                     help="allow --out to overwrite an existing checkpoint")
     args = ap.parse_args()
+    for p, flag in ((args.data, "--data"), (args.ckpt, "--ckpt")):
+        if not os.path.exists(p):
+            raise SystemExit(f"{p} not found ({flag} is local-only, see docs/TRAINING.md Data and weights)")
 
     if os.path.exists(args.out) and not args.force:
         raise SystemExit(f"{args.out} already exists - pick a new --out or pass --force")
+    if args.device == "auto":
+        args.device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(args.seed)
     tok = BPETokenizer.load(args.tok_path)
     model, ck = model_from_ckpt(args.ckpt, map_location=args.device)
@@ -80,7 +85,7 @@ def main():
         raise SystemExit(f"tokenizer vocab {tok.vocab_size} != ckpt vocab {vocab}")
     model.train()
     model.ckpt_blocks = True  # activation checkpointing: batch 8 x 512 fits an 8 GB card
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.0)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.0)  # reconstruction default; v3 train used fused AdamW wd 0.01
     print(f"base step={ck.get('step')}, params={model.n_params()/1e6:.1f}M on {args.device}, "
           f"{args.steps} steps x {args.batch} x {args.seqlen}", flush=True)
 

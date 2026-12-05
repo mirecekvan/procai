@@ -1,4 +1,4 @@
-"""Data: FineWeb-Edu HQ + top-tier mix (DCLM / Nemotron-CC / Cosmopedia)."""
+"""Data: FineWeb-Edu HQ + top-tier mix (DCLM / Cosmopedia; Nemotron-CC gated out)."""
 import hashlib
 import json
 import os
@@ -27,9 +27,12 @@ def ensure_swh_code(path="data/code_swh.jsonl", target_mb=2000, langs=("Python",
     from concurrent.futures import ThreadPoolExecutor
     from datasets import load_dataset
 
-    import boto3
-    from botocore import UNSIGNED
-    from botocore.config import Config
+    try:
+        import boto3
+        from botocore import UNSIGNED
+        from botocore.config import Config
+    except ImportError:
+        raise SystemExit("pip install boto3 for the SWH code fetcher (see docs/TRAINING.md Setup)")
 
     os.makedirs(os.path.dirname(path), exist_ok=True)
     have = os.path.getsize(path) if os.path.exists(path) else 0
@@ -67,10 +70,10 @@ def ensure_swh_code(path="data/code_swh.jsonl", target_mb=2000, langs=("Python",
             except Exception as e:
                 print(f"  swh stream SKIP {lang}: {str(e)[:120]}", flush=True)
                 continue
-            batch, metas = [], []
+            batch = []
             def flush():
                 nonlocal kept, total, size
-                for text, meta in zip(pool.map(fetch, batch), metas):
+                for text in pool.map(fetch, batch):
                     total += 1
                     text = text.strip()
                     if len(text) < min_len:
@@ -109,12 +112,11 @@ def ensure_swh_code(path="data/code_swh.jsonl", target_mb=2000, langs=("Python",
                 if (doc.get("length_bytes") or 0) < min_len:
                     continue
                 batch.append(doc)
-                metas.append(None)
                 if len(batch) >= workers * 4:
                     if flush():
                         batch = []
                         break
-                    batch, metas = [], []
+                    batch = []
             if batch and size < target:
                 flush()
     print(f"SWH -> {path}: {kept}/{total} docs, {size/1e6:.0f} MB")
@@ -190,7 +192,7 @@ def ensure_best_dataset(path="data/fineweb_edu_hq.txt", target_mb=80, min_score=
     """Best single-source CPU-LM dataset: FineWeb-Edu, strict filters.
 
     min_score=4 keeps only top educational value docs, min_len=800 drops
-    stubs, dedup drops copies. 80 MB ~ 20M BPE tokens, plenty for 35M model.
+    stubs, dedup drops copies. 80 MB ~ 20M BPE tokens, plenty for pilot scale (v3 is 93M on 2B tokens).
     NOTE: per HF FinePhrase ablation, DCLM and Nemotron synthetic rank above
     FineWeb-Edu-HQ. For the best mix see ensure_mix_dataset() below.
     """

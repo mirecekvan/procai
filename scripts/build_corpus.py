@@ -2,7 +2,9 @@
 
 The commands that produced the v3 corpora were never committed; what survives is
 the stream list and the per-part byte counts the collector printed. Each preset
-below is rebuilt from that, and says what the logs could NOT tell:
+below is rebuilt from that, and says what the logs could NOT tell
+(the logs/*.log files are machine-local and not in git; the caps
+below are the surviving record):
 
   mix_v2     logs/mix_v2.log + mix_v2_topup.log   (two runs onto the same file;
              the dedup sidecar data/mix_v2.txt.sha1set is what lets them stack)
@@ -69,6 +71,8 @@ def build_reasoning(path):
     import json
     from datasets import load_dataset
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    if os.path.exists(path):
+        raise SystemExit(f"{path} exists - move it aside first (appending would duplicate GSM8K docs)")
     n = 0
     with open(path, "a") as f:
         for split in ("train", "test"):

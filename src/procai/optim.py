@@ -1,4 +1,4 @@
-"""Alternative optimizers for CPU training: Lion and Sophia-H-lite.
+"""Alternative optimizers: Lion, Sophia-H-lite, MuonClip, ScheduleFreeAdamW, ShampooLite.
 
 Lion (Chen et al. 2023): sign(momentum) update, ONE state tensor (half the
 optimizer memory of AdamW), elementwise-only math (fast on CPU, no Newton-Schulz
@@ -88,14 +88,6 @@ class SophiaH(torch.optim.Optimizer):
         return loss
 
 
-def opt_state_mb(opt):
-    """Total optimizer state memory in MB ( Lion ~ 1x params, AdamW ~ 2x)."""
-    tot = sum(s.numel() * s.element_size()
-              for g in opt.param_groups for p in g["params"]
-              for s in opt.state[p].values() if torch.is_tensor(s))
-    return tot / 1e6
-
-
 class MuonClip(torch.optim.Optimizer):
     """Muon + update clipping (Kimi-style): scale the orthogonalized update
     so its RMS never exceeds clip_coef * RMS(weights). Curbs rare explosive
@@ -170,9 +162,8 @@ class ScheduleFreeAdamW(torch.optim.Optimizer):
     @torch.no_grad()
     def finish(self):
         for group in self.param_groups:
-            b1, b2, wd, lr, b = (group["betas"][0], group["betas"][1],
-                                 group["weight_decay"], group["lr"],
-                                 group["beta_it"])
+            b1, b2, wd, lr = (group["betas"][0], group["betas"][1],
+                              group["weight_decay"], group["lr"])
             for p in group["params"]:
                 if p.grad is None:
                     continue

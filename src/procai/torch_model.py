@@ -234,24 +234,9 @@ except Exception:
     _block_mask = None
     _HAS_FLEX = False
 
-try:
-    from torch._higher_order_ops import associative_scan as _assoc_scan
-
-    # NOTE: eager autograd through associative_scan allocates ~10GB in
-    # backward (verified) - only safe under inductor, which fuses it.
-    # The plain loop below compiles equally well, so assoc stays OFF until
-    # a compiled-backward memory win is proven. See round-1 review.
-    _HAS_ASSOC = False
-except Exception:
-    _assoc_scan = None
-    _HAS_ASSOC = False
-
-
-def _scan_combine(a, b):
-    """Hillis-Steele combine for (A, Bc) pairs: exact same math as the loop."""
-    Aa, Ba = a
-    Ab, Bb = b
-    return (Ab * Aa, Ab * Ba + Bb)
+# NOTE: torch.associative_scan stays deliberately unused - eager autograd
+# through it allocates ~10GB in backward (verified). The plain loop below
+# compiles equally well. See scan_recurrence and the round-1 review notes.
 
 
 _BM_CACHE = {}
@@ -463,7 +448,6 @@ class ProcLM(nn.Module):
         """Pre-create MTP adapter heads (call BEFORE building optimizers).
         style="split": per-head Linear(d, d) + shared unembedding.
         style="tied": no new params (interference risk, kept for ablation)."""
-        import torch.nn as nn
         self.mtp_extra = extra
         self.mtp_style = style
         if style == "split" and extra > 0:
@@ -508,8 +492,8 @@ class ProcLM(nn.Module):
     def prefill(self, ids, states=None, chunk=1024, last_only=True):
         """Chunked PARALLEL prefill: ids [B,T] -> (logits, new states).
 
-        Until now the stateful path was the only way to feed a prompt and it
-        walks the prompt one token at a time (~53 tok/s on CPU), which put a
+        Before the parallel prefill below, the stateful path was the only way to
+        feed a prompt: one token at a time (~53 tok/s on CPU back then), which put a
         1M-token prompt at ~5 hours. Here every chunk runs the training-time
         parallel forward - fat matmuls plus ONE parallel scan over the chunk -
         while the streaming state (conv samples, recurrence h, KV cache) is
@@ -597,21 +581,23 @@ INFER_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.flo
 
 
 def apply_dtype(model, dtype="fp32"):
-    """Cast a model for inference. Measured on v3, per-token decode:
+    """Cast a model for inference. Decode speeds re-measured on the v3.1 release
+    (same arch as v3); scores are v3-base with the v3.1 numbers beside them:
 
-    | dtype | CPU B=1 | CPU B=128 | GPU B=1 | GPU B=64 | VAL (frozen v3) | 53-task |
+    | dtype | CPU B=1 | CPU B=128 | GPU B=1 | GPU B=128 | VAL (frozen v3) | 53-task |
     |---|---|---|---|---|---|---|
-    | fp32 | 60 tok/s | 1,500 | 188 | 10,420 | 2.1113 (reference) | 18/53 |
-    | bf16 | **83** | 743 | 189 | 11,865 | 2.107 | 17/53 (one fact task flips) |
+    | fp32 | 60 tok/s | 1,500 | ~180 | ~12,000 | 2.1113 (reference) | 18/53 (v3.1: 36/53) |
+    | bf16 | **83** | 743 | ~180 | ~22,000 | 2.107 | 17/53 (v3.1: 36/53, no flip) |
     | fp16 | 10 | - | - | - | - | no native fp16 FMA on the CPU, 6x slower |
     | int8 | 77 | - | - | - | 2.2641 | - | +0.15 VAL, i.e. a real bill |
 
     dtype="auto" = bf16 on CUDA (it halves a long prefill, 22k -> 45k tok/s,
     and is a wash for decode, which is kernel-launch bound at ~5.3 ms/step),
-    fp32 on CPU (bf16 there is 1.4x but flips a greedy task, so the tracked
-    numbers stay fp32). bf16 halves the weight bytes and is the precision the
-    model was trained in, so the loss itself is unchanged - but a task flipped,
-    which is why every eval entry point defaults to fp32.
+    fp32 on CPU (bf16 there is 1.4x but flips a greedy v3 task, so the tracked
+    numbers stay fp32; on v3.1 bf16 matches at 36/53). bf16 halves the weight
+    bytes and is the precision the model was trained in, so the loss itself is
+    unchanged - but a v3 task flipped, which is why every eval entry point
+    defaults to fp32.
     """
     if dtype == "auto":
         dtype = "bf16" if next(model.parameters()).is_cuda else "fp32"
@@ -655,7 +641,7 @@ def model_from_ckpt(ckpt_path, map_location="cpu"):
         ck = torch.load(ckpt_path, map_location=map_location, weights_only=True)
     except Exception:  # older training ckpts carry objects weights_only refuses
         ck = torch.load(ckpt_path, map_location=map_location, weights_only=False)
-    cfg = ck.get("cfg", (8000, 512, 8))
+    cfg = ck.get("cfg", (12000, 640, 16))
     if len(cfg) == 3:
         vocab, d, layers = cfg
         model = ProcLM(vocab, d=d, layers=layers)

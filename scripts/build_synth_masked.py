@@ -4,6 +4,7 @@ train_torch.micro_loss). Digit tokenizer. One flat int32 array, examples back to
 
   .venv/bin/python scripts/build_synth_masked.py data/synth_v3.jsonl data/synth_v3
 """
+import argparse
 import json
 import os
 import sys
@@ -46,4 +47,10 @@ def main(src, out_prefix, chunk=100_000):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
+    ap = argparse.ArgumentParser()
+    ap.add_argument("src", help="synthetic jsonl with {text, prefix} (e.g. data/synth_v3.jsonl)")
+    ap.add_argument("out_prefix", help="output prefix (writes OUT_train.npy)")
+    a = ap.parse_args()
+    if not os.path.exists(a.src):
+        raise SystemExit(f"{a.src} not found - generate it with scripts/make_synth.py first")
+    main(a.src, a.out_prefix)

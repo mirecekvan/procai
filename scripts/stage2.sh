@@ -7,6 +7,7 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 STEPS=${STAGE2_STEPS:-129500}   # 3000 steps after the night run's 126500
 [ -f checkpoints/procai_v3_night.pt ] || { echo "run scripts/overnight.sh first"; exit 1; }
+[ -f data/replay_digits_v3_train.npy ] || { echo "run scripts/overnight.sh first (replay cache)"; exit 1; }
 .venv/bin/python scripts/build_synth2.py >> logs/stage2_build.log 2>&1 || { echo 'STAGE2 BUILD FAILED' >> logs/chain_status.txt; exit 1; }
 [ -f checkpoints/procai_v3_stage2.pt ] || cp checkpoints/procai_v3_night.pt checkpoints/procai_v3_stage2.pt
 .venv/bin/python train_torch.py \

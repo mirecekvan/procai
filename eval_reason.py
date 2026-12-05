@@ -1,5 +1,6 @@
 """Reasoning eval: verifiable tasks (arithmetic, facts, sequences, commonsense).
 Usage:
+  .venv/bin/python eval_reason.py --ckpt release/procai_v3_1_bf16.pt --device cpu  # 36/53, FIRST 34/53
   .venv/bin/python eval_reason.py [--ckpt X.pt] [--tok_path Y.json]
   .venv/bin/python eval_reason.py --history        # score table over time
 Every run appends to logs/eval_history.jsonl -> progress is tracked forever.
@@ -145,9 +146,9 @@ def main():
                     help="BPE vocab (default: embedded in release ckpt, else v3)")
     ap.add_argument("--n", type=int, default=12)
     ap.add_argument("--dtype", default="fp32", choices=["auto", "fp32", "bf16", "int8"],
-                    help="fp32 is what the tracked numbers use; auto = bf16 on cuda")
+                    help="fp32 is what tracked v3 numbers use (v3.1 bf16 matches at 36/53); auto = bf16 on cuda")
     ap.add_argument("--device", default="cpu", choices=["auto", "cpu", "cuda"],
-                    help="cuda only makes this benchmark ~7x faster to run; the "
+                    help="cuda only makes this benchmark ~3x faster to run (30s -> 11s); the "
                          "score is the same (greedy, no sampling)")
     ap.add_argument("--history", action="store_true", help="print score table and exit")
     ap.add_argument("--no_log", action="store_true", help="do not append to logs/eval_history.jsonl")
@@ -156,6 +157,9 @@ def main():
     if args.history:
         show_history()
         return
+    if not os.path.exists(args.ckpt):
+        raise SystemExit(f"{args.ckpt} not found - download the release (README Quickstart) "
+                         f"or pass --ckpt to a local training checkpoint")
 
     torch.set_num_threads(os.cpu_count() or 16)
     torch.set_num_interop_threads(1)

@@ -7,10 +7,13 @@ cd "$(dirname "$0")/.." || exit 1
 STEPS=${NIGHT_STEPS:-126500}
 [ -f checkpoints/bpe_v3_12000_digits.json ] || .venv/bin/python scripts/make_digit_tokenizer.py
 [ -f data/synth_v1.jsonl ] || .venv/bin/python scripts/make_synth.py --n 2400000 --out data/synth_v1.jsonl
+# needs local data/mix_v2.jsonl (9.6 GB, git-ignored) + data/synth_v1.jsonl (make_synth.py)
 .venv/bin/python scripts/build_replay.py >> logs/night_build.log 2>&1 || { echo "BUILD FAILED" >> logs/night_status.txt; exit 1; }
 # the #11 pilot evaluation (scripts/pilot11_eval.sh) also needs the GPU: wait for it if it is running
 while pgrep -f 'pilot11_eval|scripts/pilot11.sh' >/dev/null; do sleep 20; done
-[ -f checkpoints/procai_v3_night.pt ] || cp checkpoints/procai_v3.pt checkpoints/procai_v3_night.pt
+[ -f checkpoints/procai_v3_night.pt ] || { [ -f checkpoints/procai_v3.pt ] \
+  || { echo "need checkpoints/procai_v3.pt (local training checkpoint)"; exit 1; }; \
+  cp checkpoints/procai_v3.pt checkpoints/procai_v3_night.pt; }
 .venv/bin/python train_torch.py \
   --cache_prefix data/replay_digits_v3 --mix_prefix data/synth_v1 --mix_frac 0.3 \
   --tok_path checkpoints/bpe_v3_12000_digits.json \

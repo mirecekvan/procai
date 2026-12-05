@@ -1,6 +1,6 @@
 """Synthetic training tasks in the SAME FAMILIES as eval_reason.py, different instances.
 
-Why: ranking the right answer first works for most families (scripts/diagnose.py: 31/53
+Why: ranking the right answer first works for most families (v3 base, scripts/diagnose.py: 31/53
 by log-prob) while greedy decoding gets 17/53 - the model has the answer but a base LM
 continues web text instead of answering. Short "prompt answer" documents teach the format;
 the arithmetic / recall / sequence families also train an actual algorithm.
@@ -21,7 +21,7 @@ import sys
 import zlib
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from eval_reason import TASKS  # noqa: E402
+from eval_reason import TASKS
 
 EVAL_PROMPTS = {p.strip().lower() for p, _, _ in TASKS}
 EVAL_FULL = {(p + " " + w).strip().lower() for p, w, _ in TASKS}
@@ -370,8 +370,7 @@ def gen_recall(rng):
         return f"{a} is {adj[0]} than {b}. {b} is {adj[0]} than {c}. The {adj[2]} is", c
     if r < 0.94:
         d = rng.randint(0, 4); w = rng.sample(WEATHER, 3); q = rng.randrange(3)
-        s = " ".join(f"On {DAYS[d + i]} it {w[i][0]}." if w[i][0] == "rained" or w[i][0] == "snowed"
-                      else f"On {DAYS[d + i]} it {w[i][0]}." for i in range(3))
+        s = " ".join(f"On {DAYS[d + i]} it {w[i][0]}." for i in range(3))
         return f"{s} {DAYS[d + q]} was", w[q][1]
     ws = rng.sample(COLORS + ["tiger", "river", "seven", "stone", "silver", "cloud"], 3)
     return f"The password is {' '.join(ws)}. The password is {' '.join(ws[:2])}", ws[2]

@@ -2,11 +2,12 @@
 
 procai_v3.pt is 775 MB because it carries the Muon and AdamW state. A release
 needs neither: this writes `sd` (weights), `cfg`, `step` and nothing else, in
-fp32 (372 MB, exact) and bf16 (186 MB, VAL 2.107 vs 2.111 - see docs/USAGE.md),
-plus SHA-256 sums. The files load with torch.load(weights_only=True), i.e.
-without executing pickle code.
+fp32 and bf16 plus SHA-256 sums. The v3.1 release (from stage3, step 134500)
+is 373/187 MB and scores 36/53 + 252/253 held-out arithmetic in both dtypes.
+The files load with torch.load(weights_only=True), i.e. without executing
+pickle code.
 
-  .venv/bin/python scripts/export_release.py --ckpt checkpoints/procai_v3.pt --out release/
+  .venv/bin/python scripts/export_release.py --ckpt checkpoints/procai_v3_stage3.pt --tokenizer checkpoints/bpe_v3_12000_digits.json --name procai_v3_1 --out release/
 """
 import argparse
 import hashlib
@@ -29,13 +30,18 @@ def sha256(path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", default="checkpoints/procai_v3.pt")
+    ap.add_argument("--ckpt", default="checkpoints/procai_v3_stage3.pt")
     ap.add_argument("--out", default="release")
     ap.add_argument("--name", default="procai_v3")
     ap.add_argument("--tokenizer", default=None,
                     help="tokenizer JSON to embed (and copy next to the weights); required for the "
                          "digit-split checkpoints, whose numbers the v3 tokenizer would mis-read")
     args = ap.parse_args()
+    if not os.path.exists(args.ckpt):
+        raise SystemExit(f"{args.ckpt} not found (local training checkpoint; see docs/TRAINING.md)")
+    if args.tokenizer is None:
+        print("WARNING: no --tokenizer passed, no tokenizer embedded "
+              "(night/stage/v3.1 digit checkpoints NEED checkpoints/bpe_v3_12000_digits.json)")
     tok_json = open(args.tokenizer).read() if args.tokenizer else None
 
     os.makedirs(args.out, exist_ok=True)

@@ -4,7 +4,7 @@ Training runs on CUDA (bf16 mixed precision, fp32 master weights).
 CPU inference stays in chat.py / eval.py --device cpu.
 Usage:
   .venv/bin/python train_torch.py --resume --steps 2000            # continue from ckpt
-  .venv/bin/python train_torch.py --data_path data/mix_big.txt --steps 60000 --hybrid  # v3
+  .venv/bin/python train_torch.py --cache_prefix data/train_v3full_bpe_v3_12000 --steps 120000  # v3 shape (full cmd: docs/TRAINING.md)
 
 CPU threads default to 8 on CUDA (data-side ops only).
 """
@@ -21,7 +21,7 @@ import torch
 import torch.nn.functional as F
 
 from procai.bpe import BPETokenizer
-from procai.cachev import has_split, load_split, split_paths
+from procai.cachev import has_split, load_split
 from procai.data import ensure_fineweb_edu, ensure_best_dataset
 from procai.torch_model import ProcLM, ProcLMv2, cosine_lr, cfg_key, model_device
 
@@ -112,9 +112,9 @@ def opt_state_problems(state):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="fineweb", choices=["fineweb", "hq", "mix"],
-                    help="fineweb: 30MB (score>=3); hq: 80MB (score>=4); mix: DCLM+Nemotron+Cosmo+FWE (top tier)")
+                    help="fineweb: 30MB (score>=3); hq: 80MB (score>=4); mix: DCLM+Cosmo+FWE (top tier, Nemotron gated-out)")
     ap.add_argument("--data_path", type=str, default=None,
-                    help="explicit dataset txt (e.g. data/mix_big.txt); overrides --data/--mb path")
+                    help="explicit dataset txt (e.g. data/mix_v2.txt); overrides --data/--mb path")
     ap.add_argument("--mb", type=int, default=None)
     ap.add_argument("--min_score", type=int, default=None)
     ap.add_argument("--tok_path", default="checkpoints/bpe_v3_12000.json",
@@ -124,8 +124,8 @@ def main():
     ap.add_argument("--steps", type=int, default=2000)
     ap.add_argument("--batch", type=int, default=24)
     ap.add_argument("--seqlen", type=int, default=128)
-    ap.add_argument("--d", type=int, default=512)
-    ap.add_argument("--layers", type=int, default=8)
+    ap.add_argument("--d", type=int, default=640)
+    ap.add_argument("--layers", type=int, default=16)
     ap.add_argument("--tie", action="store_true",
                     help="tie output projection to input embeddings (saves vocab*d "
                          "params for depth/width; new lineage, do not mix with untied ckpts)")
@@ -133,10 +133,10 @@ def main():
                     help="ProcLMv2: sliding-window attention recall layers at --attn_at "
                          "(new lineage; --resume from a pure ckpt auto-does surgery: "
                          "shared weights kept, attn fresh, optimizer fresh)")
-    ap.add_argument("--attn_at", type=str, default="4,9",
-                    help="comma-separated 0-based block positions for attention layers")
+    ap.add_argument("--attn_at", type=str, default="5,11",
+                    help="comma-separated 0-based block positions for attention layers (v3: 5,11)")
     ap.add_argument("--heads", type=int, default=8)
-    ap.add_argument("--window", type=int, default=256,
+    ap.add_argument("--window", type=int, default=512,
                     help="sliding-window size of hybrid attention layers")
     ap.add_argument("--lr", type=float, default=6e-4)
     ap.add_argument("--optim", default="adamw",
@@ -217,11 +217,14 @@ def main():
     ap.add_argument("--device", default="cuda",
                     help="training device: cuda (default, required) or cpu")
     ap.add_argument("--cache_prefix", type=str, default=None,
-                    help="explicit token-cache prefix (e.g. data/mix_big_bpe_mix8000); "
+                    help="explicit token-cache prefix (e.g. data/train_v3full_bpe_v3_12000); "
                          "uses PREFIX_train.npy/_val.npy frozen split when present")
     ap.add_argument("--compile", action="store_true",
                     help="torch.compile model (inductor, ~6 min warmup, then ~1.5x faster steps)")
     args = ap.parse_args()
+    attn_at = tuple(sorted(int(x) for x in args.attn_at.split(",") if x.strip() != ""))
+    if attn_at and max(attn_at) >= args.layers:
+        raise SystemExit(f"--attn_at {attn_at} out of range for --layers {args.layers}")
 
     nproc = os.cpu_count() or 16
     if args.device == "cuda" and not torch.cuda.is_available():
@@ -267,20 +270,15 @@ def main():
         from procai.bpe import ensure_bpe
         ensure_bpe(data_path, save_path=args.tok_path)
     tok = BPETokenizer.load(args.tok_path)
-    legacy_cache = None
     if args.cache_prefix:
         cp = args.cache_prefix
         cache = cp if cp.endswith(".npy") else cp + ".npy"
     elif args.data_path:
         pass  # cache already derived from data_path above
-    elif args.data == "mix" or args.tok_path != "checkpoints/bpe_tokenizer.json":
+    else:
         data_base = os.path.splitext(os.path.basename(data_path))[0]
         tok_base = os.path.splitext(os.path.basename(args.tok_path))[0]
         cache = f"data/{data_base}_{tok_base}.npy"
-        legacy_cache = None
-    else:
-        cache = "data/fineweb_ids_bpe%d_s%d_%dM.npy" % (tok.vocab_size, score, mb)
-        legacy_cache = "data/fineweb_ids_bpe%d.npy" % tok.vocab_size
     prefix = cache[:-4] if cache.endswith(".npy") else cache
     val_ids = None
     val_frozen = False
@@ -293,9 +291,6 @@ def main():
     elif os.path.exists(cache):
         ids = onp.load(cache)
         print(f"loaded cached ids: {cache}, tokens: {len(ids)}")
-    elif args.data == "fineweb" and legacy_cache and os.path.exists(legacy_cache):
-        ids = onp.load(legacy_cache)
-        print(f"loaded cached ids: {legacy_cache}, tokens: {len(ids)}")
     else:
         raw = open(data_path).read()
         # chunked: a one-shot encode of 300MB+ text would eat >12 GB RAM (OOM)
@@ -311,7 +306,6 @@ def main():
         onp.save(cache, ids)
         print(f"chars: {nchars}, vocab: {tok.vocab_size}, tokens: {len(ids)} (cached to {cache})")
 
-    attn_at = tuple(sorted(int(x) for x in args.attn_at.split(",") if x.strip() != ""))
     if args.hybrid:
         model = ProcLMv2(tok.vocab_size, d=args.d, layers=args.layers, tie=args.tie,
                          attn_at=attn_at, heads=args.heads, window=args.window,
@@ -612,7 +606,7 @@ def main():
                                    ignore_index=-100)
 
     t0 = time.time()
-    print(f"precision: {'bf16-mixed (fp32 master, fp32 VAL)' if args.bf16 else 'fp32'}")
+    print(f"precision: {'bf16-mixed (fp32 master, bf16 VAL on CUDA)' if args.bf16 else 'fp32'}")
     accum = max(1, args.accum)
     end = min(args.steps, args.stop_at) if args.stop_at else args.steps
     for step in range(start, end + 1):
