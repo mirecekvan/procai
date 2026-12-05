@@ -54,8 +54,7 @@ independent of how long the conversation was. `procai.state` writes it to a file
 and reads it back; `repeat_state` branches one conversation into k.
 
 ```bash
-python scripts/state_demo.py --ckpt release/procai_v3_1_fp32.pt \
-  --tok_path checkpoints/bpe_v3_12000_digits.json \
+python scripts/state_demo.py --ckpt release/procai_v3_1_bf16.pt \
   --prompt "The history of science shows that " --k 4
 ```
 

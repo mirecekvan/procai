@@ -57,25 +57,38 @@ filtering, four alternative optimizers, rejection-sampling and reasoning-mix fin
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+mkdir -p release && cd release
+curl -sO https://github.com/mirecekvan/procai/releases/download/v3.1/procai_v3_1_bf16.pt \
+         -O https://github.com/mirecekvan/procai/releases/download/v3.1/SHA256SUMS.json
+cd ..
 ```
 
-The weights are not in this repository and are not published yet. `scripts/export_release.py` makes the release
-files (`procai_v3_1_fp32.pt` 373 MB, `procai_v3_1_bf16.pt` 187 MB, identical results, tokenizer embedded,
-loadable with `weights_only=True`). Retraining is described in `docs/TRAINING.md`. With a release file:
+Then generate (the release file embeds the digit tokenizer, so no `--tok_path` anywhere):
 
 ```bash
-python chat.py --ckpt procai_v3_1_bf16.pt --prompt "What is 27 + 35? Answer:" --n 10
-python chat.py --ckpt procai_v3_1_bf16.pt --device cpu --k 8 --prompt "The history of science shows that "
-python scripts/state_demo.py --ckpt procai_v3_1_fp32.pt --tok_path checkpoints/bpe_v3_12000_digits.json
+python chat.py --ckpt release/procai_v3_1_bf16.pt --prompt "What is 27 + 35? Answer:" --n 10
+python chat.py --ckpt release/procai_v3_1_bf16.pt --device cpu --k 8 --prompt "The history of science shows that "
+python scripts/state_demo.py --ckpt release/procai_v3_1_bf16.pt --prompt "The history of science shows that " --k 4
 ```
 
 `chat.py` uses the GPU when there is one (`--device cpu` for the CPU, which is what the model is designed for).
+The weights live in the [v3.1 release](https://github.com/mirecekvan/procai/releases/tag/v3.1), not in git:
+`procai_v3_1_fp32.pt` (373 MB) and `procai_v3_1_bf16.pt` (187 MB, same scores), loadable with
+`weights_only=True`; hashes are in `SHA256SUMS.json`. `scripts/export_release.py` rebuilds them from a
+training checkpoint; retraining is described in `docs/TRAINING.md`.
 
 ## Reproduce the numbers
 
+From the release file (tokenizer embedded):
+
 ```bash
-PYTHONPATH=src python eval_reason.py --ckpt checkpoints/procai_v3_stage3.pt --tok_path checkpoints/bpe_v3_12000_digits.json
-PYTHONPATH=src python scripts/eval_arith.py --ckpt checkpoints/procai_v3_stage3.pt --tok_path checkpoints/bpe_v3_12000_digits.json
+PYTHONPATH=src python eval_reason.py --ckpt release/procai_v3_1_bf16.pt --device cpu        # 36/53, FIRST 34/53
+PYTHONPATH=src python scripts/eval_arith.py --ckpt release/procai_v3_1_bf16.pt --device cpu  # 252/400 held-out
+```
+
+The rest needs local training checkpoints (`checkpoints/`, git-ignored):
+
+```bash
 PYTHONPATH=src python scripts/eval_numberless.py --ckpts checkpoints/procai_v3.pt checkpoints/procai_v3_stage3.pt
 PYTHONPATH=src python eval.py            # v3 base held-out loss, 2.111
 python scripts/longctx_check.py          # prefill == step == forward, 1M-token prefill, recall curve
