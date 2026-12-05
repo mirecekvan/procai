@@ -32,7 +32,7 @@ class RMSNorm(nn.Module):
         return F.rms_norm(x, self.w.shape, self.w, 1e-6)
 
 
-def scan_recurrence(f, i, z, h0=None):
+def scan_recurrence(f, i, z, h0=None, force=None):
     """Parallel associative scan for h_t = f_t*h_{t-1} + i_t*z_t (h_{-1}=0).
 
     Same math as the sequential T-loop (Hillis-Steele, log2(T) vectorized
@@ -42,11 +42,15 @@ def scan_recurrence(f, i, z, h0=None):
     h0: optional incoming state [B,D] (h_{-1} := h0 instead of 0). This is what
     lets a chunk of a long prompt be scanned in parallel while continuing from
     the state the previous chunk left behind.
+    force: optional additive forcing [B,T,D] on Bc (CPF: previous pass's H
+    trajectory scaled by sigmoid(carry)). None (default) is the base path.
     """
     if f.shape[1] == 0:
         raise ValueError("scan_recurrence: empty sequence (T=0)")
     A = f
     Bc = i * z
+    if force is not None:
+        Bc = Bc + force.to(dtype=Bc.dtype, device=Bc.device)
     if h0 is not None:
         # h_0 = f_0*h0 + i_0*z_0 (out-of-place cat, keeps the graph intact)
         Bc = torch.cat([Bc[:, :1] + A[:, :1] * h0.reshape(Bc.shape[0], 1, -1).to(dtype=Bc.dtype, device=Bc.device),
@@ -95,27 +99,50 @@ class ProcBlock(nn.Module):
         nn.init.normal_(self.conv.weight, std=0.05)
         nn.init.zeros_(self.conv.bias)
 
-    def mixer(self, hn, st=None):
+    def mixer(self, hn, st=None, gate_bias=None, forcing=None, return_H=False):
         """Sequence mixer -> (y [B,T,D], h [B,D] last). Override in HybridBlock.
 
         st: incoming streaming state; only the recurrence state h is read, so a
         chunk of a long prompt continues from where the previous chunk stopped.
+        gate_bias: optional (bf [D], bi [D]) added to the Wf/Wi pre-activations
+        (T-Ladder: pass-conditioned timescale biases, shared across looped
+        blocks). None is the base path, bit-identical.
+        forcing: optional (F [B,T,D], carry [D]); the scan's Bc gains
+        sigmoid(carry)*F (CPF: previous pass's H trajectory). None is base.
+        return_H: also return the full H trajectory [B,T,D] (CPF needs the
+        pass-0 trajectories to force pass 1).
         """
         assert self.pglr, "ProcBlock(pglr=False) must override mixer (see HybridBlock)"
-        f = torch.sigmoid(self.Wf(hn))
-        i = torch.sigmoid(self.Wi(hn))
+        if gate_bias is None:
+            f = torch.sigmoid(self.Wf(hn))
+            i = torch.sigmoid(self.Wi(hn))
+        else:
+            f = torch.sigmoid(self.Wf(hn) + gate_bias[0])
+            i = torch.sigmoid(self.Wi(hn) + gate_bias[1])
         z = torch.tanh(self.Wz(hn))
         o = self.Wo(hn)
-        H = scan_recurrence(f, i, z, None if st is None else st.get("h"))
-        return torch.sigmoid(o) * self.n3(H), H[:, -1]
+        h0 = None if st is None else st.get("h")
+        if forcing is None:
+            H = scan_recurrence(f, i, z, h0)
+        else:
+            Fb, carry = forcing
+            H = scan_recurrence(f, i, z, h0,
+                                force=torch.sigmoid(carry) * Fb)
+        y = torch.sigmoid(o) * self.n3(H)
+        return (y, H[:, -1], H) if return_H else (y, H[:, -1])
 
-    def forward(self, x):
+    def forward(self, x, gate_bias=None, forcing=None, return_H=False):
         B, T, D = x.shape
         h = x + self.conv(self.n1(x).transpose(1, 2))[:, :, :T].transpose(1, 2) * 0.5
-        y, _ = self.mixer(self.n2(h))
+        if return_H:
+            y, _, H = self.mixer(self.n2(h), None, gate_bias, forcing, return_H=True)
+        else:
+            y, _ = self.mixer(self.n2(h), None, gate_bias, forcing)
+            H = None
         x = h + self.Wv(y)
         m = self.n4(x)
-        return x + self.W2(F.silu(self.W1(m)))
+        out = x + self.W2(F.silu(self.W1(m)))
+        return (out, H) if return_H else out
 
     def init_state(self, B, device=None, dtype=None):
         """Streaming state for O(1) per-token generation (no ctx re-feeds)."""
@@ -125,7 +152,7 @@ class ProcBlock(nn.Module):
                 "h": torch.zeros(B, self.n1.w.shape[0],
                                  dtype=dtype or self.n1.w.dtype, **kw)}
 
-    def forward_chunk(self, x, st=None):
+    def forward_chunk(self, x, st=None, gate_bias=None, forcing=None):
         """Parallel prefill of T tokens [B,T,D] on top of state st -> (out [B,T,D], new state).
 
         Same math as T calls of forward_step - the conv buffer and the
@@ -147,7 +174,7 @@ class ProcBlock(nn.Module):
                      self.conv.bias.to(x.dtype) if self.conv.bias is not None else None,
                      groups=self.conv.groups)  # [B, D, T]
         h = x + c.transpose(1, 2) * 0.5
-        y, hh = self.mixer(self.n2(h), st)
+        y, hh = self.mixer(self.n2(h), st, gate_bias, forcing)
         out = h + self.Wv(y)
         m = self.n4(out)
         out = out + self.W2(F.silu(self.W1(m)))
@@ -155,8 +182,13 @@ class ProcBlock(nn.Module):
         new = {"conv": keep.detach(), "h": hh.detach()}
         return out, new
 
-    def forward_step(self, x, st):
-        """One token [B,D] + state -> (out [B,D], new state). Exact match of forward()."""
+    def forward_step(self, x, st, gate_bias=None):
+        """One token [B,D] + state -> (out [B,D], new state). Exact match of forward().
+
+        gate_bias threads the T-Ladder pass bias through streaming. CPF forcing
+        has no single-token form yet (TODO: needs the previous pass's H_t kept
+        alongside the state); model-level looped streaming is still TODO as well.
+        """
         if st is None:
             st = self.init_state(x.shape[0], device=x.device, dtype=x.dtype)
         xn = self.n1(x)
@@ -166,8 +198,12 @@ class ProcBlock(nn.Module):
                      groups=self.conv.groups)
         h = x + c.squeeze(-1) * 0.5
         hn = self.n2(h)
-        f = torch.sigmoid(self.Wf(hn))
-        i = torch.sigmoid(self.Wi(hn))
+        if gate_bias is None:
+            f = torch.sigmoid(self.Wf(hn))
+            i = torch.sigmoid(self.Wi(hn))
+        else:
+            f = torch.sigmoid(self.Wf(hn) + gate_bias[0])
+            i = torch.sigmoid(self.Wi(hn) + gate_bias[1])
         z = torch.tanh(self.Wz(hn))
         o = self.Wo(hn)
         hh = f * st["h"].to(dtype=x.dtype, device=x.device) + i * z
@@ -375,13 +411,17 @@ class HybridBlock(ProcBlock):
                                     dtype=dtype or self.n1.w.dtype, **kw),
                 "kv": None}
 
-    def mixer(self, hn, st=None):
+    def mixer(self, hn, st=None, gate_bias=None, forcing=None, return_H=False):
         """Attention mixer. st=None is the training path (whole sequence, no
-        cache); with a state the chunk runs parallel on top of the KV cache."""
+        cache); with a state the chunk runs parallel on top of the KV cache.
+        gate_bias/forcing are PGLR-only and ignored here (attention has no
+        gates/scan); return_H yields None for the trajectory slot so loop
+        drivers can treat both block types uniformly."""
         if st is None:
-            return self.attn(hn), None
-        y, _ = self.attn.forward_chunk(hn, st.get("kv"))
-        return y, None
+            y = self.attn(hn)
+        else:
+            y, _ = self.attn.forward_chunk(hn, st.get("kv"))
+        return (y, None, None) if return_H else (y, None)
 
     def forward_step(self, x, st):
         if st is None:
@@ -593,34 +633,51 @@ class ProcLMv2(ProcLM):
         # core input IS prelude_out). loop_embed1: trainable N(0,0.02).
         # New params ~2.5k at d=640 (gate 1281 + 2x640 embeds, RMS is free).
         # Inactive unless init_loop() is called; base forward() is untouched.
+        # T-Ladder adds loop_beta_f/i [P,D] (pass-conditioned gate biases,
+        # shared across looped PGLR blocks; ~4d params); CPF adds loop_carry
+        # [D] (cross-pass forcing strength; d params). loop_mode selects the
+        # mechanism: "reset" (junction-only, the original), "tlader", "cpf",
+        # "both". Base and reset paths are bit-identical to before.
         # TODO(streaming): forward_step_looped / looped prefill do not exist
         # yet - the pilot uses plain forward() only. forward_step/prefill/
         # forward_chunk below still run the BASE path even when loop_enabled.
+        # Block-level forward_step/chunk already accept gate_bias (pass index
+        # threads through); CPF single-token forcing also still TODO.
         self.loop_gate = nn.Linear(2 * d, 1, bias=True)
         nn.init.normal_(self.loop_gate.weight, std=0.02)
         nn.init.constant_(self.loop_gate.bias, 1.0)
         self.loop_embed0 = nn.Parameter(torch.zeros(d), requires_grad=False)
         self.loop_embed1 = nn.Parameter(torch.randn(d) * 0.02)
+        self.loop_beta_f = nn.Parameter(torch.zeros(2, d))  # T-Ladder: pass timescales
+        self.loop_beta_i = nn.Parameter(torch.zeros(2, d))
+        self.loop_beta_f.data[0].fill_(-1.0)  # pass 0 FAST: sigmoid(2-1)=0.73, tau~4
+        self.loop_beta_f.data[1].fill_(+3.0)  # pass 1 SLOW: sigmoid(2+3)=0.993, tau~150
+        self.loop_carry = nn.Parameter(torch.zeros(d))  # CPF: sigmoid(0)=0.5 forcing
         self.loop_enabled = False
+        self.loop_mode = "reset"
         self.loop_passes = 2
         self.loop_prelude_n = 4    # prelude = blocks [0, prelude_n)
         self.loop_core_end = 12    # core = blocks [prelude_n, core_end)
         self.loop_stats = {}       # side-channel: g0/g1 means, |h2|/|h1|
 
-    def init_loop(self, prelude_n=4, core_end=12, passes=2):
+    def init_loop(self, prelude_n=4, core_end=12, passes=2, mode="reset"):
         """Enable the looped forward (call BEFORE building optimizers).
 
         prelude = blocks [0, prelude_n), core = [prelude_n, core_end) run
         `passes` times with SHARED weights, coda = [core_end, L). v3.1:
         prelude 0-3, core 4-11 (both SWA layers), coda 12-15.
         passes=1 is the base path (bit-for-bit parity check), 2 is the pilot.
+        mode: "reset" (junction-only, original), "tlader" (pass-conditioned
+        gate biases), "cpf" (pass-1 scan forced by pass-0 H), "both".
         """
         L = len(self.blocks)
         assert 0 < prelude_n < core_end <= L, \
             f"loop range [{prelude_n},{core_end}) invalid for {L} blocks"
         assert passes in (1, 2), f"loop passes must be 1 or 2, got {passes}"
+        assert mode in ("reset", "tlader", "cpf", "both"), f"unknown loop mode {mode!r}"
         self.loop_prelude_n, self.loop_core_end = prelude_n, core_end
         self.loop_passes = passes
+        self.loop_mode = mode
         self.loop_enabled = True
         return self
 
@@ -640,6 +697,29 @@ class ProcLMv2(ProcLM):
                 x = b(x)
         return x
 
+    def _loop_run_core(self, blocks, x, gate_bias=None, forcing=None, collect_H=False):
+        """Run the looped core with optional per-pass extras.
+
+        gate_bias: (bf [D], bi [D]) for this pass (T-Ladder), or None.
+        forcing: (F_list, carry) with F_list aligned to blocks (H trajectory
+        or None per block) + shared carry [D] (CPF), or None.
+        collect_H: also return per-block H trajectories (pass 0 under CPF).
+        The all-None path delegates to _loop_run (ckpt honored, bit-identical);
+        extras run eager (checkpoint() takes plain tensor args only).
+        """
+        if gate_bias is None and forcing is None and not collect_H:
+            return self._loop_run(blocks, x), None
+        Hs, F_list, carry = [], forcing[0] if forcing else None, forcing[1] if forcing else None
+        for j, b in enumerate(blocks):
+            Fj = F_list[j] if F_list is not None else None
+            farg = (Fj, carry) if Fj is not None else None
+            if collect_H:
+                x, H = b.forward(x, gate_bias=gate_bias, forcing=farg, return_H=True)
+                Hs.append(H)
+            else:
+                x = b.forward(x, gate_bias=gate_bias, forcing=farg)
+        return x, (Hs if collect_H else None)
+
     def forward_loop(self, ids, passes=None):
         """Looped forward: prelude once, core `passes`x (shared), coda once.
 
@@ -647,21 +727,33 @@ class ProcLMv2(ProcLM):
         short-circuits to prelude_out itself: h0 and loop_embed0 are exact
         zeros, so c0 is bit-identical to the base core computation); c =
         core(inp); g = sigmoid(Gate([RMS(c), RMS(h)]) + b); h += g*(c-h).
-        Each pass re-scans PGLR from h0=0 (no recurrent state crosses
-        passes) and recomputes attention; autograd flows through both passes.
+        mode "reset": each pass re-scans PGLR from h0=0 (no recurrent state
+        crosses passes) and recomputes attention; autograd flows through both
+        passes. "tlader" adds pass-conditioned gate biases (beta_f/beta_i[t])
+        to core PGLR blocks; "cpf" forces the pass-1 PGLR scans with the
+        pass-0 H trajectories (Bc += sigmoid(carry)*F); "both" runs both.
         """
         P = self.loop_passes if passes is None else passes
         if P == 1:
             return super().forward(ids)  # T=1 IS base: parity by construction
         assert P == 2, f"loop passes must be 1 or 2, got {P}"
+        mode = getattr(self, "loop_mode", "reset")
+        use_beta = mode in ("tlader", "both")
+        use_cpf = mode in ("cpf", "both")
         pn, ce = self.loop_prelude_n, self.loop_core_end
         prelude_out = self._loop_run(self.blocks[:pn], self.E(ids))
         h = torch.zeros_like(prelude_out)
         gmeans, hs = [], []
+        F_cache = None  # pass-0 H trajectories, consumed by pass 1 under CPF
         for t in range(2):
             emb = self.loop_embed0 if t == 0 else self.loop_embed1
             inp = prelude_out if t == 0 else h + prelude_out + emb
-            c = self._loop_run(self.blocks[pn:ce], inp)
+            gb = (self.loop_beta_f[t], self.loop_beta_i[t]) if use_beta else None
+            forcing = (F_cache, self.loop_carry) if (use_cpf and F_cache is not None) else None
+            c, Hs = self._loop_run_core(self.blocks[pn:ce], inp, gb, forcing,
+                                        collect_H=(use_cpf and t == 0))
+            if use_cpf and t == 0:
+                F_cache = Hs
             # parameter-free RMS (no scale): the adapter stays gate+embeds.
             cn = c * torch.rsqrt(c.pow(2).mean(-1, keepdim=True) + 1e-6)
             hn = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + 1e-6)
@@ -673,6 +765,8 @@ class ProcLMv2(ProcLM):
             self.loop_stats = {
                 "g0": gmeans[0], "g1": gmeans[1],
                 "h_ratio": hs[1].float().norm() / hs[0].float().norm().clamp_min(1e-12),
+                "beta_sep": (self.loop_beta_f[1] - self.loop_beta_f[0]).mean(),
+                "carry": torch.sigmoid(self.loop_carry).mean(),
             }
         return self.unembed(self.nout(self._loop_run(self.blocks[ce:], h)))
 
@@ -683,8 +777,9 @@ def freeze_for_loop(model, prelude_n=4, core_end=12):
     """Freeze everything except the loop core + loop adapter (+ U).
 
     Frozen: E, nout, blocks [0, prelude_n) and [core_end, L). Trainable: core
-    blocks, loop_gate/loop_embed1, and U (the output projection is NOT in the
-    LoopCore-2 freeze list, so it stays trainable per spec).
+    blocks, loop_gate/loop_embed1/loop_beta_f/loop_beta_i/loop_carry, and U
+    (the output projection is NOT in the LoopCore-2 freeze list, so it stays
+    trainable per spec).
     Call BEFORE optimizer construction (split_params skips requires_grad=False).
     Returns (n_trainable, n_frozen) param counts.
     """
