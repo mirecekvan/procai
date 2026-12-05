@@ -259,10 +259,14 @@ class OpenCodeTeacher(Teacher):  # frontier API teacher; needs OPENCODE_API_KEY 
                 try:
                     with urllib.request.urlopen(req, timeout=600) as r:
                         d = json.loads(r.read())
-                    out.append(d["choices"][0]["message"]["content"] or "")
+                    text = d["choices"][0]["message"]["content"] or ""
+                    if not text.strip():
+                        raise urllib.error.HTTPError(req.full_url, 529, "empty content (shed load?)",
+                                                     {}, None)
+                    out.append(text)
                     break
                 except urllib.error.HTTPError as e:
-                    if e.code == 429 and attempt < 5:
+                    if e.code in (429, 529) and attempt < 5:
                         time.sleep(10 * (2 ** attempt))  # 10s, 20s, 40s, ...
                         continue
                     raise RuntimeError(f"opencode API {self.model} failed: HTTP {e.code}")
@@ -326,7 +330,7 @@ def main():
     ap.add_argument("--gsm_frac", type=float, default=0.5, help="fraction of prompts from GSM8K-train (0 = synth only)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--prompt_version", choices=["v1", "v2", "v3"], default="v3")
-    ap.add_argument("--jobs", type=int, default=4,
+    ap.add_argument("--jobs", type=int, default=2,
                     help="parallel generation workers (API/ollama backends; HF forced to 1)")
     args = ap.parse_args()
     if args.backend == "hf" and args.jobs != 1:
