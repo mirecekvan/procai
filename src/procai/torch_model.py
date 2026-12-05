@@ -592,7 +592,7 @@ def apply_dtype(model, dtype="fp32"):
     | int8 | 77 | - | - | - | 2.2641 | - | +0.15 VAL, i.e. a real bill |
 
     dtype="auto" = bf16 on CUDA (it halves a long prefill, 22k -> 45k tok/s,
-    and is a wash for decode, which is kernel-launch bound at ~5.3 ms/step),
+    and is a wash for decode, which is kernel-launch bound at ~5.5 ms/step),
     fp32 on CPU (bf16 there is 1.4x but flips a greedy v3 task, so the tracked
     numbers stay fp32; on v3.1 bf16 matches at 36/53). bf16 halves the weight
     bytes and is the precision the model was trained in, so the loss itself is

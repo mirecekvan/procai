@@ -1,7 +1,7 @@
 # Why the model fails the 53 tasks, and the plan to fix it
 
-Everything under *Measured* was run on `procai_v3.pt` (no training involved). *Plan* is
-not run yet.
+Everything under *Measured* was run on `procai_v3.pt` (no training involved). *Plan* ran
+2026-11-02; the results are below.
 
 ## Measured
 
@@ -76,10 +76,10 @@ Honest expectations, to be checked against the run and not promised:
 If the held-out tiers stay near zero while the 53 rise, the gain is format, not arithmetic, and the
 report will say so.
 
-## Decisions for the owner
+## Decisions for the owner (both made 2026-11-02)
 
-* Run `scripts/overnight.sh` (heats the laptop for ~4 h; CPU already sits at 90-99 C).
-* A "show your work" mode with a scratchpad (needs a longer generation budget than the eval's 12 tokens).
+* ~~Run `scripts/overnight.sh`~~ done - ran, plus stages 2-4 (results below).
+* A "show your work" mode with a scratchpad is still open (needs a longer generation budget than the eval's 12 tokens).
 
 ## Results (2026-11-02)
 
@@ -110,7 +110,7 @@ Held-out arithmetic by tier (40 problems each, hash-held-out slice never generat
 
 What this says, without rounding up:
 
-* **The format problem is solved.** FIRST went 15 -> 28 within the first 1000 steps and stayed there; a model
+* **The format problem is solved.** FIRST reached 28 by the end of the night run (per-checkpoint FIRST was not logged) and stayed there; a model
   that "knew but did not say" now says it. That is most of the 53-task gain, and it is the part that does not
   need arithmetic ability.
 * **Arithmetic is partly learned, not mastered.** Small numbers and two-step word problems are now mostly right
@@ -128,8 +128,9 @@ What this says, without rounding up:
 
 ### Correction to the expectations table above
 
-"likely high" for 2-digit add / subtract and times tables was too optimistic after 6,500 steps: 60-78 % and
-48 % (<=12). The prediction for 4-digit addition (near 0) was right.
+"likely high" for 2-digit add / subtract and times tables was too optimistic: after 6,500 steps
+2-digit add / subtract were 45 / 35 % and times <=12 48 %; after 9,500 steps 60-78 %.
+The prediction for 4-digit addition (near 0) was right.
 
 ### Stage 3: loss on the answer only (2026-11-02, 5,000 steps from stage 2)
 
@@ -140,6 +141,7 @@ operands. 80 % synthetic rows, 20 % replay, fresh seed. Everything else as stage
 | | base | night | stage 2 | **stage 3** |
 |---|---|---|---|---|
 | 53 tasks, substring | 18 | 30 | 30 | **36** |
+| 53 tasks, word-boundary | 17 | 30 | 30 | **36** |
 | 53 tasks, FIRST | 15 | 28 | 27 | **34** |
 | held-out arithmetic (400) | 9 (2 %) | 123 (31 %) | 181 (45 %) | **252 (63 %)** |
 | loss on digit-free text | 2.234 | 2.265 | 2.275 | 2.283 |
@@ -190,8 +192,8 @@ sequences back without losing arithmetic.
 | loss on digit-free text | 2.283 | **2.276** |
 | loss on the digit-split replay split | 2.127 | **2.120** |
 
-* The two checkpoints are **the same model within the noise** of a 53-item test (the diff is one lost task,
-  `7 + 8 + 5`, and one won, the Fibonacci row). Stage 4 is marginally healthier as a language model (less
+* The two checkpoints are **the same model within the noise** of a 53-item test (the diff is two lost tasks,
+  `7 + 8 + 5` and the water-symbol fact, and one won, the Fibonacci row). Stage 4 is marginally healthier as a language model (less
   forgetting); stage 3 is one task ahead on the eval. For a "best score" claim use stage 3, for a general
   model use stage 4. Neither is a step change over the other.
 * **The four commonsense items did not come back** (`Fire is`, `Ice is`, `A bird can`, `library`) although the
@@ -199,10 +201,10 @@ sequences back without losing arithmetic.
   `Fire -> hot`; with so little context the web-text prior still wins the first token. That is a property of
   the base model that format training does not move.
 * **What is left is mostly not a training problem.** The 20 tasks still wrong are: 6 arithmetic items at the
-  edge of what the model computes, 7 facts / commonsense items the model either does not know or outweighs with
-  its prior (Paris, Jupiter, Au, Mercury, oxygen, "12 months", `Fire is`, `Ice is`, `A bird can`, `library`), 3
-  sequences, and one plural slip (`lantern`). Without training on the test, the realistic ceiling of this model
-  on the 53 is somewhere in the high 30s; it is not 53/53.
+  edge of what the model computes, 7 facts the model does not know or outweighs with its prior (Paris,
+  Jupiter, Au, Mercury, oxygen, "12 months", the water symbol), 4 commonsense completions (`Fire is`,
+  `Ice is`, `A bird can`, `library`), 2 sequences and one plural slip (`lantern`). Without training on
+  the test, the realistic ceiling of this model on the 53 is somewhere in the high 30s; it is not 53/53.
 
 Recommendation: stop adding stages of the same kind. What would move the metric the owner cares about
 ("numbers and procedures like a brutal genius") is a different capability, not another stage: a "show your

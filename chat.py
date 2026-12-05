@@ -57,7 +57,7 @@ def generate_torch(model, tok, prompt, n=300, temp=0.8, top_k=40, top_p=0.0,
                    rep_penalty=1.0, ctx=512, prefill_chunk=1024, k=1, report=True):
     """k=1 is the ordinary single conversation (bit-exact generate_stateful).
     k>1 decodes k continuations of the same prompt in one batched step - same
-    state math, up to 30x the throughput. Always returns a list of k texts."""
+    state math, up to ~26x the throughput. Always returns a list of k texts."""
     import time
     t0 = time.time()
     try:

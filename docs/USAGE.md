@@ -13,8 +13,8 @@ The prompt is fed by `ProcLM.prefill` in parallel chunks of `--prefill_chunk`
 Same state math and (verified) the same text either way, so the only reason to
 set it to 0 is to reproduce the old numbers.
 
-`--dtype bf16` is ~1.4x faster per token and matches fp32 on every tracked v3.1 number
-(36/53, 34 FIRST), so the bf16 file is the release default. (On the v3 base bf16 flipped
+`--dtype bf16` is ~1.4x faster per token and matches fp32 on the 53-task scores (36/53,
+34 FIRST); held-out arithmetic flips one problem (253 vs 252). (On the v3 base bf16 flipped
 one greedy task, 17 instead of 18 - which is why every eval script still defaults to fp32.)
 `--dtype int8` is 1.3x for +0.15 VAL. For bulk generation use `--k N` (or
 `procai.sample.generate_batched`): k streams per step, exact.
@@ -26,10 +26,10 @@ devices are optimized differently, because they are bottlenecked differently.
 
 | | CPU i7-11800H | GPU 3070 Laptop |
 |---|---|---|
-| what limits it | **memory bandwidth** - 355 MiB of weights per token from RAM | **kernel launches** - ~5.3 ms/step no matter how big B is |
+| what limits it | **memory bandwidth** - 355 MiB of weights per token from RAM | **kernel launches** - ~5.5 ms/step no matter how big B is |
 | 1 stream | 60 tok/s (83 bf16) | ~180 tok/s |
 | batched | 1,500 tok/s (B=128) | **~12,000 tok/s** (B=128) |
-| long prefill | 2.5k tok/s | 22k fp32 / 45k bf16 |
+| long prefill | 2.5k tok/s | 21k fp32 / 43k bf16 |
 | dtype default | fp32 (bf16 flips a greedy task) | **bf16** (2x on prefill, a wash on decode) |
 | threads | 14 (leave 2 to the desktop) | 4 (nothing CPU-bound) |
 
@@ -49,7 +49,7 @@ identical on both (36/53 on v3.1) and runs 30 s -> 11 s on the GPU.
 ## Save, restore and fork a conversation
 
 The whole memory of a conversation is the model's streaming state: at most
-~1.35M numbers (5.5 MB in fp32, fewer for a prompt shorter than the 512 window),
+~1.35M numbers (~5.4 MB in fp32, fewer for a prompt shorter than the 512 window),
 independent of how long the conversation was. `procai.state` writes it to a file
 and reads it back; `repeat_state` branches one conversation into k.
 

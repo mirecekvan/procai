@@ -1,36 +1,38 @@
 # ProcAI
 
 A 93M-parameter language model with **no transformer core**, trained from scratch
-on one gaming laptop (RTX 3070 Laptop 8 GB, 80 W) in about 3.5 days, and built to
+on one gaming laptop (RTX 3070 Laptop 8 GB, 80 W) in about 4 days, and built to
 run on a CPU.
 
 Its mixer is a parallel gated linear recurrence plus two sliding-window attention
 layers, so generation costs the same per token at position 100 and position
-1,000,000, and the entire state of a conversation is ~5 MB.
+1,000,000, and the entire state of a conversation is ~5.4 MB.
 
 | | |
 |---|---|
 | parameters | 93.0M (16 blocks: 14 recurrent + 2 sliding-window attention, `d=640`, vocab 12k) |
-| training | 120,000 steps from scratch (1.97B tokens, ~21 tokens/parameter), then 14,500 continuation steps (0.24B tokens) on synthetic tasks + replay |
+| training | 120,000 steps from scratch (1.97B tokens, ~21 tokens/parameter), then 14,500 continuation steps (0.24B tokens, ~8 GPU-hours) on synthetic tasks + replay |
 | decode, CPU (i7-11800H) | ~60 tok/s one conversation, ~1,500 tok/s batched (B=128) |
 | decode, GPU (3070 Laptop) | ~180 tok/s one conversation, ~12,000 tok/s batched (B=128) |
-| prompt prefill | 1M tokens in ~45 s on the GPU, under 1 GiB of memory |
-| state per conversation | ~1.35M numbers (~5 MB), independent of length: save, restore and fork it (`docs/USAGE.md`) |
+| prompt prefill | 1M tokens in ~47 s on the GPU, under 1 GiB of memory |
+| state per conversation | ~1.35M numbers (~5.4 MB), independent of length: save, restore and fork it (`docs/USAGE.md`) |
 
-Speeds were measured on the v3 base; the architecture is unchanged in v3.1.
+CPU speeds and prefill were measured on the v3 base (architecture unchanged in v3.1); GPU decode was re-measured on the v3.1 release.
 
 ## Two checkpoints
 
 | | **v3** (base) | **v3.1** (continued) |
 |---|---|---|
 | 53 simple tasks, substring (`eval_reason.py`) | 18/53 | **36/53** |
+| same, word-boundary | 17/53 | **36/53** |
 | same, first thing written must be the answer | 15/53 | **34/53** |
 | held-out arithmetic (400 problems never trained on) | 9 (2 %) | **252 (63 %)** |
 | loss on text without digits | **2.234** | 2.283 (+5 % perplexity) |
 | numbers are tokenized | irregularly (`125` = `' 1','25'`) | one digit per token |
 
-v3.1 is v3 plus a short continuation on synthetic tasks with **loss on the answer only**, the numbers split
-into digits, and a replay of the original corpus. It needs the digit tokenizer, which the release file embeds.
+v3.1 is v3 plus a short continuation on synthetic tasks with the numbers split
+into digits and a replay of the original corpus, ending with 5,000 steps of **loss on the answer only**
+(+18 held-out points; 3-digit addition 11 -> 27 of 40). It needs the digit tokenizer, which the release file embeds.
 How it was found and what each stage did: [`docs/REASONING_PLAN.md`](docs/REASONING_PLAN.md).
 
 ## What this is, honestly
@@ -39,16 +41,18 @@ A research artifact, not an assistant. It writes fluent English and then gets th
 
 * **Format was the biggest problem, and it is fixed.** The base model knew most answers but kept writing web
   text instead of the answer (ranking the right answer first: 31/53; greedy: 17/53 word-boundary). Short answer-first training
-  moved it to 34/53.
+  moved it to 36/53 word-boundary (34/53 first-answer).
 * **It computes short numbers, not numbers.** Held-out 2-3 digit add / subtract are 68-88 %, but products above
   12x12 are 25 %, division 30 %, and **4-digit addition is 1 of 40**: it learned a procedure for the sizes it was
-  trained on, with no length generalisation. `27 + 35` gets answered `64`.
+  trained on, with no length generalisation. `27 + 35` gets answered `64` (greedy; sampling varies).
+  Its best trick is two-step word problems with small operands: 39/40.
 * **Facts it does not know stay wrong** (capital of France, largest planet, symbol of gold): that is the 93M
   parameters, and the 53 tasks are the test set, not training data.
-* Recall from the prompt works inside the 512-token attention window and collapses just outside it
-  (`docs/BENCHMARKS.md`).
+* Recall from the prompt is perfect inside ~250 tokens (10/10) and collapses just outside
+  the 512-token attention window (`docs/BENCHMARKS.md`).
 
-What it is good for: a small, fully reproducible, non-transformer baseline whose speed and memory behaviour are
+What it is good for: a small, largely reproducible, non-transformer baseline (corpus recipe and base
+training log excepted - see `docs/STATUS.md` Known gaps) whose speed and memory behaviour are
 measured end to end, plus a lab notebook that keeps the negative results (multi-token prediction, surprise
 filtering, four alternative optimizers, rejection-sampling and reasoning-mix fine-tuning).
 
@@ -76,7 +80,7 @@ python scripts/state_demo.py --ckpt release/procai_v3_1_bf16.pt --prompt "The hi
 
 `chat.py` uses the GPU when there is one (`--device cpu` for the CPU, which is what the model is designed for).
 The weights live in the [v3.1 release](https://github.com/mirecekvan/procai/releases/tag/v3.1), not in git:
-`procai_v3_1_fp32.pt` (373 MB) and `procai_v3_1_bf16.pt` (187 MB, same scores), loadable with
+`procai_v3_1_fp32.pt` (373 MB) and `procai_v3_1_bf16.pt` (187 MB, same 53-task scores; 253/400 held-out vs 252 on fp32), loadable with
 `weights_only=True`; hashes are in `SHA256SUMS.json`. `scripts/export_release.py` rebuilds them from a
 training checkpoint; retraining is described in `docs/TRAINING.md`.
 

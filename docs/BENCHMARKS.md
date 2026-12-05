@@ -5,7 +5,7 @@ All numbers measured on an i7-11800H (8C/16T) and an RTX 3070 Laptop 8 GB.
 ### Long context: no 8192 ceiling, parallel prefill (2026-09-28)
 
 Two things used to make anything past 8k tokens impossible, and both are fixed.
-`scripts/longctx_check.py` is the harness (`--sections 1,2,3,4,5,6`); it carries
+`scripts/longctx_check.py` is the harness (`--sections 1,2,3,4,5,6,7`); it carries
 a copy of the old table so it can still show the failure it replaced.
 
 1. **Decoding died at position 8192.** `ROPE_MAX = 8192` and
@@ -26,8 +26,8 @@ a copy of the old table so it can still show the failure it replaced.
    chunk and masks in absolute positions, and the state (conv samples, `h`,
    KV cache) is carried across chunk boundaries. Same numbers, GEMM speed.
 
-The state math itself is untouched, so the per-token state is still 1,346,560
-numbers, 97.3% of it the two 512-wide KV caches - see the tables below for
+The state math itself is untouched, so the per-conversation state is still 1,350,400
+numbers, 97.1% of it the two 512-wide KV caches - see the tables below for
 what that means in practice.
 
 | | before | after |
@@ -38,20 +38,20 @@ what that means in practice.
 | 12k-token prompt, 40 generated | 207.6 s | 5.8 s, **byte-identical text** |
 | VAL / 53-task | 2.111 / 18 of 53 | 2.111 / 18 of 53 (unchanged) |
 
-### Speed: generation was the bottleneck, now it is 30x faster
+### Speed: generation was the bottleneck, now it is ~26x faster
 
 **The single-token decode step reads 355 MiB of fp32 weights per token.** That
-is the whole story: 93M params x 4 B, from RAM, at 58 tok/s ~= 22 GB/s of
+is the whole story: 93M params x 4 B, from RAM, at 60 tok/s ~= 22 GB/s of
 effective bandwidth on this laptop. There is no arithmetic problem to solve -
 it is a memory-traffic problem, and the levers are (a) read fewer bytes,
 (b) read them once for many streams, (c) stop paying for 3,700 tiny ops.
 
 | lever | what it does | measured | cost |
 |---|---|---|---|
-| **batch the streams** | state is `[B,...]` at every layer, so B streams read the weights **once** per step | 58 -> **1,500 tok/s** at B=128 (**30x**) | none - exact, verified 16/16 identical to single-stream |
-| `bf16` weights | half the bytes, and it is the precision the model was trained in | 58 -> 83 tok/s at B=1 (**1.4x**) | VAL unchanged (2.107 vs 2.111) **but 17/53 instead of 18/53** on the greedy task set - one fact task flips, so every eval script keeps fp32 as the default (v3 base; on v3.1 bf16 matches fp32 at 36/53) |
+| **batch the streams** | state is `[B,...]` at every layer, so B streams read the weights **once** per step | 60 -> **1,500 tok/s** at B=128 (**~26x**) | none - exact, verified 16/16 identical to single-stream |
+| `bf16` weights | half the bytes, and it is the precision the model was trained in | 60 -> 83 tok/s at B=1 (**1.4x**) | VAL unchanged (2.107 vs 2.111) **but 17/53 instead of 18/53** on the greedy task set - one fact task flips, so every eval script keeps fp32 as the default (v3 base; on v3.1 bf16 matches fp32 at 36/53) |
 | fused `F.rms_norm` | 6 ops -> 1, 64 norms per token | ~2% | none - bit-identical (max diff 0.0) |
-| `int8` dynamic | quarter the bytes | 58 -> 77 tok/s (B=1), 483 (B=8) | **+0.15 VAL** (2.264), deprecated torch API |
+| `int8` dynamic | quarter the bytes | 60 -> 77 tok/s (B=1), 483 (B=8) | **+0.15 VAL** (2.264), deprecated torch API |
 
 | streams | CPU fp32 | CPU bf16 | GPU 3070 fp32 | 1M tokens (CPU B=128) |
 |---|---|---|---|---|
@@ -66,7 +66,8 @@ not compute bound), so batching there is nearly free: 66x over one GPU
 conversation. Note fp32 *beats* bf16 on the CPU from B=8 up: this CPU has no
 native bf16 FMA, so the cast costs more than the saved bandwidth once the
 weights are amortized. bf16 is a single-conversation tool, batching is the bulk
-tool.
+tool. On the GPU, bf16 decode re-measured on v3.1 is ~180 tok/s at B=1 (a wash
+vs fp32, as claimed above), batching faster (B=64 ~11k, B=128 ~23k).
 
 `generate_batched(model, tok, prompt, k=4, ...)` decodes k streams in one step
 (`src/procai/sample.py`); prompts of different lengths are bucketed internally
@@ -89,9 +90,9 @@ and fp16 (**6x slower**, no native fp16 FMA either).
 | 1M tokens **in** (prefill), GPU bf16 | 23.4 s | 0.65 Wh | **0.004 Kč** | $0.0001 |
 | 1M tokens **in** (prefill), CPU | ~7 min | 3.9 Wh | **0.02 Kč** | $0.0006 |
 | 1M tokens **out**, one conversation (B=1) | 4.6 h | 126 Wh | 0.7 Kč | $0.019 |
-| **1M tokens out, batched B=128** | **11 min** | 15 Wh | **0.08 Kč** | **$0.002** |
+| **1M tokens out, batched B=128** | **11 min** | 5.5 Wh | **0.03 Kč** | **$0.0008** |
 
-Bulk generation got **~9x cheaper per token** than the naive one-at-a-time loop.
+Bulk generation got **~23x cheaper per token** than the naive one-at-a-time loop.
 Context still costs under a cent per million tokens.
 
 ### How much context is actually usable
@@ -135,7 +136,7 @@ a *full* cache, B=1 on the i7:
 
 So 32k *is* affordable in speed terms (16 tok/s is still usable to talk), and
 2048 is almost free. But note what it does to the batching result above: 320
-MiB per stream is 41 GiB at B=128, so **a 32k window and the 1,500 tok/s
+MiB per stream is 40 GiB at B=128, so **a 32k window and the 1,500 tok/s
 throughput are in direct conflict** - the KV cache stops being a rounding error
 and starts being the whole budget.
 
@@ -158,9 +159,8 @@ on the 3070, v3 as it stands (window 512):
 
 | | prefill 1M tokens | peak VRAM | decode after it |
 |---|---|---|---|
-| window 512 (today) | **45 s** | 0.82 GiB | ~180 tok/s |
+| window 512 (today) | **47 s** | 0.51 GiB | ~180 tok/s |
 | window 32768 (hypothetical, untrained) | 2 min | 1.26 GiB | 50 tok/s |
-| window 32768 on the CPU instead | 2 min | 320 MiB/stream RAM | 16 tok/s |
 
 So the hardware is not the wall for a million tokens of context - the model is.
 What does not fit is *training* at that length: the unembedding alone is

@@ -3,7 +3,7 @@
 The whole "memory" of a ProcLM conversation is the list of per-block states that
 `prefill` / `forward_step` carry: a conv buffer, one recurrence vector per PGLR
 block, a 512-entry KV cache per attention block. On v3/v3.1 (same arch) that is ~1.35M numbers
-(~5 MB in fp32) however long the prompt was, so a conversation can be written
+(~5.4 MB in fp32) however long the prompt was, so a conversation can be written
 to a file, restored later (even on another machine), or copied k times to branch
 into k continuations - without re-reading a single prompt token.
 

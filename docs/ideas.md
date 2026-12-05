@@ -103,15 +103,15 @@ Three things are true at once and they define the next move:
    streams per step now (exact, ~4x on the 3070: ~54 min -> ~13 min for
    400x4x150), so a "raise k to 16" probe is cheap on wall clock. The open
    question is still the 3.5% yield. (Still open - v3.1 never ran RFT.)
-11. **The corpus is the unspent lever (QUEUED NEXT)** - the reasoning mix
+11. **The corpus is the unspent lever (PILOTED 2026-11-02, NEGATIVE)** - the reasoning mix
    `data/reasoning_bpe_v3_12000` (731M train / 15.0M val tokens over 1.59M
    docs, frozen split 2026-09-21, of which 7,459 are GSM8K solutions) is
    tokenized, committed and never trained on. Weakness: the v3 curve is still
    descending at 120k steps, so more *good* tokens beat more clever steps -
    and every step-densification idea is already parked. Metric: VAL on the
    v3full frozen split after N tokens of reasoning-mix training, judged
-   against the v3 curve at the same token count. Status: queued, 10 minutes
-   of work to start. Care: reasoning VAL is a different split, never mix the
+   against the v3 curve at the same token count. Status: piloted 2026-11-02, negative -
+   verdict below. Care: reasoning VAL is a different split, never mix the
    two numbers.
 
    **RESULT 2026-11-02 (pilot, 2000 steps from v3 step 120000, half LR, no final anneal, control
@@ -198,8 +198,8 @@ architecturally honest answer; (b) window 512 -> 2048 (KV becomes 20 MiB/stream,
 decode -9%, fresh lineage + full retrain; buys distance, not reliability);
 (c) a few global summary slots the recurrence writes and attention reads (real
 long-term memory, new arch); (d) more params/corpus, which is what the floor is
-actually asking for. Status: infrastructure ready, bet NOT placed - the corpus
-(#11) still outranks it, and (2) says a memory trick is treating the wrong
+actually asking for. Status then: infrastructure ready, bet NOT placed - the corpus
+(#11) outranked it, and (2) says a memory trick is treating the wrong
 symptom. (Update 2026-12-05: #11 has since piloted negative, so this ranking
 no longer holds - but nothing has taken its place yet.)
 
@@ -207,11 +207,10 @@ no longer holds - but nothing has taken its place yet.)
 
 Measured, so this is a decision and not a guess (`docs/BENCHMARKS.md`, "What a bigger
 window would cost"): raising the window on the *trained* checkpoint from 512 to
-32768 keeps 3/3 recall at 250 tokens back and turns it into **0/3** at the same
-distance. Untrained long-range attention is worse than none, because the needle
+32768 turns 3/3 recall at 250 tokens back into **0/3** at the same distance. Untrained long-range attention is worse than none, because the needle
 drowns in 32k untrained logits. Cost of the window itself, once trained:
 16 tok/s at 32k (-73%), 320 MiB KV per stream, which also kills the B=128
-batching win (41 GiB of KV).
+batching win (40 GiB of KV).
 
 The smallest experiment that answers it, reusing v3 instead of a new lineage:
 
@@ -219,7 +218,7 @@ The smallest experiment that answers it, reusing v3 instead of a new lineage:
    block 5 stays 512 so the cheap path survives), leave every weight alone;
 2. fine-tune ~2-3k steps on 8k-token sequences (the reasoning mix, #11, or just
    the v3 corpus sliced long) with a small LR;
-3. run `longctx_check.py` section 6 with `--sections 6` and a 32k context.
+3. run `longctx_check.py` section 6 with `--sections 6` (edit the `lengths=` default for a 32k context).
 
 Decision rule set in advance: if recall at 4000 tokens back goes from 0/3 to
 3/3, the reach is a training problem and long context is buyable - go to 32k.
@@ -234,8 +233,8 @@ This one did not come from the list above - it came from the diagnosis in
 `docs/REASONING_PLAN.md` (the base knew the answers but wrote web text instead:
 ranked-first 31/53, greedy 17/53; plus irregular number tokens and zero arithmetic).
 Fix, in stages from v3 step 120000: digit-split tokenizer, 2.4M synthetic task
-examples with the 53 tasks held out, loss on the answer only, replay of the
-original corpus. Result: 53 tasks 18 -> **36** (FIRST 15 -> 34), held-out
+examples with the 53 tasks held out and replay of the original corpus, with loss
+on the answer only for the final 5,000 steps (stage 3). Result: 53 tasks 18 -> **36** (FIRST 15 -> 34), held-out
 arithmetic 9 -> **252/400**, digit-free loss +5 % perplexity. A fourth balanced
 stage gained nothing (35/33, within noise) - stopped there. This is the v3.1
 release. Lesson for the list above: the lever was never more clever steps (#8)
