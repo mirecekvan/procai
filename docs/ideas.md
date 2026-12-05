@@ -240,3 +240,16 @@ stage gained nothing (35/33, within noise) - stopped there. This is the v3.1
 release. Lesson for the list above: the lever was never more clever steps (#8)
 or more web-shaped tokens (#11) - it was the training *signal* (mask the
 question, grade the answer) plus aligned number tokens.
+
+## 17. LoopCore-2: looped core on the frozen backbone (PILOTED 2026-12-05, NEGATIVE)
+
+Port of looped transformers to ProcAI: prelude 0-3 frozen, core 4-11 run T=2 with
+shared weights, coda 12-15 frozen, ~2.5k new params (loop embeds + shared scalar
+gate, init open). 600-step pilot + 600-step T=1 control from stage3, identical data.
+Result: gate g1 decayed 0.41 -> 0.09 monotonically (the model learned to ignore
+pass 2), VAL identical to control (2.131 vs 2.130), losses identical. No norm
+blow-up, no forgetting (+0.005 digit-free) - just no signal. Verdict: junction-only
+looping adds nothing at 93M; the loop needs asymmetry to be worth anything (see
+the T-Ladder / Cross-Pass Forcing sketches, which give pass 2 what pass 1 cannot
+compute). Code kept (`forward_loop`, `freeze_for_loop`, `scripts/loop_smoke.py`)
+as the scaffold for those.
