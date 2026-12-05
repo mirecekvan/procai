@@ -238,6 +238,8 @@ class OpenCodeTeacher(Teacher):  # frontier API teacher; needs OPENCODE_API_KEY 
         self.session = os.environ.get("OPENCODE_SESSION_ID", "")
 
     def sample(self, prompt, k, n, temp):
+        import time
+        import urllib.error
         import urllib.request
         out = []
         for _ in range(k):
@@ -246,19 +248,28 @@ class OpenCodeTeacher(Teacher):  # frontier API teacher; needs OPENCODE_API_KEY 
                     "max_tokens": n, "temperature": temp}
             if self.effort:  # None = server default; "max" spends ~600 reasoning tokens (overkill here)
                 body["reasoning_effort"] = self.effort
-            req = urllib.request.Request(
-                self.base + "/chat/completions", data=json.dumps(body).encode(),
-                headers={"Content-Type": "application/json",
-                         "Authorization": "Bearer " + self.key,
-                         "x-opencode-session": self.session,
-                         # Cloudflare 1010 blocks bare-urllib clients: look like a browser
-                         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"})
-            try:
-                with urllib.request.urlopen(req, timeout=600) as r:
-                    d = json.loads(r.read())
-                out.append(d["choices"][0]["message"]["content"] or "")
-            except Exception as e:
-                raise RuntimeError(f"opencode API {self.model} failed: {str(e)[:200]}")
+            for attempt in range(6):
+                req = urllib.request.Request(
+                    self.base + "/chat/completions", data=json.dumps(body).encode(),
+                    headers={"Content-Type": "application/json",
+                             "Authorization": "Bearer " + self.key,
+                             "x-opencode-session": self.session,
+                             # Cloudflare 1010 blocks bare-urllib clients: look like a browser
+                             "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"})
+                try:
+                    with urllib.request.urlopen(req, timeout=600) as r:
+                        d = json.loads(r.read())
+                    out.append(d["choices"][0]["message"]["content"] or "")
+                    break
+                except urllib.error.HTTPError as e:
+                    if e.code == 429 and attempt < 5:
+                        time.sleep(10 * (2 ** attempt))  # 10s, 20s, 40s, ...
+                        continue
+                    raise RuntimeError(f"opencode API {self.model} failed: HTTP {e.code}")
+                except Exception as e:
+                    raise RuntimeError(f"opencode API {self.model} failed: {str(e)[:200]}")
+        if len(out) != k:
+            raise RuntimeError(f"opencode API {self.model}: got {len(out)}/{k} samples")
         return out
 
 
