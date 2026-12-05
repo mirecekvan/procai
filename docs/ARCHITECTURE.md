@@ -25,9 +25,9 @@ and the **mixer** is one of two things:
 
 Shape: vocab 12,000 (byte-level BPE), `d=640`, tied input/output embeddings.
 
-**Why this shape is cheap to run.** Per-token state is fixed-size: a conv buffer
-and one `d`-vector per PGLR block, plus a 512-entry KV cache in the two
-attention blocks. That is ~1.35M numbers (~5 MB in fp32) for the *whole*
+**Why this shape is cheap to run.** Per-conversation state is fixed-size: a conv buffer
+per block (16) and one `d`-vector per PGLR block (14), plus a 512-entry KV cache in the two
+attention blocks. That is ~1.35M numbers (~5.4 MB in fp32) for the *whole*
 conversation, however long it is, so memory and time per generated token do not
 grow with context. The three execution paths share the same math and are checked
 against each other (`scripts/longctx_check.py`):
@@ -47,7 +47,7 @@ arithmetic and facts, not the plumbing.
 | path | what |
 |---|---|
 | `src/procai/torch_model.py` | `ProcLM` (pure PGLR) and `ProcLMv2` (hybrid with sliding-window attention); parallel associative scan (with incoming `h0`); exact `O(1)` streaming via `forward_step` and exact parallel prefill via `prefill`/`forward_chunk`; v1 -> v2 surgery loader |
-| `src/procai/sample.py` | top-k / top-p / repetition penalty (single-row and batched); `generate` and `generate_stateful` (bit-identical, 2.5x faster on v3: 60 vs 21 tok/s) and `generate_batched` (k streams per step, up to 1,500 tok/s) |
+| `src/procai/sample.py` | top-k / top-p / repetition penalty (single-row and batched); `generate` and `generate_stateful` (bit-identical, 2.9x faster on v3: 60 vs 21 tok/s) and `generate_batched` (k streams per step, up to 1,500 tok/s) |
 | `src/procai/cachev.py` | frozen train/val split cache (doc-level sha1 split + manifest, so VAL stays comparable across resumes) |
 | `src/procai/data.py` | dataset collection (FineWeb-Edu, DCLM/Cosmopedia/Finemath mix, code-search-net, the-stack-v2 content via Software Heritage S3); stable sha1 dedup with restart-safe sidecar |
 | `src/procai/bpe.py` | byte-level BPE tokenizer |

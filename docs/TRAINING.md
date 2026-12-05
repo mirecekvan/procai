@@ -37,6 +37,26 @@ Notes from the v3 run itself:
 * A fresh corpus/tokenizer means a fresh lineage: pick a new `--cache_prefix`,
   `--tok_path` and `--ckpt`, never `--resume` across a vocab change.
 
+## Continuation (v3 -> v3.1)
+
+Four stages from `procai_v3.pt` (step 120000), all with `--d 640 --layers 16 --tie --hybrid
+--attn_at 5,11 --heads 8 --window 512 --seqlen 1024 --batch 16 --accum 2 --ce_chunks 4
+--ckpt_blocks --loss_ignore_first 16 --optim muon` and the digit tokenizer
+(`--tok_path checkpoints/bpe_v3_12000_digits.json`):
+
+| stage | script | steps | data | LR (muon / adam) |
+|---|---|---|---|---|
+| night | `scripts/overnight.sh` | 120000 -> 126500 | 70% replay + 30% synth_v1 | 0.01 / 3e-4 |
+| 2 | `scripts/stage2.sh` | 126500 -> 129500 | 40% replay + 60% synth_v2 (arith) | 0.008 / 2.5e-4 |
+| 3 | `scripts/stage3.sh` | 129500 -> 134500 | 20% replay + 80% synth_v3, answer-only | 0.006 / 2e-4 |
+| 4 | `scripts/stage4.sh` | 134500 -> 138000 | 30% replay + 70% synth_v4 (mixed), answer-only | 0.004 / 1.5e-4 |
+
+Each stage resumes the previous checkpoint (`--resume`, `--sched_from <prev-step>`, short
+`--rewarm`); build the `.npy` inputs with the `build_*.py` calls at the top of each script.
+Stage 4 gained nothing over stage 3 (35/33 vs 36/34, within noise), so the release is stage 3
+(`release/procai_v3_1_*.pt`, step 134500). Numbers per stage: `docs/REASONING_PLAN.md`,
+`logs/results_*.txt`.
+
 ## Evaluate
 
 ```bash
@@ -78,7 +98,7 @@ python scripts/longctx_check.py          # prefill == step == forward, 1M-token 
 ## Post-train (RFT)
 
 ```bash
-# generation only, one shard of N (defaults: --ckpt checkpoints/procai_v3_best.pt, cuda)
+# generation only, one shard of N (defaults: --ckpt checkpoints/procai_v3.pt, auto device)
 .venv/bin/python rft.py --problems 400 --k 4 --shard 0 --nshards 4 --traces_out data/rft_traces.jsonl
 # then train on the collected traces (repeat the generation for shards 1..3 first,
 # rft.py appends every shard to the same jsonl)

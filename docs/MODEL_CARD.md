@@ -1,7 +1,8 @@
 # Model card: ProcAI v3.1 (93M)
 
-> Weights: Apache-2.0. Code: MIT (see `LICENSE`). Every number is measured in this repository; the commands
-> are in the README.
+> Weights: Apache-2.0. Code: MIT (see `LICENSE`). Every number below is measured in this repository;
+> reproduce the 53-task and arithmetic numbers with the commands in the README (the rest need the author's
+> local checkpoints - commands in `docs/TRAINING.md`).
 
 ## Summary
 
@@ -17,7 +18,7 @@ Files ([GitHub release](https://github.com/mirecekvan/procai/releases/tag/v3.1),
 | file | size | note |
 |---|---|---|
 | `procai_v3_1_fp32.pt` | 373 MB | exact weights |
-| `procai_v3_1_bf16.pt` | 187 MB | half the bytes; same scores as fp32 on every test below (36/53, 34/53 first-answer, 253/400 held-out vs 252) |
+| `procai_v3_1_bf16.pt` | 187 MB | half the bytes; same as fp32 except held-out arithmetic (253/400 vs 252) |
 
 Both contain `sd`, `cfg`, `step` and the tokenizer JSON; they load with `torch.load(weights_only=True)`. Numbers are
 tokenized **one digit per token** (the v3 base used irregular merges: `125` = `' 1','25'`), so v3.1 must be used
@@ -42,18 +43,19 @@ generalisation: `27 + 35` is answered `64`.
 The 53 tasks are the test set. The **synthetic** training data contains none of them (the generator drops any example
 that contains a test prompt or prompt+answer), and ~10 % of every arithmetic space is held out of training. The web
 corpus of the base run was not filtered against them: sentences such as "the capital of France is Paris" occur in it
-naturally. What still fails: facts the model does not know (capital of France,
-largest planet, symbol of gold, planet nearest the Sun), four short commonsense completions (`Fire is`, `Ice is`,
-`A bird can`, `A place where books are kept is a`), three sequences and five arithmetic items. Without training on
+naturally. What still fails: facts the model does not know (capital of France, largest planet,
+symbol of gold, planet nearest the Sun, oxygen, "12 months"), four short commonsense completions
+(`Fire is`, `Ice is`, `A bird can`, `A place where books are kept is a`), three sequences, five
+arithmetic items and one plural slip (lantern/lanterns). Without training on
 the test the ceiling of this model on the 53 is in the high 30s; it is not 53/53.
 
 It writes fluent, confidently wrong English. Do not use it where correctness matters.
 
 ## Why it might still be interesting
 
-* Generation state does not grow with context: **~1.35M numbers (5.5 MB)** for a full conversation, saved, restored
+* Generation state does not grow with context: **~1.35M numbers (~5.4 MB)** for a full conversation, saved, restored
   and forked with `procai.state` (`scripts/state_demo.py`).
-* A 1,048,576-token prompt is prefilled in ~45 s on the laptop GPU, under 1 GiB (measured on v3; same architecture).
+* A 1,048,576-token prompt is prefilled in ~47 s on the laptop GPU, under 1 GiB (measured on v3; same architecture).
 * ~60 tok/s on one CPU conversation, ~1,500 tok/s batched (i7-11800H).
 * The lab notebook: what did not work (multi-token prediction, surprise filtering, four optimizers, rejection-sampling
   and reasoning-mix fine-tuning) and the diagnosis of why the base failed the simple tasks:
@@ -63,10 +65,10 @@ It writes fluent, confidently wrong English. Do not use it where correctness mat
 
 | | |
 |---|---|
-| base data | `mix_v2`: 1,911,923 documents, 9.4 GB of text; 81 % hash-sampled to 2.03B training tokens, 42M held out |
+| base data | `mix_v2`: 1,911,923 documents, 9.6 GB of text; 81 % hash-sampled to 2.03B training tokens, 42M held out |
 | base run | 120,000 x 16,384 = 1.97B tokens (~0.97 epoch), Muon + AdamW, WSD schedule, bf16 mixed precision, ~70 h of step time on an 80 W RTX 3070 Laptop |
-| continuation | 14,500 steps: synthetic tasks (arithmetic, order of operations, word problems, sequences, short facts, recall; `scripts/make_synth.py`) with loss on the answer only, plus a ~110M-token digit-split replay sample of `mix_v2` |
-| code | `train_torch.py`; commands in `docs/TRAINING.md` and `scripts/overnight.sh`, `stage2.sh`, `stage3.sh` |
+| continuation | 14,500 steps: synthetic tasks (arithmetic, order of operations, word problems, sequences, short facts, recall; `scripts/make_synth.py`) with a ~127M-token digit-split replay sample of `mix_v2`, ending with 5,000 answer-only steps |
+| code | `train_torch.py`; continuation commands in `scripts/overnight.sh`, `scripts/stage2.sh`, `scripts/stage3.sh` (base-train + eval commands in `docs/TRAINING.md`) |
 
 Source families of `mix_v2`, from the collector logs: FineWeb-Edu, DCLM-baseline, Cosmopedia (several subsets),
 FineMath, CodeSearchNet. **The exact concatenation that produced `mix_v2.jsonl` was never recorded**
