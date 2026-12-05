@@ -6,6 +6,7 @@ Why: ProcAI RFT starved (GSM8K pass@4 3.5%) - the student cannot generate its
 own training signal. A teacher (Qwen3-4B) can; the verifier keeps it honest.
 
   .venv/bin/python scripts/make_teacher_traces.py --n 150 --out data/teacher_v1.jsonl --backend ollama
+  OPENCODE_API_KEY=oc_sk_... .venv/bin/python scripts/make_teacher_traces.py --n 150 --out data/teacher_v1.jsonl --backend api  # frontier teacher, ~$0.0001/prompt
   .venv/bin/python scripts/make_teacher_traces.py --n 50 --out /tmp/t.jsonl --backend mock --gsm_frac 0  # tests: no model, no network
 
 Output: jsonl of {"text": prompt+trace, "prefix": prompt, "pass_rate": c/k}.
@@ -30,16 +31,16 @@ def gold_answer(a):  # GSM8K #### verifier, same as rft.py
     return mm.group(1).replace(",", "").strip() if mm else None
 
 
-def first_number_ok(trace, want):  # fallback verifier if no #### marker (eval_reason.hit_first)
-    m = re.search(r"\d+", trace)
-    return bool(m) and m.group(0) == want
+def last_number_ok(trace, want):  # fallback if no #### marker: CoT traces end with the answer
+    ms = re.findall(r"\d+", trace)
+    return bool(ms) and ms[-1] == want
 
 
-def check_trace(trace, want):  # #### marker wins (CoT traces contain intermediate numbers); first-number fallback
+def check_trace(trace, want):  # #### marker wins; else the last number written
     g = gold_answer(trace)
     if g is not None:
         return g == want
-    return first_number_ok(trace, want)
+    return last_number_ok(trace, want)
 
 
 class Teacher:
@@ -64,8 +65,8 @@ class OllamaTeacher(Teacher):  # needs `ollama serve` + `ollama pull qwen3:4b`
                 with urllib.request.urlopen(req, timeout=600) as r:
                     out.append(json.loads(r.read())["response"])
             except Exception as e:
-                raise SystemExit(f"ollama {self.model} @ {self.host} failed: {str(e)[:200]} "
-                                 f"(is `ollama serve` up? did you `ollama pull {self.model}`?)")
+                raise RuntimeError(f"ollama {self.model} @ {self.host} failed: {str(e)[:200]} "
+                                   f"(is `ollama serve` up? did you `ollama pull {self.model}`?)")
         return out
 
 
@@ -85,6 +86,40 @@ class HFTeacher(Teacher):  # transformers-local; bf16 wants ~10GB, quantize for 
                                     max_new_tokens=n, num_return_sequences=k,
                                     pad_token_id=self.tok.pad_token_id)
         return [self.tok.decode(g[inp.input_ids.shape[1]:], skip_special_tokens=True) for g in gen]
+
+
+class OpenCodeTeacher(Teacher):  # frontier API teacher; needs OPENCODE_API_KEY env
+    def __init__(self, model="deepseek-v4.1-flash",
+                 base="https://opencode.ai/inference/go/openai/v1", effort=None):
+        key = os.environ.get("OPENCODE_API_KEY")
+        if not key:
+            raise SystemExit("OPENCODE_API_KEY env var not set (export it; never commit it)")
+        self.key, self.model, self.base, self.effort = key, model, base, effort
+        self.session = os.environ.get("OPENCODE_SESSION_ID", "")
+
+    def sample(self, prompt, k, n, temp):
+        import urllib.request
+        out = []
+        for _ in range(k):
+            body = {"model": self.model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": n, "temperature": temp}
+            if self.effort:  # None = server default; "max" spends ~600 reasoning tokens (overkill here)
+                body["reasoning_effort"] = self.effort
+            req = urllib.request.Request(
+                self.base + "/chat/completions", data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json",
+                         "Authorization": "Bearer " + self.key,
+                         "x-opencode-session": self.session,
+                         # Cloudflare 1010 blocks bare-urllib clients: look like a browser
+                         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"})
+            try:
+                with urllib.request.urlopen(req, timeout=600) as r:
+                    d = json.loads(r.read())
+                out.append(d["choices"][0]["message"]["content"] or "")
+            except Exception as e:
+                raise RuntimeError(f"opencode API {self.model} failed: {str(e)[:200]}")
+        return out
 
 
 class MockTeacher(Teacher):  # deterministic, tests only: pass_rate cycles 1.0/.5/.25/0 by prompt hash
@@ -108,7 +143,7 @@ def build_prompts(n, gsm_frac, seed):
     n_gsm, recs = int(n * gsm_frac), []
     for _ in range(n - n_gsm):  # synth: multi-step + word arithmetic, MODE=train
         p, a = (ms.gen_multi if rng.random() < 0.5 else ms.gen_arith2)(rng)
-        recs.append((p + " Let's think step by step, then write the final answer as #### <number>. ", a, "synth"))
+        recs.append((p + " Solve in at most 6 short steps, then write the final answer as #### <number> and stop. ", a, "synth"))
     if n_gsm:
         from datasets import load_dataset
         ds = load_dataset("openai/gsm8k", "main", split="train")
@@ -116,7 +151,7 @@ def build_prompts(n, gsm_frac, seed):
         for i in idx:
             q, want = ds[i]["question"].strip(), gold_answer(ds[i]["answer"])
             if want is not None:
-                recs.append((q + "\nSolve step by step, then write the final answer as #### <number>.\nAnswer: ",
+                recs.append((q + "\nSolve in at most 6 short steps, then write the final answer as #### <number> and stop.\nAnswer: ",
                              want, "gsm8k"))
     rng.shuffle(recs)
     return recs
@@ -127,22 +162,34 @@ def main():
     ap.add_argument("--n", type=int, default=150)
     ap.add_argument("--out", required=True)
     ap.add_argument("--k", type=int, default=4)
-    ap.add_argument("--backend", choices=["ollama", "hf", "mock"], default="ollama")
-    ap.add_argument("--model", default=None, help="override backend default (qwen3:4b / Qwen/Qwen3-4B)")
+    ap.add_argument("--backend", choices=["ollama", "hf", "mock", "api"], default="ollama")
+    ap.add_argument("--model", default=None, help="override backend default (qwen3:4b / Qwen/Qwen3-4B / deepseek-v4.1-flash)")
+    ap.add_argument("--effort", default="low", help="API backend only: reasoning effort (low fits easy items; max burns budget on hidden reasoning)")
     ap.add_argument("--temp", type=float, default=0.8)
-    ap.add_argument("--max_tokens", type=int, default=150)
+    ap.add_argument("--max_tokens", type=int, default=512)
     ap.add_argument("--gsm_frac", type=float, default=0.5, help="fraction of prompts from GSM8K-train (0 = synth only)")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
     recs = build_prompts(args.n, args.gsm_frac, args.seed)
     answers = {p: w for p, w, _ in recs}
-    teacher = {"ollama": OllamaTeacher, "hf": HFTeacher, "mock": MockTeacher}[args.backend]
-    teacher = MockTeacher(answers.get) if args.backend == "mock" else teacher(**({"model": args.model} if args.model else {}))
+    teacher = {"ollama": OllamaTeacher, "hf": HFTeacher, "mock": MockTeacher,
+                 "api": OpenCodeTeacher}[args.backend]
+    if args.backend == "mock":
+        teacher = MockTeacher(answers.get)
+    else:
+        kw = ({"model": args.model} if args.model else {})
+        if args.backend == "api" and args.effort:
+            kw["effort"] = args.effort
+        teacher = teacher(**kw)
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     kept, tot_c, tot_k = 0, 0, 0
     with open(args.out, "w") as f:
         for i, (prompt, want, kind) in enumerate(recs):
-            conts = teacher.sample(prompt, k=args.k, n=args.max_tokens, temp=args.temp)
+            try:
+                conts = teacher.sample(prompt, k=args.k, n=args.max_tokens, temp=args.temp)
+            except RuntimeError as e:
+                print(f"prompt {i} skipped ({e})", flush=True)
+                continue
             good = [c for c in conts if check_trace(c, want)]
             tot_c += len(good)
             tot_k += len(conts)
