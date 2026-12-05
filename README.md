@@ -63,6 +63,9 @@ curl -sO https://github.com/mirecekvan/procai/releases/download/v3.1/procai_v3_1
 cd ..
 ```
 
+(Alternative: `hf download MirecekVan/procai-v3-1 --local-dir release` pulls the same files
+from [Hugging Face](https://huggingface.co/MirecekVan/procai-v3-1).)
+
 Then generate (the release file embeds the digit tokenizer, so no `--tok_path` anywhere):
 
 ```bash
