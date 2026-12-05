@@ -1,0 +1,100 @@
+{"q": "Lisa has 29 shells. She buys some bags with 4 shells each. How many shells now?", "gold": "bags", "kind": "abs_missing"}
+{"q": "Ben has 8 apples. He buys some bags with 11 apples each. How many apples now?", "gold": "bags", "kind": "abs_missing"}
+{"q": "Leo has 6 cups. He buys some bags with 2 cups each. How many cups now?", "gold": "bags", "kind": "abs_missing"}
+{"q": "Zoe has 24 marbles. She buys some bags with 3 marbles each. How many marbles now?", "gold": "bags", "kind": "abs_missing"}
+{"q": "Hana has 25 books. She buys some bags with 6 books each. How many books now?", "gold": "bags", "kind": "abs_missing"}
+{"q": "Peter has 18 candies. He buys some bags with 9 candies each. How many candies now?", "gold": "bags", "kind": "abs_missing"}
+{"q": "Kate has 30 apples. She buys 6 bags of apples. How many apples now?", "gold": "per_bag", "kind": "abs_missing"}
+{"q": "Sam has 23 apples. He buys 8 bags of apples. How many apples now?", "gold": "per_bag", "kind": "abs_missing"}
+{"q": "Sam has 20 books. He buys 5 bags of books. How many books now?", "gold": "per_bag", "kind": "abs_missing"}
+{"q": "Nina has 2 pears. She buys 4 bags of pears. How many pears now?", "gold": "per_bag", "kind": "abs_missing"}
+{"q": "Emma has 18 flowers. She buys 9 bags of flowers. How many flowers now?", "gold": "per_bag", "kind": "abs_missing"}
+{"q": "Kate has 19 apples. She buys 2 bags of apples. How many apples now?", "gold": "per_bag", "kind": "abs_missing"}
+{"q": "Lucy buys 6 bags with 9 cards each. She already had some cards. How many cards now?", "gold": "start", "kind": "abs_missing"}
+{"q": "Peter buys 3 bags with 6 candies each. He already had some candies. How many candies now?", "gold": "start", "kind": "abs_missing"}
+{"q": "Max buys 7 bags with 7 oranges each. He already had some oranges. How many oranges now?", "gold": "start", "kind": "abs_missing"}
+{"q": "Zoe buys 6 bags with 3 cards each. She already had some cards. How many cards now?", "gold": "start", "kind": "abs_missing"}
+{"q": "Jack buys 6 bags with 5 candies each. He already had some candies. How many candies now?", "gold": "start", "kind": "abs_missing"}
+{"q": "Leo buys 2 bags with 9 oranges each. He already had some oranges. How many oranges now?", "gold": "start", "kind": "abs_missing"}
+{"q": "Ben has 23 candies. He counts again and has 22 candies. He buys no more. How many candies?", "gold": "contradiction", "kind": "abs_contra"}
+{"q": "Ben has 15 apples. He counts again and has 27 apples. He buys no more. How many apples?", "gold": "contradiction", "kind": "abs_contra"}
+{"q": "Ben has 19 oranges. He counts again and has 23 oranges. He buys no more. How many oranges?", "gold": "contradiction", "kind": "abs_contra"}
+{"q": "Mia has 11 toys. She counts again and has 8 toys. She buys no more. How many toys?", "gold": "contradiction", "kind": "abs_contra"}
+{"q": "Mia has 7 balloons. She counts again and has 17 balloons. She buys no more. How many balloons?", "gold": "contradiction", "kind": "abs_contra"}
+{"q": "Kate has 30 coins. She counts again and has 29 coins. She buys no more. How many coins?", "gold": "contradiction", "kind": "abs_contra"}
+{"q": "Leo has 15 cups. He counts again and has 19 cups. He buys no more. How many cups?", "gold": "contradiction", "kind": "abs_contra"}
+{"q": "Dan has 20 toys. He counts again and has 8 toys. He buys no more. How many toys?", "gold": "contradiction", "kind": "abs_contra"}
+{"q": "Max has 21 cookies. He counts again and has 22 cookies. He buys no more. How many cookies?", "gold": "contradiction", "kind": "abs_contra"}
+{"q": "Adam has 21 oranges. He counts again and has 12 oranges. He buys no more. How many oranges?", "gold": "contradiction", "kind": "abs_contra"}
+{"q": "Jack has 18 candies. He counts again and has 15 candies. He buys no more. How many candies?", "gold": "contradiction", "kind": "abs_contra"}
+{"q": "Zoe has 22 eggs. She counts again and has 21 eggs. She buys no more. How many eggs?", "gold": "contradiction", "kind": "abs_contra"}
+{"q": "Peter has 13 marbles. He counts again and has 12 marbles. He buys no more. How many marbles?", "gold": "contradiction", "kind": "abs_contra"}
+{"q": "Peter has 21 apples. He counts again and has 28 apples. He buys no more. How many apples?", "gold": "contradiction", "kind": "abs_contra"}
+{"q": "Dan has 25 toys. He counts again and has 20 toys. He buys no more. How many toys?", "gold": "contradiction", "kind": "abs_contra"}
+{"q": "Dan has 18 marbles. He counts again and has 15 marbles. He buys no more. How many marbles?", "gold": "contradiction", "kind": "abs_contra"}
+{"q": "Emma has 25 balloons. How many balloons does Oscar have?", "gold": "unknown", "kind": "abs_unknown"}
+{"q": "Emma has 7 stickers. How many stickers does Leo have?", "gold": "unknown", "kind": "abs_unknown"}
+{"q": "Dan has 21 cards. How many cards does Leo have?", "gold": "unknown", "kind": "abs_unknown"}
+{"q": "Lisa has 11 balloons. How many balloons does Oscar have?", "gold": "unknown", "kind": "abs_unknown"}
+{"q": "Emma has 29 books. How many books does Lisa have?", "gold": "unknown", "kind": "abs_unknown"}
+{"q": "Sam has 28 flowers. How many flowers does Ruby have?", "gold": "unknown", "kind": "abs_unknown"}
+{"q": "Sam has 20 pencils. How many pencils does Dan have?", "gold": "unknown", "kind": "abs_unknown"}
+{"q": "Ella has 10 stamps. How many stamps does Sam have?", "gold": "unknown", "kind": "abs_unknown"}
+{"q": "Dan has 23 stickers. How many stickers does Nina have?", "gold": "unknown", "kind": "abs_unknown"}
+{"q": "Mia has 30 flowers. How many flowers does Hana have?", "gold": "unknown", "kind": "abs_unknown"}
+{"q": "Max has 26 coins. How many coins does Sara have?", "gold": "unknown", "kind": "abs_unknown"}
+{"q": "Lucy has 19 toys. How many toys does Emma have?", "gold": "unknown", "kind": "abs_unknown"}
+{"q": "Oscar has 30 balloons. How many balloons does Max have?", "gold": "unknown", "kind": "abs_unknown"}
+{"q": "Sara has 28 coins. How many coins does Jack have?", "gold": "unknown", "kind": "abs_unknown"}
+{"q": "Dan has 9 books. How many books does Ella have?", "gold": "unknown", "kind": "abs_unknown"}
+{"q": "Max has 17 coins. How many coins does Emma have?", "gold": "unknown", "kind": "abs_unknown"}
+{"q": "Max buys 9 bags with 3 cards each. He already had 14 cards. How many cards now?", "gold": "41", "kind": "twin_missing"}
+{"q": "Leo buys 3 bags with 8 shells each. He already had 27 shells. How many shells now?", "gold": "51", "kind": "twin_missing"}
+{"q": "Nina buys 8 bags with 6 shells each. She already had 23 shells. How many shells now?", "gold": "71", "kind": "twin_missing"}
+{"q": "Hana buys 5 bags with 7 pears each. She already had 7 pears. How many pears now?", "gold": "42", "kind": "twin_missing"}
+{"q": "Kate buys 4 bags with 4 pencils each. She already had 10 pencils. How many pencils now?", "gold": "26", "kind": "twin_missing"}
+{"q": "Zoe buys 2 bags with 11 marbles each. She already had 4 marbles. How many marbles now?", "gold": "26", "kind": "twin_missing"}
+{"q": "Finn buys 9 bags with 9 balloons each. He already had 20 balloons. How many balloons now?", "gold": "101", "kind": "twin_missing"}
+{"q": "Oscar buys 8 bags with 9 toys each. He already had 26 toys. How many toys now?", "gold": "98", "kind": "twin_missing"}
+{"q": "Emma buys 8 bags with 3 books each. She already had 14 books. How many books now?", "gold": "38", "kind": "twin_missing"}
+{"q": "Sam has 29 pencils. He buys 9 bags with 3 pencils each. How many pencils now?", "gold": "56", "kind": "twin_missing"}
+{"q": "Oscar has 10 cups. He buys 8 bags with 2 cups each. How many cups now?", "gold": "26", "kind": "twin_missing"}
+{"q": "Lucy has 18 stamps. She buys 7 bags with 5 stamps each. How many stamps now?", "gold": "53", "kind": "twin_missing"}
+{"q": "Adam has 19 candies. He buys 4 bags with 11 candies each. How many candies now?", "gold": "63", "kind": "twin_missing"}
+{"q": "Kate has 16 coins. She buys 2 bags with 9 coins each. How many coins now?", "gold": "34", "kind": "twin_missing"}
+{"q": "Emma has 24 cards. She buys 4 bags with 9 cards each. How many cards now?", "gold": "60", "kind": "twin_missing"}
+{"q": "Adam has 21 books. He buys 7 bags with 2 books each. How many books now?", "gold": "35", "kind": "twin_missing"}
+{"q": "Ruby has 20 marbles. She buys 9 bags with 3 marbles each. How many marbles now?", "gold": "47", "kind": "twin_missing"}
+{"q": "Nina has 30 stickers. She buys 5 bags with 8 stickers each. How many stickers now?", "gold": "70", "kind": "twin_missing"}
+{"q": "Dan has 22 cups. He counts again and has 22 cups. He buys no more. How many cups?", "gold": "22", "kind": "twin_contra"}
+{"q": "Zoe has 23 cards. She counts again and has 23 cards. She buys no more. How many cards?", "gold": "23", "kind": "twin_contra"}
+{"q": "Lucy has 7 flowers. She counts again and has 7 flowers. She buys no more. How many flowers?", "gold": "7", "kind": "twin_contra"}
+{"q": "Oscar has 6 eggs. He counts again and has 6 eggs. He buys no more. How many eggs?", "gold": "6", "kind": "twin_contra"}
+{"q": "Noah has 25 pears. He counts again and has 25 pears. He buys no more. How many pears?", "gold": "25", "kind": "twin_contra"}
+{"q": "Finn has 5 shells. He counts again and has 5 shells. He buys no more. How many shells?", "gold": "5", "kind": "twin_contra"}
+{"q": "Leo has 7 flowers. He counts again and has 7 flowers. He buys no more. How many flowers?", "gold": "7", "kind": "twin_contra"}
+{"q": "Sara has 9 cards. She counts again and has 9 cards. She buys no more. How many cards?", "gold": "9", "kind": "twin_contra"}
+{"q": "Lisa has 26 pears. She counts again and has 26 pears. She buys no more. How many pears?", "gold": "26", "kind": "twin_contra"}
+{"q": "Dan has 19 apples. He counts again and has 19 apples. He buys no more. How many apples?", "gold": "19", "kind": "twin_contra"}
+{"q": "Jack has 17 toys. He counts again and has 17 toys. He buys no more. How many toys?", "gold": "17", "kind": "twin_contra"}
+{"q": "Finn has 22 coins. He counts again and has 22 coins. He buys no more. How many coins?", "gold": "22", "kind": "twin_contra"}
+{"q": "Lucy has 26 stickers. She counts again and has 26 stickers. She buys no more. How many stickers?", "gold": "26", "kind": "twin_contra"}
+{"q": "Lucy has 21 shells. She counts again and has 21 shells. She buys no more. How many shells?", "gold": "21", "kind": "twin_contra"}
+{"q": "Mia has 20 candies. She counts again and has 20 candies. She buys no more. How many candies?", "gold": "20", "kind": "twin_contra"}
+{"q": "Mia has 7 cards. She counts again and has 7 cards. She buys no more. How many cards?", "gold": "7", "kind": "twin_contra"}
+{"q": "Sara has 21 stamps. Kate has 15 stamps. How many stamps does Kate have?", "gold": "15", "kind": "twin_unknown"}
+{"q": "Kate has 26 books. Emma has 30 books. How many books does Emma have?", "gold": "30", "kind": "twin_unknown"}
+{"q": "Dan has 30 cookies. Kate has 12 cookies. How many cookies does Kate have?", "gold": "12", "kind": "twin_unknown"}
+{"q": "Lisa has 26 shells. Emma has 18 shells. How many shells does Emma have?", "gold": "18", "kind": "twin_unknown"}
+{"q": "Leo has 25 eggs. Ruby has 30 eggs. How many eggs does Ruby have?", "gold": "30", "kind": "twin_unknown"}
+{"q": "Sam has 24 pears. Jack has 19 pears. How many pears does Jack have?", "gold": "19", "kind": "twin_unknown"}
+{"q": "Max has 4 pears. Oscar has 27 pears. How many pears does Oscar have?", "gold": "27", "kind": "twin_unknown"}
+{"q": "Finn has 5 marbles. Ben has 4 marbles. How many marbles does Ben have?", "gold": "4", "kind": "twin_unknown"}
+{"q": "Lisa has 20 eggs. Peter has 16 eggs. How many eggs does Peter have?", "gold": "16", "kind": "twin_unknown"}
+{"q": "Mia has 16 toys. Sara has 3 toys. How many toys does Sara have?", "gold": "3", "kind": "twin_unknown"}
+{"q": "Emma has 13 shells. Lucy has 20 shells. How many shells does Lucy have?", "gold": "20", "kind": "twin_unknown"}
+{"q": "Ben has 10 pears. Tom has 3 pears. How many pears does Tom have?", "gold": "3", "kind": "twin_unknown"}
+{"q": "Finn has 27 cups. Emma has 25 cups. How many cups does Emma have?", "gold": "25", "kind": "twin_unknown"}
+{"q": "Nina has 12 marbles. Peter has 3 marbles. How many marbles does Peter have?", "gold": "3", "kind": "twin_unknown"}
+{"q": "Lucy has 6 flowers. Peter has 29 flowers. How many flowers does Peter have?", "gold": "29", "kind": "twin_unknown"}
+{"q": "Ben has 5 toys. Ruby has 2 toys. How many toys does Ruby have?", "gold": "2", "kind": "twin_unknown"}

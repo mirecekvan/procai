@@ -545,12 +545,35 @@ class MockTeacher(Teacher):  # deterministic, tests only: pass_rate cycles 1.0/.
         return out
 
 
+_ABS_SLOTS = {"bags", "per_bag", "start", "contradiction", "unknown"}
+
+
+def _v4_synth(rng):
+    """One v4 synth prompt: weighted v4mix slice + family kind + abstention wrap."""
+    prof = ms.PROFILES["v4mix"]
+    x = rng.random() * sum(w for _, w in prof)
+    for fn, w in prof:
+        x -= w
+        if x <= 0:
+            break
+    p, a = fn(rng)
+    kinds = {id(ms.gen_math3): "math3", id(ms.gen_entail): "entail",
+             id(ms.gen_explain_mc): "explain_mc", id(ms.gen_qa_abs): "qa_abs"}
+    kind = kinds.get(id(fn), "synth")  # arith2/multi keepers stay "synth" (numeric)
+    if kind == "qa_abs" and a in _ABS_SLOTS:
+        a = "CANNOT TELL: " + a
+    return p, a, kind
+
+
 def build_prompts(n, gsm_frac, seed, version="v2"):
     rng = random.Random(seed)
     n_gsm, recs = int(n * gsm_frac), []
     for _ in range(n - n_gsm):  # synth: multi-step + word arithmetic, MODE=train
-        p, a = (ms.gen_multi if rng.random() < 0.5 else ms.gen_arith2)(rng)
-        recs.append((p, a, "synth"))
+        if version == "v4":
+            recs.append(_v4_synth(rng))
+        else:
+            p, a = (ms.gen_multi if rng.random() < 0.5 else ms.gen_arith2)(rng)
+            recs.append((p, a, "synth"))
     if n_gsm:
         from datasets import load_dataset
         ds = load_dataset("openai/gsm8k", "main", split="train")
