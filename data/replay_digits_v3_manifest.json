@@ -1,5 +1,5 @@
 {
- "txt": "/home/mirecek/Projekty/AI/procai/data/mix_v2.jsonl",
+ "txt": "data/mix_v2.jsonl",
  "val_pct": 2,
  "boundary": "\n\n",
  "docs_train": 94421,

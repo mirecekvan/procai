@@ -1,5 +1,5 @@
 {
- "txt": "/home/mirecek/Projekty/AI/procai/data/reasoning.jsonl",
+ "txt": "data/reasoning.jsonl",
  "val_pct": 2,
  "boundary": "\n\n",
  "docs_train": 1559084,

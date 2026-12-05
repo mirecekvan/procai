@@ -1,5 +1,5 @@
 {
- "txt": "/home/mirecek/Projekty/AI/procai/data/mix_big.txt",
+ "txt": "data/mix_big.txt",
  "txt_chars": 1500006815,
  "val_pct": 2,
  "docs_train": 315884,
