@@ -13,7 +13,7 @@ layers, so generation costs the same per token at position 100 and position
 | parameters | 93.0M (16 blocks: 14 recurrent + 2 sliding-window attention, `d=640`, vocab 12k) |
 | training | 120,000 steps from scratch (1.97B tokens, ~21 tokens/parameter), then 14,500 continuation steps (0.24B tokens) on synthetic tasks + replay |
 | decode, CPU (i7-11800H) | ~60 tok/s one conversation, ~1,500 tok/s batched (B=128) |
-| decode, GPU (3070 Laptop) | ~190 tok/s one conversation, ~11,900 tok/s batched (B=64) |
+| decode, GPU (3070 Laptop) | ~180 tok/s one conversation, ~12,000 tok/s batched (B=128) |
 | prompt prefill | 1M tokens in ~45 s on the GPU, under 1 GiB of memory |
 | state per conversation | ~1.35M numbers (~5 MB), independent of length: save, restore and fork it (`docs/USAGE.md`) |
 

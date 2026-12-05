@@ -19,7 +19,7 @@ architecture and speeds are unchanged in v3.1.
 | **VAL loss** | **2.111 (ppl 8.26)** on the frozen val split - 3.928 at step 1k |
 | **53-task eval** | **18 / 53** (arith 1/8, arith2 0/6, fact 6/14, seq 7/10, common 1/7, recall 3/8) |
 | CPU speed | 60 tok/s one conversation (83 with `--dtype bf16`), **1,500 tok/s batched at B=128**; 21 tok/s re-feeding the growing context |
-| GPU speed | 188 tok/s one conversation, **11,900 tok/s batched at B=64** (`chat.py --device cuda --k N`) |
+| GPU speed | ~180 tok/s one conversation, **~12,000 tok/s batched at B=128** (`chat.py --device cuda --k N`) |
 | prompt prefill | 2.5k tok/s CPU, **22k tok/s fp32 / 45k tok/s bf16 on the 3070** (chunked parallel, 1M tokens in 47 s / 23 s, 0.5 GiB peak) |
 | hardware | RTX 3070 Laptop 8GB (train) + i7-11800H 8C/16T (inference), 16GB RAM |
 

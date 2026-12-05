@@ -49,20 +49,20 @@ it is a memory-traffic problem, and the levers are (a) read fewer bytes,
 | lever | what it does | measured | cost |
 |---|---|---|---|
 | **batch the streams** | state is `[B,...]` at every layer, so B streams read the weights **once** per step | 58 -> **1,500 tok/s** at B=128 (**30x**) | none - exact, verified 16/16 identical to single-stream |
-| `bf16` weights | half the bytes, and it is the precision the model was trained in | 58 -> 83 tok/s at B=1 (**1.4x**) | VAL unchanged (2.107 vs 2.111) **but 17/53 instead of 18/53** on the greedy task set - one fact task flips, so every eval script keeps fp32 as the default |
+| `bf16` weights | half the bytes, and it is the precision the model was trained in | 58 -> 83 tok/s at B=1 (**1.4x**) | VAL unchanged (2.107 vs 2.111) **but 17/53 instead of 18/53** on the greedy task set - one fact task flips, so every eval script keeps fp32 as the default (v3 base; on v3.1 bf16 matches fp32 at 36/53) |
 | fused `F.rms_norm` | 6 ops -> 1, 64 norms per token | ~2% | none - bit-identical (max diff 0.0) |
 | `int8` dynamic | quarter the bytes | 58 -> 77 tok/s (B=1), 483 (B=8) | **+0.15 VAL** (2.264), deprecated torch API |
 
 | streams | CPU fp32 | CPU bf16 | GPU 3070 fp32 | 1M tokens (CPU B=128) |
 |---|---|---|---|---|
-| B=1 (a conversation) | 60 | **83** | 177 | 4.6 h |
+| B=1 (a conversation) | 60 | **83** | 180 | 4.6 h |
 | B=8 | 333 | 294 | 1,477 | 50 min |
 | B=32 | 814 | 515 | 5,729 | 20 min |
-| B=64 | 1,184 | 635 | **11,133** | 14 min |
-| B=128 | **1,500** | 743 | - | **11 min** |
+| B=64 | 1,184 | 635 | 9,600 | 14 min |
+| B=128 | **1,500** | 743 | **12,000** | **11 min** |
 
 On the GPU a step costs ~5.5 ms almost regardless of B (kernel-launch bound,
-not compute bound), so batching there is nearly free: 63x over one CPU
+not compute bound), so batching there is nearly free: 66x over one GPU
 conversation. Note fp32 *beats* bf16 on the CPU from B=8 up: this CPU has no
 native bf16 FMA, so the cast costs more than the saved bandwidth once the
 weights are amortized. bf16 is a single-conversation tool, batching is the bulk
@@ -158,7 +158,7 @@ on the 3070, v3 as it stands (window 512):
 
 | | prefill 1M tokens | peak VRAM | decode after it |
 |---|---|---|---|
-| window 512 (today) | **45 s** | 0.82 GiB | 188 tok/s |
+| window 512 (today) | **45 s** | 0.82 GiB | ~180 tok/s |
 | window 32768 (hypothetical, untrained) | 2 min | 1.26 GiB | 50 tok/s |
 | window 32768 on the CPU instead | 2 min | 320 MiB/stream RAM | 16 tok/s |
 

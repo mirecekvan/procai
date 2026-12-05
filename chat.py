@@ -103,7 +103,7 @@ def main():
                          "(0 = one token at a time; same state math either way)")
     ap.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"],
                     help="auto = cuda if present. CPU: 60 tok/s, batch to 1,500. "
-                         "GPU: 188 tok/s, batch to 11,900, and 2x on prefill")
+                         "GPU: ~180 tok/s, batch to ~12,000, and 2x on prefill")
     ap.add_argument("--dtype", default="auto",
                     choices=["auto", "fp32", "bf16", "int8"],
                     help="auto = bf16 on cuda (2x prefill), fp32 on cpu. "
