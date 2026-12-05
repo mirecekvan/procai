@@ -2,9 +2,17 @@
 keep only checker-correct traces, train on those. Post-training phase 1.
 Verdict: starved (GSM8K pass@4 3.5%), round 1 scored 17/53, one below base - see docs/STATUS.md, ideas #10.
 
+RIFT mode (--rift): keep ALL k samples with signed rewards (+1 correct / -0.2
+wrong) and train the RIFT loss (Liu et al. 2601.09253, Eq.5): CE on positives,
+LINEAR probability penalty on negatives (-r * mean_t p(y_t), bounded, no
+log-explosion). Positives may come from a teacher file (--pos_in: VOPD traces
+as D+, self-samples as D-) - with a 3.5% yield almost no problem is mixed, and
+Table 4 of the paper says mixed problems drive the gains.
+
 Usage:
   .venv/bin/python rft.py --problems 200 --k 4 --rounds 1   # pilot
   .venv/bin/python rft.py --problems 2000 --k 8 --rounds 3  # full
+  .venv/bin/python rft.py --rift --problems 200 --k 16 --pos_in data/teacher_ds_v4.jsonl --lr 5e-6  # RIFT pilot
 Checkers: GSM8K-style #### answers (exact int match after normalization).
 """
 import argparse
@@ -53,6 +61,14 @@ def main():
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--force", action="store_true",
                     help="allow --out to overwrite an existing checkpoint")
+    ap.add_argument("--rift", action="store_true",
+                    help="RIFT mode: train on all k samples with signed rewards "
+                         "(+1/-0.2), linear prob penalty on negatives (2601.09253 Eq.5)")
+    ap.add_argument("--r_neg", type=float, default=-0.2,
+                    help="RIFT only: reward for incorrect traces (paper: robust in [-0.8,-0.2])")
+    ap.add_argument("--pos_in", default=None,
+                    help="RIFT only: teacher traces jsonl as D+ ({text,prefix} rows); "
+                         "self-samples become D- (fixes the 3.5%%-yield all-negative collapse)")
     args = ap.parse_args()
     if args.device == "auto":
         args.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -109,19 +125,95 @@ def main():
         print(f"saved {args.out}", flush=True)
         return True
 
+    def train_rift(samples, rnd):
+        """RIFT Eq.5: CE on D+, linear prob penalty on D-. samples: (ids, plen, r)."""
+        pos = [(ids, plen) for ids, plen, r in samples if r > 0]
+        neg = [(ids, plen) for ids, plen, r in samples if r < 0]
+        if not pos or not neg:
+            print(f"RIFT needs both signs (pos={len(pos)} neg={len(neg)}), stopping")
+            return False
+        model.train()
+        opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
+
+        def batch_loss(rows):
+            bb = [ids[:512] for ids, _ in rows]
+            mx = max(len(e) for e in bb)
+            b = torch.tensor([e + [PAD] * (mx - len(e)) for e in bb],
+                             dtype=torch.long, device=args.device)
+            tgt = b[:, 1:].masked_fill(b[:, 1:] == PAD, -100)
+            for i, (_, plen) in enumerate(rows):  # answer-only: no loss on prompt
+                if plen > 1:
+                    tgt[i, :plen - 1] = -100
+            logits = model(b[:, :-1])
+            keep = tgt != -100
+            ce = F.cross_entropy(logits.reshape(-1, vocab), tgt.reshape(-1),
+                                 ignore_index=-100, reduction="none").view_as(tgt)
+            prob = torch.softmax(logits.float(), -1).gather(
+                -1, tgt.clamp(min=0).unsqueeze(-1)).squeeze(-1).masked_fill(~keep, 0.0)
+            return ce, prob, keep
+
+        for ep in range(args.epochs):
+            tot, n = 0.0, 0
+            pi = onp.random.permutation(len(pos))
+            ni = onp.random.permutation(len(neg))
+            nb = max(len(pi), len(ni))
+            for i in range(0, nb, 4):
+                pb = [pos[j] for j in pi[i:i + 4]] or [pos[pi[0 % len(pi)]]]
+                qb = [neg[j] for j in ni[i:i + 4]] or [neg[ni[0 % len(ni)]]]
+                opt.zero_grad()
+                ce, _, kp = batch_loss(pb)
+                _, pr, kq = batch_loss(qb)
+                loss = (ce.sum() / kp.sum().clamp(min=1)
+                        - args.r_neg * pr.sum() / kq.sum().clamp(min=1))
+                loss.backward()
+                opt.step()
+                tot += loss.item()
+                n += 1
+            print(f"round {rnd} ep {ep}: rift_loss={tot/max(1,n):.4f} "
+                  f"(pos={len(pos)} neg={len(neg)})", flush=True)
+        torch.save({"sd": {k: v.cpu() for k, v in model.state_dict().items()},
+                    "cfg": ck["cfg"], "step": ck.get("step"),
+                    "rft_round": rnd, "rift": True}, args.out)
+        print(f"saved {args.out}", flush=True)
+        return True
+
+    def to_sample(text, prefix, r):
+        ids = tok.encode(text)[:512]
+        plen = len(tok.encode(prefix)) if prefix and text.startswith(prefix) else 0
+        return (ids, min(plen, len(ids) - 1), r) if len(ids) >= 8 else None
+
     if args.traces_in:
-        kept = []
+        rows = []
         for path in args.traces_in.split(","):
             with open(path) as f:
-                kept += [json.loads(line)["text"] for line in f if line.strip()]
+                rows += [json.loads(line) for line in f if line.strip()]
+        if args.rift:
+            samples = [s for r in rows
+                       for s in [to_sample(r["text"], r.get("prefix", ""),
+                                            r.get("r", 1.0))] if s]
+            print(f"loaded {len(samples)} reward traces from {args.traces_in}", flush=True)
+            for rnd in range(args.rounds):
+                if not train_rift(samples, rnd):
+                    return
+            return
+        kept = [r["text"] for r in rows]
         print(f"loaded {len(kept)} traces from {args.traces_in}", flush=True)
         for rnd in range(args.rounds):
             if not train_on_traces(kept, rnd):
                 return
         return
 
+    pos_samples = []
+    if args.pos_in:  # teacher positives as D+ (RIFT needs mixed signs; yield is 3.5%)
+        for line in open(args.pos_in):
+            r = json.loads(line)
+            s = to_sample(r["text"], r.get("prefix", ""), 1.0)
+            if s:
+                pos_samples.append(s)
+        print(f"loaded {len(pos_samples)} teacher positives from {args.pos_in}", flush=True)
+
     for rnd in range(args.rounds):
-        kept = []
+        kept, samples = [], list(pos_samples)
         t0 = time.time()
         model.eval()
         for di, d in enumerate(pool):
@@ -138,22 +230,45 @@ def main():
             with torch.no_grad():
                 conts = generate_batched(model, tok, prompt, k=args.k, n=150,
                                          temp=0.8, top_k=40)
-            for cont in conts:          # first correct one wins, as before
-                body = cont[len(prompt):]
-                if gold_answer(body) == want:
-                    kept.append(prompt + body)
-                    break
+            if args.rift:  # all k samples with signed rewards, no early break
+                for cont in conts:
+                    body = cont[len(prompt):]
+                    r = 1.0 if gold_answer(body) == want else args.r_neg
+                    s = to_sample(prompt + body, prompt, r)
+                    if s:
+                        samples.append(s)
+            else:
+                for cont in conts:          # first correct one wins, as before
+                    body = cont[len(prompt):]
+                    if gold_answer(body) == want:
+                        kept.append(prompt + body)
+                        break
             if (di + 1) % 50 == 0:
-                print(f"round {rnd}: gen {di+1}/{len(pool)} kept={len(kept)} "
+                n = len(samples) if args.rift else len(kept)
+                print(f"round {rnd}: gen {di+1}/{len(pool)} kept={n} "
                       f"({time.time()-t0:.0f}s)", flush=True)
-        print(f"round {rnd}: kept {len(kept)}/{len(pool)} correct traces", flush=True)
+        if args.rift:
+            np = sum(1 for _, _, r in samples if r > 0)
+            print(f"round {rnd}: {len(samples)} samples ({np} pos, {len(samples)-np} neg)",
+                  flush=True)
+        else:
+            print(f"round {rnd}: kept {len(kept)}/{len(pool)} correct traces", flush=True)
         if args.traces_out:
             with open(args.traces_out, "a") as f:
-                for t in kept:
-                    f.write(json.dumps({"text": t}) + "\n")
-            print(f"appended {len(kept)} traces -> {args.traces_out}", flush=True)
+                if args.rift:
+                    for ids, plen, r in samples:
+                        f.write(json.dumps({"text": tok.decode(ids), "prefix": tok.decode(ids[:plen]),
+                                            "r": r}) + "\n")
+                    print(f"appended {len(samples)} reward traces -> {args.traces_out}", flush=True)
+                else:
+                    for t in kept:
+                        f.write(json.dumps({"text": t}) + "\n")
+                    print(f"appended {len(kept)} traces -> {args.traces_out}", flush=True)
             return
-        if not train_on_traces(kept, rnd):
+        if args.rift:
+            if not train_rift(samples, rnd):
+                return
+        elif not train_on_traces(kept, rnd):
             return
 
 
