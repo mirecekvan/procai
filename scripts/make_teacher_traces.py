@@ -201,6 +201,11 @@ def _arith_eval(expr):
     return ev(ast.parse(expr, mode="eval").body)
 
 
+def _eq_parts(frag):
+    """A step may chain equations ('17 - 19 = -2; -2 + 12 = 10'): verify each."""
+    return [p for p in frag.split(";") if "=" in p]
+
+
 def equations_ok(trace, require_found=True):
     """Every stepped equation recomputes in Python. Catches right-answer-wrong-steps.
 
@@ -217,15 +222,21 @@ def equations_ok(trace, require_found=True):
         for w, op in (("times", "*"), ("plus", "+"), ("minus", "-"), ("divided by", "/")):
             body = body.replace(w, op)
         frag = body.rsplit(":", 1)[-1]  # drop "Label:" prefix, keep the equation
-        mm = re.match(r"\s*(.+?)\s*=\s*(-?[\d.]+)", frag)
-        if not mm or not re.fullmatch(r"[\d\s+\-*/.()]+", mm.group(1)):
-            return False
-        try:
-            if abs(_arith_eval(mm.group(1)) - float(mm.group(2))) > 1e-9 * max(1.0, abs(float(mm.group(2)))):
+        parts = _eq_parts(frag)
+        if not parts:
+            if require_found:
+                return False  # numeric: every numbered step must compute (F5 waffle)
+            continue  # non-numeric: prose steps are the judge's job, not this gate's
+        for part in parts:
+            mm = re.match(r"\s*(.+?)\s*=\s*(-?[\d.]+)", part)
+            if not mm or not re.fullmatch(r"[\d\s+\-*/.()]+", mm.group(1)):
                 return False
-        except Exception:
-            return False
-        found += 1
+            try:
+                if abs(_arith_eval(mm.group(1)) - float(mm.group(2))) > 1e-9 * max(1.0, abs(float(mm.group(2)))):
+                    return False
+            except Exception:
+                return False
+            found += 1
     return found > 0 if require_found else True
 
 
@@ -310,23 +321,24 @@ def check_coverage(trace):
     """CHECK reuses >=1 DERIVED number (an RHS from an earlier step)."""
     derived = set()
     for _, is_check, frag, _ in body_steps(trace):
-        if "=" not in frag:
-            continue
+        parts = _eq_parts(frag)
         if is_check:
-            return bool(_frag_nums(frag, 0) & derived)
-        derived |= _frag_nums(frag, 1)
+            return any(_frag_nums(p, 0) & derived for p in parts)
+        for p in parts:
+            derived |= _frag_nums(p, 1)
     return False
 
 
 def check_differs(trace):
     """CHECK expression differs (whitespace-normalized) from the answer step."""
-    steps = [s for s in body_steps(trace) if "=" in s[2]]
-    checks = [s for s in steps if s[1]]
-    bodys = [s for s in steps if not s[1]]
+    steps = [(c, [p for p in _eq_parts(f) if p]) for _, c, f, _ in body_steps(trace)]
+    steps = [(c, ps) for c, ps in steps if ps]
+    checks = [ps for c, ps in steps if c]
+    bodys = [ps for c, ps in steps if not c]
     if not checks or not bodys:
         return False
     norm = lambda f: re.sub(r"\s+", "", f.split("=", 1)[0])
-    return norm(checks[-1][2]) != norm(bodys[-1][2])
+    return not ({norm(p) for p in checks[-1]} & {norm(p) for p in bodys[-1]})
 
 
 _NUMW = {"one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6",
@@ -343,21 +355,19 @@ def provenance_ok(trace):
     avail = {norm_num(x) for x in re.findall(_NUM_RE, giv_text + " " + known_text)}
     avail |= {_NUMW[w] for w in re.findall(r"[a-z]+", giv_text.lower()) if w in _NUMW}
     for _, _, frag, _ in body_steps(trace):
-        if "=" not in frag:
-            continue  # prose step (entail): the judge's job, not this gate's
-        if not _frag_nums(frag, 0) <= avail:
-            return False
-        avail |= _frag_nums(frag, 1)
+        for part in _eq_parts(frag):
+            if not _frag_nums(part, 0) <= avail:
+                return False
+            avail |= _frag_nums(part, 1)
     return True
 
 
 def pairwise_ok(trace):
     """Kasliwal rule: every equation combines at most TWO numbers (one binary op)."""
     for _, _, frag, _ in body_steps(trace):
-        if "=" not in frag:
-            continue
-        if len(re.findall(_NUM_RE, frag.split("=", 1)[0])) > 2:
-            return False
+        for part in _eq_parts(frag):
+            if len(re.findall(_NUM_RE, part.split("=", 1)[0])) > 2:
+                return False
     return True
 
 
@@ -577,7 +587,9 @@ def build_prompts(n, gsm_frac, seed, version="v2"):
     if n_gsm:
         from datasets import load_dataset
         ds = load_dataset("openai/gsm8k", "main", split="train")
-        idx = rng.sample(range(len(ds)), min(n_gsm, len(ds)))
+        # dedicated stream: the GSM8K slice is identical across prompt versions
+        # for the same (n, gsm_frac, seed), so A/B legs compare paired prompts
+        idx = random.Random(seed + 999).sample(range(len(ds)), min(n_gsm, len(ds)))
         for i in idx:
             q, want = ds[i]["question"].strip(), gold_answer(ds[i]["answer"])
             if want is not None:
