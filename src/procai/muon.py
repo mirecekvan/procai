@@ -65,12 +65,16 @@ class Muon(torch.optim.Optimizer):
 
 
 def split_params(model):
-    """2D hidden linears -> Muon; embeddings/U/norms/conv -> AdamW."""
+    """2D hidden linears -> Muon; embeddings/U/norms/conv -> AdamW.
+
+    The LoopCore-2 adapter (incl. the 2D loop_gate) trains on AdamW."""
     muon, adam = [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if p.dim() == 2 and not (name.startswith("E.") or name.startswith("U.")):
+        if "loop_" in name:
+            adam.append(p)
+        elif p.dim() == 2 and not (name.startswith("E.") or name.startswith("U.")):
             muon.append(p)
         else:
             adam.append(p)
