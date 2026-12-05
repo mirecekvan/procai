@@ -82,20 +82,13 @@ training checkpoint; retraining is described in `docs/TRAINING.md`.
 
 ## Reproduce the numbers
 
-From the release file (tokenizer embedded):
-
 ```bash
 PYTHONPATH=src python eval_reason.py --ckpt release/procai_v3_1_bf16.pt --device cpu        # 36/53, FIRST 34/53
 PYTHONPATH=src python scripts/eval_arith.py --ckpt release/procai_v3_1_bf16.pt --device cpu  # 253/400 held-out (252 on fp32)
 ```
 
-The rest needs local training checkpoints (`checkpoints/`, git-ignored):
-
-```bash
-PYTHONPATH=src python scripts/eval_numberless.py --ckpts checkpoints/procai_v3.pt checkpoints/procai_v3_stage3.pt
-PYTHONPATH=src python eval.py            # v3 base held-out loss, 2.111
-python scripts/longctx_check.py          # prefill == step == forward, 1M-token prefill, recall curve
-```
+Training-time evals (held-out loss, forgetting check, long-context harness) need the author's
+local checkpoints; the commands are in [`docs/TRAINING.md`](docs/TRAINING.md).
 
 ## Documentation
 

@@ -67,6 +67,14 @@ and logs `STRICT n/53` (word-boundary match, `strict_hits` in the history),
 `FIRST n/53` (the answer must come first) and marks the substring-only hits `~~`.
 Quote FIRST when claiming the model answers rather than mentions.
 
+On a fresh clone, evaluate the release instead (see README, Reproduce the numbers).
+The remaining evals need local training checkpoints:
+
+```bash
+PYTHONPATH=src python scripts/eval_numberless.py --ckpts checkpoints/procai_v3.pt checkpoints/procai_v3_stage3.pt
+python scripts/longctx_check.py          # prefill == step == forward, 1M-token prefill, recall curve
+```
+
 ## Post-train (RFT)
 
 ```bash

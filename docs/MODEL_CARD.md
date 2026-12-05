@@ -11,7 +11,8 @@ embeddings. It was trained from scratch on one RTX 3070 Laptop (8 GB) for 120,00
 then continued for 14,500 steps (0.24B tokens) on synthetic short tasks mixed with a replay of the original corpus
 (v3.1). It is a **base model**: it continues text. It is a research artifact, not an assistant.
 
-Files (made by `scripts/export_release.py`, checksums in `SHA256SUMS.json`):
+Files ([GitHub release](https://github.com/mirecekvan/procai/releases/tag/v3.1), also on
+[Hugging Face](https://huggingface.co/MirecekVan/procai-v3-1); checksums in `SHA256SUMS.json`):
 
 | file | size | note |
 |---|---|---|
