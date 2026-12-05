@@ -9,6 +9,10 @@ Base model: **v3, 93.0M params, VAL 2.111 (ppl 8.3), 18/53 on the verifiable
 benchmark**, trained 120k steps over 1.97B tokens (~1 epoch) of a 2.03B-token frozen
 corpus. Full numbers in `docs/STATUS.md`; per-run eval in `logs/eval_history.jsonl`.
 
+Update 2026-11-02: the v3.1 continuation (answer-only loss, digit-split numbers) moved the
+53-task score to 36/53; see `docs/REASONING_PLAN.md`. The bets below were written against
+the v3 base.
+
 Three things are true at once and they define the next move:
 
 1. **Pretraining is healthy and running out of easy wins.** 1.97B tokens took

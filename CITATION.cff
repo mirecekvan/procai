@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+title: "ProcAI v3.1: a 93M-parameter non-transformer language model"
+authors:
+  - family-names: Vaněk
+    given-names: Miroslav
+    alias: mirecekvan
+date-released: 2026-12-05
+url: https://github.com/mirecekvan/procai
+repository-code: https://github.com/mirecekvan/procai
+license: MIT
+version: v3.1
+abstract: A 93M-parameter language model with no transformer core (gated
+  linear recurrence plus two sliding-window attention layers), trained from
+  scratch on a single laptop GPU and built for CPU inference.

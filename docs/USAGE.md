@@ -27,8 +27,8 @@ devices are optimized differently, because they are bottlenecked differently.
 | | CPU i7-11800H | GPU 3070 Laptop |
 |---|---|---|
 | what limits it | **memory bandwidth** - 355 MiB of weights per token from RAM | **kernel launches** - ~5.3 ms/step no matter how big B is |
-| 1 stream | 60 tok/s (83 bf16) | 188 tok/s |
-| batched | 1,500 tok/s (B=128) | **11,900 tok/s** (B=64) |
+| 1 stream | 60 tok/s (83 bf16) | ~180 tok/s |
+| batched | 1,500 tok/s (B=128) | **~12,000 tok/s** (B=128) |
 | long prefill | 2.5k tok/s | 22k fp32 / 45k bf16 |
 | dtype default | fp32 (bf16 flips a greedy task) | **bf16** (2x on prefill, a wash on decode) |
 | threads | 14 (leave 2 to the desktop) | 4 (nothing CPU-bound) |

@@ -460,7 +460,7 @@ def sec_decode(dev, ckpt="checkpoints/procai_v3.pt", batches=(1, 4, 8, 16, 32, 6
         print("  no checkpoint found")
         return
     for dt in ("fp32", "bf16"):
-        m, _ = model_from_ckpt(ckpt)          # fresh copy per dtype: .to() is in-place
+        m, _ = model_from_ckpt(ckpt, map_location=dev)  # fresh copy per dtype: .to() is in-place
         mm = apply_dtype(m, dt)
         print(f"  --- {dt} ---")
         for B in batches:
