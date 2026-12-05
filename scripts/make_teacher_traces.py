@@ -10,9 +10,10 @@ own training signal. A teacher (Qwen3-4B) can; the verifier keeps it honest.
   .venv/bin/python scripts/make_teacher_traces.py --n 50 --out /tmp/t.jsonl --backend mock --gsm_frac 0  # tests: no model, no network
 
 Output: jsonl of {"text": prompt+trace, "prefix": prompt, "pass_rate": c/k}.
-Prompt versions: v1 (short instruction suffix) vs v2 (full teacher system
-prompt + 1-shot example below). Same verifier either way, so A/B-ing the
-versions measures trace pedagogy, not filtering.
+Prompt versions: v1 (short instruction suffix), v2 (7 rules + check + 1-shot),
+v3 (compact LEDGER + strict gates), v4 (virtue traces: hard/soft gate split,
+normalizer, proof-shaped + abstention). Same verifier within a version, so A/B
+across versions measures pedagogy + coverage, not filtering luck.
 """
 
 SYSTEM_V2 = """You solve problems the way a careful student shows work on paper: short numbered steps, plain words, then a check.
@@ -64,6 +65,46 @@ FIRST: times before plus
 
 def v3_prompt(question):
     return SYSTEM_V3 + "\n\nProblem: " + question.strip() + "\nAnswer with steps:\n"
+
+
+SYSTEM_V4 = """Show work in exactly this shape. Nothing before GIVEN, nothing after ####.
+
+GIVEN: <each fact as name = number unit, separated by ; >
+WANT: <unknown name (unit)>
+1. <what>, because <which fact>: <a> <op> <b> = <c> [unit]. Not <wrong idea>, because <why not>.
+(more steps, max 8; every step says because; combine TWO numbers at a time, never three)
+<k>. Check: <recompute a found number a different way, two numbers at a time> = <n> matches
+#### <number>
+
+Answer from the facts. If a fact you need is missing, say so. Answer only if the facts suffice:
+GIVEN: <facts you have>
+WANT: <unknown>
+MISSING: <the one fact you need>
+#### CANNOT TELL: <fact-name>
+
+Plain words, short sentences, like explaining to a friend. Digits only in ####.
+
+Example (solved):
+Problem: Mia has 4 apples. She buys 2 bags with 6 apples each. How many apples now?
+Answer with steps:
+GIVEN: start = 4 apples; bags = 2; per bag = 6 apples
+WANT: now (apples)
+1. Bag apples, because bags = 2 and per bag = 6: 2 * 6 = 12 apples. Not 2 + 6, because each bag holds 6.
+2. Total, because start = 4 and bag apples = 12: 4 + 12 = 16 apples.
+3. Check: 16 - 4 = 12 matches bag apples.
+#### 16
+
+Example (missing fact):
+Problem: Mia has 4 apples. She buys some bags with 6 apples each. How many apples now?
+Answer with steps:
+GIVEN: start = 4 apples; per bag = 6 apples
+WANT: now (apples)
+MISSING: how many bags she buys
+#### CANNOT TELL: bags"""
+
+
+def v4_prompt(question):
+    return SYSTEM_V4 + "\n\nProblem: " + question.strip() + "\nAnswer with steps:\n"
 
 
 def v1_prompt(question, kind):
@@ -160,8 +201,13 @@ def _arith_eval(expr):
     return ev(ast.parse(expr, mode="eval").body)
 
 
-def equations_ok(trace):
-    """Every stepped equation recomputes in Python. Catches right-answer-wrong-steps."""
+def equations_ok(trace, require_found=True):
+    """Every stepped equation recomputes in Python. Catches right-answer-wrong-steps.
+
+    require_found=False (non-numeric v4 families: entail/explain/span QA): every '='
+    present must verify, but zero equations is allowed - logic prose is the judge's
+    job, not this gate's. Numeric families keep require_found=True: a math trace
+    with no equation is numbered waffle, exactly the F5 poison."""
     found = 0
     for line in trace.strip().splitlines():
         m = re.match(r"\d+\.\s*(?:Check:\s*)?(.*)", line.strip())
@@ -180,7 +226,212 @@ def equations_ok(trace):
         except Exception:
             return False
         found += 1
-    return found > 0
+    return found > 0 if require_found else True
+
+
+def normalize(trace):
+    """Pre-gate wash: fixable typography only; never synthesizes markers or numbers."""
+    t = trace
+    t = t.replace("\\times", "*").replace("\\div", "/").replace("\\cdot", "*")
+    t = re.sub(r"\\boxed\{([^}]*)\}", r"\1", t)
+    t = t.replace("**", "").replace("$", "")
+    t = t.replace("\\(", "").replace("\\)", "")  # \(6*2.5=15\) -> 6*2.5=15
+    t = t.replace("{,}", "").replace("{", "").replace("}", "")  # 50{,}000 -> 50000
+    t = t.replace("\\", "")  # leftover backslashes (\$ leaves \ after $ removal)
+    t = re.sub(r"(\d),(?=\d{3}\b)", r"\1", t)          # 1,200 -> 1200
+    t = re.sub(r"^[#\s]*#{1,3}\s+", "#### ", t, flags=re.M)  # ### 12 -> #### 12
+    t = re.sub(r"[ \t]+", " ", t)
+    return t.strip()
+
+
+_ABS_RE = r"#### CANNOT TELL: [a-z_]+"
+_NUM_RE = r"-?\d+(?:\.\d+)?"
+
+
+def _nonempty_lines(trace):
+    return [l for l in trace.strip().splitlines() if l.strip()]
+
+
+def terminal_ok(trace, want, kind):
+    """v4: last line matches the family terminal; exactly one #### in trace."""
+    lines = _nonempty_lines(trace)
+    if not lines or sum(1 for l in lines if "####" in l) != 1:
+        return False
+    last = lines[-1]
+    if want.startswith("CANNOT TELL:"):
+        return bool(re.fullmatch(_ABS_RE, last))
+    if kind == "entail":
+        return last in ("#### YES", "#### NO")
+    if kind == "explain_mc":
+        return last in ("#### A", "#### B")
+    if kind == "qa_abs":
+        return last.startswith("#### ") and len(last) > 5
+    return bool(re.fullmatch(r"#### -?\d+(\.\d+)?", last))
+
+
+def check_trace_v4(trace, want, kind):
+    """v4: terminal value == gold (numeric norm for numbers, exact/normalized-span else)."""
+    lines = _nonempty_lines(trace)
+    last = lines[-1] if lines else ""
+    if want.startswith("CANNOT TELL:"):
+        return last == "#### " + want
+    if kind in ("entail", "explain_mc"):
+        return last == "#### " + want
+    if kind == "qa_abs":
+        return last.startswith("#### ") and last[5:].strip().lower() == want.strip().lower()
+    g = gold_answer(trace)
+    return g is not None and norm_num(g) == norm_num(want)
+
+
+def body_steps(trace):
+    """Numbered steps as (n, is_check, frag, full): label number + 'Check:' stripped,
+    frag = equation part only (label text before the last ':' dropped, because
+    because-clauses may contain '='), full = whole step text for prose checks."""
+    out = []
+    for line in trace.strip().splitlines():
+        m = re.match(r"\s*(\d+)\.\s*(.*)", line)
+        if not m:
+            continue
+        n, body = int(m.group(1)), m.group(2)
+        is_check = body.startswith("Check:")
+        if is_check:
+            body = body[len("Check:"):]
+        out.append((n, is_check, body.rsplit(":", 1)[-1], body))
+    return out
+
+
+def _frag_nums(frag, side):
+    halves = frag.split("=", 1)
+    part = halves[side] if len(halves) > side else ""
+    return {norm_num(x) for x in re.findall(_NUM_RE, part)}
+
+
+def check_coverage(trace):
+    """CHECK reuses >=1 DERIVED number (an RHS from an earlier step)."""
+    derived = set()
+    for _, is_check, frag, _ in body_steps(trace):
+        if "=" not in frag:
+            continue
+        if is_check:
+            return bool(_frag_nums(frag, 0) & derived)
+        derived |= _frag_nums(frag, 1)
+    return False
+
+
+def check_differs(trace):
+    """CHECK expression differs (whitespace-normalized) from the answer step."""
+    steps = [s for s in body_steps(trace) if "=" in s[2]]
+    checks = [s for s in steps if s[1]]
+    bodys = [s for s in steps if not s[1]]
+    if not checks or not bodys:
+        return False
+    norm = lambda f: re.sub(r"\s+", "", f.split("=", 1)[0])
+    return norm(checks[-1][2]) != norm(bodys[-1][2])
+
+
+_NUMW = {"one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6",
+         "seven": "7", "eight": "8", "nine": "9", "ten": "10", "eleven": "11",
+         "twelve": "12", "dozen": "12"}
+
+
+def provenance_ok(trace):
+    """Every equation-LHS number is GIVEN, KNOWN, or an earlier RHS. Soft-only:
+    paraphrase ('a dozen' -> 12) false-rejects, so this ranks, never rejects."""
+    lines = _nonempty_lines(trace)
+    giv_text = next((l for l in lines if l.startswith("GIVEN:")), "")
+    known_text = next((l for l in lines if l.startswith("KNOWN:")), "")
+    avail = {norm_num(x) for x in re.findall(_NUM_RE, giv_text + " " + known_text)}
+    avail |= {_NUMW[w] for w in re.findall(r"[a-z]+", giv_text.lower()) if w in _NUMW}
+    for _, _, frag, _ in body_steps(trace):
+        if "=" not in frag:
+            continue  # prose step (entail): the judge's job, not this gate's
+        if not _frag_nums(frag, 0) <= avail:
+            return False
+        avail |= _frag_nums(frag, 1)
+    return True
+
+
+def pairwise_ok(trace):
+    """Kasliwal rule: every equation combines at most TWO numbers (one binary op)."""
+    for _, _, frag, _ in body_steps(trace):
+        if "=" not in frag:
+            continue
+        if len(re.findall(_NUM_RE, frag.split("=", 1)[0])) > 2:
+            return False
+    return True
+
+
+def numbering_ok(trace):
+    """Steps numbered 1..k contiguous; a CHECK (if any) is the last numbered line."""
+    steps = body_steps(trace)
+    ns = [n for n, _, _, _ in steps]
+    if ns != list(range(1, len(ns) + 1)) or len(ns) < 2:
+        return False
+    if any(c for _, c, _, _ in steps) and not steps[-1][1]:
+        return False
+    return True
+
+
+def virtue_score(trace):
+    """v4 soft rank: higher = more virtuous. Returns (score, flags). Never rejects."""
+    lines = _nonempty_lines(trace)
+    flags = {"len": len(trace)}
+    if lines and re.fullmatch(_ABS_RE, lines[-1]):  # abstention: short + names the gap
+        flags["missing"] = any(l.startswith("MISSING:") for l in lines)
+        s = (2.0 if flags["missing"] else 0.0) - 0.002 * len(trace)
+        return round(s, 3), flags
+    steps = body_steps(trace)
+    fulls = [f for _, _, _, f in steps]
+    flags["header"] = trace.startswith("GIVEN:") and "\nWANT:" in trace
+    flags["because_frac"] = round(sum("because" in f.lower() for f in fulls) / max(1, len(fulls)), 2)
+    flags["not_alt"] = any(re.search(r"\bnot\b", f.lower()) for f in fulls)
+    flags["coverage"] = check_coverage(trace)
+    flags["check_differs"] = check_differs(trace)
+    flags["provenance"] = provenance_ok(trace)
+    flags["pairwise"] = pairwise_ok(trace)
+    flags["numbering"] = numbering_ok(trace)
+    flags["hedge"] = any(w in trace.lower() for w in _BANNED_WORDS)
+    s = ((2.0 if flags["header"] else 0.0) + 2.0 * flags["because_frac"]
+         + (1.0 if flags["not_alt"] else 0.0) + (2.0 if flags["coverage"] else 0.0)
+         + (1.0 if flags["check_differs"] else 0.0)
+         + (2.0 if flags["provenance"] else -3.0) + (1.0 if flags["pairwise"] else -3.0)
+         + (1.0 if flags["numbering"] else 0.0) - (2.0 if flags["hedge"] else 0.0)
+         - 0.002 * len(trace))
+    return round(s, 3), flags
+
+
+def _ascii_ok(trace):
+    try:
+        trace.encode("ascii")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def correct_v4(trace, want, kind):
+    """TIER correctness: is it right? Rejects when False."""
+    if not terminal_ok(trace, want, kind):
+        return False
+    if not check_trace_v4(trace, want, kind):
+        return False
+    if not _ascii_ok(trace):
+        return False
+    if want.startswith("CANNOT TELL:"):
+        return True
+    need_eq = kind not in ("entail", "explain_mc", "qa_abs")
+    return equations_ok(trace, require_found=need_eq)
+
+
+def strict_v4(trace):
+    """TIER strictness: is it shaped right? TIER-2 fallback (best-1, strict:false)
+    when False. NOTE: coverage/check-shape live here, not in correctness: a right
+    trace with a from-givens CHECK (v3's canonical 6+6+4 shape) is virtuous-enough
+    to keep - rejecting it would repeat the v3 hard-coverage collapse."""
+    lines = _nonempty_lines(trace)
+    if lines and re.fullmatch(_ABS_RE, lines[-1]):
+        return True  # abstention has no steps to violate structure
+    return (check_coverage(trace) and check_differs(trace)
+            and pairwise_ok(trace) and provenance_ok(trace))
 
 
 class Teacher:
@@ -309,7 +560,7 @@ def build_prompts(n, gsm_frac, seed, version="v2"):
             if want is not None:
                 recs.append((q, want, "gsm8k"))
     fmt = {"v1": (lambda p, k: v1_prompt(p, k)), "v2": (lambda p, k: v2_prompt(p)),
-           "v3": (lambda p, k: v3_prompt(p))}[version]
+           "v3": (lambda p, k: v3_prompt(p)), "v4": (lambda p, k: v4_prompt(p))}[version]
     out = []
     for p, a, kind in recs:
         out.append((fmt(p, kind), a, kind))
@@ -329,7 +580,7 @@ def main():
     ap.add_argument("--max_tokens", type=int, default=512)
     ap.add_argument("--gsm_frac", type=float, default=0.5, help="fraction of prompts from GSM8K-train (0 = synth only)")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--prompt_version", choices=["v1", "v2", "v3"], default="v3")
+    ap.add_argument("--prompt_version", choices=["v1", "v2", "v3", "v4"], default="v3")
     ap.add_argument("--jobs", type=int, default=2,
                     help="parallel generation workers (API/ollama backends; HF forced to 1)")
     args = ap.parse_args()
@@ -353,6 +604,45 @@ def main():
     def valid(c, want):
         return check_trace(c, want) and format_ok(c, args.prompt_version) and equations_ok(c)
 
+    def gen_one_v4(rec):
+        prompt, want, kind = rec
+        try:
+            conts = teacher.sample(prompt, k=args.k, n=args.max_tokens, temp=args.temp)
+        except RuntimeError as e:
+            return ([], 0, 0, 0, 0, f"skipped ({e})")
+
+        def rank(raw_list):
+            cand = []
+            for raw in raw_list:
+                c = normalize(raw)
+                if not correct_v4(c, want, kind):
+                    continue
+                s, flags = virtue_score(c)
+                cand.append((strict_v4(c), s, len(c), raw, c, flags))
+            cand.sort(key=lambda t: (t[0], t[1], -t[2]), reverse=True)
+            tier1 = [t for t in cand if t[0]][:2]
+            keep = tier1 if tier1 else cand[:1]  # TIER-2: best-1 correct, strict:false
+            return cand, keep
+
+        cand, keep = rank(conts)
+        pr = len(cand) / max(1, len(conts))
+        rows = [(prompt, want, kind, c, pr, raw != c, s, flags, st)
+                for st, s, _, raw, c, flags in keep]
+        n_rat, n_strict = 0, sum(1 for t in keep if t[0])
+        if not keep and want:  # rationalization (STaR): retry WITH the gold answer
+            rprompt = (prompt + f"\n(The correct final answer is {want}. Show the steps that lead "
+                                f"to it, following the same shape.)\n")
+            try:
+                conts2 = teacher.sample(rprompt, k=2, n=args.max_tokens, temp=args.temp)
+            except RuntimeError:
+                conts2 = []
+            _, keep2 = rank(conts2)
+            rows += [(prompt, want, kind, c, 0.25, raw != c, s, flags, st)
+                     for st, s, _, raw, c, flags in keep2[:1]]
+            n_rat = len(keep2[:1])
+            n_strict += sum(1 for t in keep2[:1] if t[0])
+        return (rows, len(keep), len(conts), n_rat, n_strict, None)
+
     def gen_one(rec):
         prompt, want, kind = rec
         try:
@@ -374,24 +664,34 @@ def main():
             n_rat = len(good2)
         return (rows, len(good), len(conts), n_rat, None)
 
-    kept, tot_c, tot_k, rat = 0, 0, 0, 0
+    is_v4 = args.prompt_version == "v4"
+    gen = gen_one_v4 if is_v4 else gen_one
+    kept, tot_c, tot_k, rat, strict_n = 0, 0, 0, 0, 0
     with open(args.out, "w") as f:
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            for i, (rows, nc, nk, n_rat, err) in enumerate(pool.map(gen_one, recs)):
+            for i, res in enumerate(pool.map(gen, recs)):
+                rows, nc, nk, n_rat = res[0], res[1], res[2], res[3]
+                n_strict, err = (res[4], res[5]) if is_v4 else (0, res[4])
                 if err:
                     print(f"prompt {i} {err}", flush=True)
                     continue
                 tot_c += nc
                 tot_k += nk
                 rat += n_rat
-                for (prompt, want, kind, c, pr) in rows:
-                    f.write(json.dumps({"text": prompt + c, "prefix": prompt,
-                                        "pass_rate": pr, "source": kind}) + "\n")
+                strict_n += n_strict
+                for row in rows:
+                    rec = {"text": row[0] + row[3], "prefix": row[0],
+                           "pass_rate": row[4], "source": row[2]}
+                    if is_v4:
+                        rec.update({"normalized": row[5], "virtue": row[6],
+                                    "flags": row[7], "strict": row[8]})
+                    f.write(json.dumps(rec) + "\n")
                     kept += 1
                 if (i + 1) % 25 == 0:
                     print(f"gen {i+1}/{len(recs)} kept={kept} pass@1={tot_c/max(1,tot_k):.2f}", flush=True)
+    extra = f", strict {strict_n}/{kept}" if is_v4 else ""
     print(f"kept {kept} traces from {len(recs)} prompts -> {args.out} "
-          f"(pass@1 {tot_c/max(1,tot_k):.2f}, {rat} via rationalization)")
+          f"(pass@1 {tot_c/max(1,tot_k):.2f}, {rat} via rationalization{extra})")
 
 
 if __name__ == "__main__":
