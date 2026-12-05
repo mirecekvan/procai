@@ -7,7 +7,7 @@ question or listing numbers earns nothing. Tiers beyond the trained range (add4/
 25) measure whether an algorithm was learned rather than a table.
 
   PYTHONPATH=src .venv/bin/python scripts/eval_arith.py --ckpt checkpoints/procai_v3.pt
-  (digit-split checkpoints: --tok_path checkpoints/bpe_v3_12000_digits.json)
+  (release files embed the tokenizer; training checkpoints need their --tok_path)
 """
 import argparse
 import os
@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import torch
 
 import make_synth as ms
-from procai.bpe import BPETokenizer
+from procai.bpe import resolve_tokenizer
 from procai.torch_model import model_from_ckpt
 
 
@@ -56,14 +56,15 @@ def first_number(model, tok, prompt, dev, n=10):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default="checkpoints/procai_v3.pt")
-    ap.add_argument("--tok_path", default="checkpoints/bpe_v3_12000.json")
+    ap.add_argument("--tok_path", default=None,
+                    help="BPE vocab (default: embedded in release ckpt, else v3)")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--per_tier", type=int, default=40)
     ap.add_argument("--show", type=int, default=2, help="failures to print per tier")
     args = ap.parse_args()
-    tok = BPETokenizer.load(args.tok_path)
     model, ck = model_from_ckpt(args.ckpt, map_location=args.device)
-    print(f"ckpt {args.ckpt} step={ck.get('step')}  tokenizer {args.tok_path}")
+    tok = resolve_tokenizer(model, args.tok_path)
+    print(f"ckpt {args.ckpt} step={ck.get('step')}  tokenizer {args.tok_path or 'embedded'}")
     rng = random.Random(12345)
     tot_ok = tot = 0
     ms.MODE = "test"

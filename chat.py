@@ -20,14 +20,6 @@ def default_ckpt():
     return "checkpoints/procai_v3.pt"
 
 
-def load_tok(tok_path=None):
-    bpe_path = tok_path or "checkpoints/bpe_v3_12000.json"
-    if not os.path.exists(bpe_path):
-        raise SystemExit(f"tokenizer not found: {bpe_path} (pass --tok_path)")
-    from procai.bpe import BPETokenizer
-    return BPETokenizer.load(bpe_path)
-
-
 def resolve_device(choice="auto"):
     """'auto' -> cuda when there is one. Inference is a chat, not training."""
     import torch
@@ -55,10 +47,8 @@ def load_ckpt_torch(path, device="cpu", threads=None, dtype="auto"):
 
 def tokenizer_for(model, tok_path):
     """--tok_path wins; else the tokenizer embedded in a release checkpoint; else the v3 default."""
-    if tok_path is None and getattr(model, "tokenizer_json", None):
-        from procai.bpe import BPETokenizer
-        return BPETokenizer.from_json(model.tokenizer_json)
-    return load_tok(tok_path)
+    from procai.bpe import resolve_tokenizer
+    return resolve_tokenizer(model, tok_path)
 
 
 def generate_torch(model, tok, prompt, n=300, temp=0.8, top_k=40, top_p=0.0,

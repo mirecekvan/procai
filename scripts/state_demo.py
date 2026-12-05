@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 import torch
 
-from procai.bpe import BPETokenizer
+from procai.bpe import resolve_tokenizer
 from procai.sample import generate_batched
 from procai.state import continue_from, load_state, repeat_state, save_state, state_numel
 from procai.torch_model import model_from_ckpt
@@ -27,7 +27,8 @@ from procai.torch_model import model_from_ckpt
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default="checkpoints/procai_v3.pt")
-    ap.add_argument("--tok_path", default="checkpoints/bpe_v3_12000.json")
+    ap.add_argument("--tok_path", default=None,
+                    help="BPE vocab (default: embedded in release ckpt, else v3)")
     ap.add_argument("--prompt", default="The history of science shows that ")
     ap.add_argument("--n", type=int, default=40)
     ap.add_argument("--k", type=int, default=4)
@@ -38,8 +39,8 @@ def main():
 
     torch.set_num_threads(args.threads)
     torch.manual_seed(0)
-    tok = BPETokenizer.load(args.tok_path)
     model, _ = model_from_ckpt(args.ckpt, map_location=args.device)
+    tok = resolve_tokenizer(model, args.tok_path)
     ids = torch.tensor([tok.encode(args.prompt)], device=args.device)
 
     t0 = time.time()
