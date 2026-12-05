@@ -141,10 +141,11 @@ def show_history():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default="checkpoints/procai_v3.pt")
-    ap.add_argument("--tok_path", default="checkpoints/bpe_v3_12000.json")
+    ap.add_argument("--tok_path", default=None,
+                    help="BPE vocab (default: embedded in release ckpt, else v3)")
     ap.add_argument("--n", type=int, default=12)
     ap.add_argument("--dtype", default="fp32", choices=["auto", "fp32", "bf16", "int8"],
-                    help="fp32 keeps the tracked 18/53; auto = bf16 on cuda")
+                    help="fp32 is what the tracked numbers use; auto = bf16 on cuda")
     ap.add_argument("--device", default="cpu", choices=["auto", "cpu", "cuda"],
                     help="cuda only makes this benchmark ~7x faster to run; the "
                          "score is the same (greedy, no sampling)")
@@ -158,13 +159,13 @@ def main():
 
     torch.set_num_threads(os.cpu_count() or 16)
     torch.set_num_interop_threads(1)
-    from procai.bpe import BPETokenizer
+    from procai.bpe import resolve_tokenizer
     from procai.torch_model import apply_dtype, model_from_ckpt
     dev = args.device
     if dev == "auto":
         dev = "cuda" if torch.cuda.is_available() else "cpu"
-    tok = BPETokenizer.load(args.tok_path)
     model, ck = model_from_ckpt(args.ckpt, map_location=dev)
+    tok = resolve_tokenizer(model, args.tok_path)
     model = apply_dtype(model, args.dtype)
     print(f"ckpt step={ck.get('step')} cfg={ck['cfg']} device={dev} dtype={args.dtype}")
 

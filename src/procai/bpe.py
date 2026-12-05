@@ -55,3 +55,13 @@ def ensure_bpe(corpus_path, save_path="checkpoints/bpe_tokenizer.json", vocab_si
     t = BPETokenizer(tok)
     print(f"BPE trained: vocab={t.vocab_size}")
     return t
+
+
+def resolve_tokenizer(model, tok_path, default="checkpoints/bpe_v3_12000.json"):
+    """--tok_path wins; else the tokenizer embedded in a release checkpoint; else the default."""
+    if tok_path is None and getattr(model, "tokenizer_json", None):
+        return BPETokenizer.from_json(model.tokenizer_json)
+    path = tok_path or default
+    if not os.path.exists(path):
+        raise SystemExit(f"tokenizer not found: {path} (pass --tok_path)")
+    return BPETokenizer.load(path)
