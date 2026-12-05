@@ -1,4 +1,4 @@
-# ProcAI - research idea lab (a new kind of intelligence)
+# ProcAI - research idea lab
 
 Rules: every idea must name the weakness it attacks plus a metric
 reachable in ~2 weeks on CPU. Otherwise it is poetry, not invention.

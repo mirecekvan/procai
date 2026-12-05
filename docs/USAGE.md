@@ -3,19 +3,20 @@
 ## Generate
 
 ```bash
-.venv/bin/python chat.py --ckpt checkpoints/procai_v3.pt \
-  --tok_path checkpoints/bpe_v3_12000.json --prompt "Hello" --n 200
+.venv/bin/python chat.py --ckpt release/procai_v3_1_bf16.pt --prompt "Hello" --n 200
 ```
+
+The release file embeds the digit tokenizer, so no `--tok_path` is needed.
 
 The prompt is fed by `ProcLM.prefill` in parallel chunks of `--prefill_chunk`
 (default 1024); `--prefill_chunk 0` streams it one token at a time instead.
 Same state math and (verified) the same text either way, so the only reason to
 set it to 0 is to reproduce the old numbers.
 
-`--dtype bf16` is ~1.4x faster per token (VAL 2.107 vs 2.111) but flips one of
-the 53 greedy tasks, 17 instead of 18 - fine for chatting, not for a tracked
-number, which is why every eval script defaults to fp32. `--dtype int8` is
-1.3x for +0.15 VAL. For bulk generation use `--k N` (or
+`--dtype bf16` is ~1.4x faster per token and matches fp32 on every tracked v3.1 number
+(36/53, 34 FIRST), so the bf16 file is the release default. (On the v3 base bf16 flipped
+one greedy task, 17 instead of 18 - which is why every eval script still defaults to fp32.)
+`--dtype int8` is 1.3x for +0.15 VAL. For bulk generation use `--k N` (or
 `procai.sample.generate_batched`): k streams per step, exact.
 
 ### CPU / GPU switcher
@@ -43,7 +44,7 @@ $ chat.py --device cuda --k 8 --prompt "..." --n 200
 ```
 
 `eval.py` and `eval_reason.py` take the same `--device`; the 53-task score is
-identical on both (18/53) and runs 30 s -> 11 s on the GPU.
+identical on both (36/53 on v3.1) and runs 30 s -> 11 s on the GPU.
 
 ## Save, restore and fork a conversation
 
@@ -53,7 +54,9 @@ independent of how long the conversation was. `procai.state` writes it to a file
 and reads it back; `repeat_state` branches one conversation into k.
 
 ```bash
-python scripts/state_demo.py --prompt "The history of science shows that " --k 4
+python scripts/state_demo.py --ckpt release/procai_v3_1_fp32.pt \
+  --tok_path checkpoints/bpe_v3_12000_digits.json \
+  --prompt "The history of science shows that " --k 4
 ```
 
 The demo feeds the prompt once, saves the state, restores it, and checks that the

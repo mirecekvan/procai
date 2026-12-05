@@ -4,7 +4,9 @@ Where the v3 model stands, how it got there, and what is still broken.
 
 ## Current state
 
-**The model in use is v3: `checkpoints/procai_v3.pt`, 93.0M params.**
+**The model in use is v3.1: `release/procai_v3_1_bf16.pt`, 93.0M params** - the v3 base below plus
+14,500 answer-only continuation steps (see `docs/REASONING_PLAN.md`). The table describes the v3 base;
+architecture and speeds are unchanged in v3.1.
 
 | item | value |
 |---|---|
@@ -75,9 +77,8 @@ Status of the 2026-09-28 list after the restore/review pass:
 2. **The SFT script was lost; `sft.py` is a reconstruction.** Same job shape as
    `logs/sft1.log` (800 steps, weights-only output), but hyper-parameters are
    defaults, not the original's, and it has not been checked against sft1.
-3. **`procai-dash.service` / `dashboard.py`: not restored.** No spec survives
-   (only the traceback spam). The unit stays disabled; delete
-   `~/.config/systemd/user/procai-dash.service` if you do not want it back.
+3. **The `procai-dash` dashboard was not restored.** No spec survives (only the traceback spam);
+   training and the best-VAL watcher are unaffected.
 4. **Fixed:** the best-VAL watcher used to exit on its step target before checking
    the last VAL line, which is why step 120000 (VAL 2.111) never reached
    `procai_v3_best.pt`. `scripts/best_watch.sh` now does the best-check first and
@@ -85,15 +86,11 @@ Status of the 2026-09-28 list after the restore/review pass:
 5. Generation quality is the active bottleneck: 18/53 *substring* tasks (see
    `docs/TRAINING.md` Evaluate for the strict score), arithmetic still near zero, GSM8K
    pass@4 = 3.5%. `docs/ideas.md` tracks the bets.
-6. **Restore status.** The weights, corpora and token caches that went to the
-   trash on 2026-09-28 were put back on 2026-10-26 (nothing is left in the trash
-   for this project). Still gone: the original 14,438-line `logs/train_v3.log`
-   (overwritten by `procai-train.service`'s restart loop), the old `.venv/`
-   (recreate it per `docs/TRAINING.md` Setup), and `data/rft_traces.jsonl` / `procai_v3_rft2.pt`, which
-   never existed (the rft2 run died at `kept=2`). `procai-train.service` is
-   **disabled**: v3 finished at step 120000, and the unit's `systemd-inhibit`
-   wrapper also fails with "Access denied" outside an interactive session, so
-   re-enable it only after fixing that.
+6. **Restore status (2026-10-26).** The weights, corpora and token caches deleted on 2026-09-28 were
+   recovered. Still gone: the original 14,438-line `logs/train_v3.log` (overwritten by the trainer's
+   restart loop), the old `.venv/` (recreate it per `docs/TRAINING.md` Setup), and `data/rft_traces.jsonl` /
+   `procai_v3_rft2.pt`, which never existed (the rft2 run died at `kept=2`). Training finished at
+   step 120000; the `procai-train` unit stays disabled.
 7. **Earlier docs overstated the v3 token count** (3.93B, i.e. batch x accum x
    seqlen). `train_torch.py` splits `--batch` into `--accum` micro-batches, so a
    step is 16 x 1024 = 16,384 tokens and the run saw 1.97B tokens. CPU-era
