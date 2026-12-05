@@ -23,6 +23,7 @@ logs/*.log
 
 # Local scratch
 .freebuff/
+scripts/local/
 
 # Secrets (never commit tokens)
 .env
