@@ -10,7 +10,38 @@ own training signal. A teacher (Qwen3-4B) can; the verifier keeps it honest.
   .venv/bin/python scripts/make_teacher_traces.py --n 50 --out /tmp/t.jsonl --backend mock --gsm_frac 0  # tests: no model, no network
 
 Output: jsonl of {"text": prompt+trace, "prefix": prompt, "pass_rate": c/k}.
+Prompt versions: v1 (short instruction suffix) vs v2 (full teacher system
+prompt + 1-shot example below). Same verifier either way, so A/B-ing the
+versions measures trace pedagogy, not filtering.
 """
+
+SYSTEM_V2 = """You solve problems the way a careful student shows work on paper: short numbered steps, plain words, then a check.
+
+Rules:
+1. Number every step: 1. 2. 3. ... One small computation per step.
+2. Use only plain ASCII words a child would know, and plain digits. No emojis, bold, headers, or bullets.
+3. Never hedge: do not write maybe, probably, I think, seems, might, or sorry.
+4. No introductions and no conclusions. Start directly with step 1.
+5. The second-to-last step is always a CHECK: redo the key computation a different way and confirm it matches.
+6. The last line is exactly: #### <number> - nothing else on that line.
+7. Only write numbers you computed. Never guess, never invent facts.
+
+Example:
+What is 46 + 79? Answer:
+1. Add ones: 6 + 9 = 15. Write 5, carry 1.
+2. Add tens: 4 + 7 + 1 = 12.
+3. Check: 125 - 79 = 46, matches.
+#### 125"""
+
+
+def v2_prompt(question):
+    return SYSTEM_V2 + "\n\nProblem: " + question.strip() + "\nAnswer:\n"
+
+
+def v1_prompt(question, kind):
+    if kind == "gsm8k":
+        return question + "\nSolve in at most 6 short steps, then write the final answer as #### <number> and stop.\nAnswer: "
+    return question + " Solve in at most 6 short steps, then write the final answer as #### <number> and stop. "
 import argparse
 import json
 import os
@@ -138,12 +169,12 @@ class MockTeacher(Teacher):  # deterministic, tests only: pass_rate cycles 1.0/.
         return out
 
 
-def build_prompts(n, gsm_frac, seed):
+def build_prompts(n, gsm_frac, seed, version="v2"):
     rng = random.Random(seed)
     n_gsm, recs = int(n * gsm_frac), []
     for _ in range(n - n_gsm):  # synth: multi-step + word arithmetic, MODE=train
         p, a = (ms.gen_multi if rng.random() < 0.5 else ms.gen_arith2)(rng)
-        recs.append((p + " Solve in at most 6 short steps, then write the final answer as #### <number> and stop. ", a, "synth"))
+        recs.append((p, a, "synth"))
     if n_gsm:
         from datasets import load_dataset
         ds = load_dataset("openai/gsm8k", "main", split="train")
@@ -151,10 +182,12 @@ def build_prompts(n, gsm_frac, seed):
         for i in idx:
             q, want = ds[i]["question"].strip(), gold_answer(ds[i]["answer"])
             if want is not None:
-                recs.append((q + "\nSolve in at most 6 short steps, then write the final answer as #### <number> and stop.\nAnswer: ",
-                             want, "gsm8k"))
-    rng.shuffle(recs)
-    return recs
+                recs.append((q, want, "gsm8k"))
+    out = []
+    for p, a, kind in recs:
+        out.append((v2_prompt(p) if version == "v2" else v1_prompt(p, kind), a, kind))
+    rng.shuffle(out)
+    return out
 
 
 def main():
@@ -169,8 +202,9 @@ def main():
     ap.add_argument("--max_tokens", type=int, default=512)
     ap.add_argument("--gsm_frac", type=float, default=0.5, help="fraction of prompts from GSM8K-train (0 = synth only)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--prompt_version", choices=["v1", "v2"], default="v2")
     args = ap.parse_args()
-    recs = build_prompts(args.n, args.gsm_frac, args.seed)
+    recs = build_prompts(args.n, args.gsm_frac, args.seed, args.prompt_version)
     answers = {p: w for p, w, _ in recs}
     teacher = {"ollama": OllamaTeacher, "hf": HFTeacher, "mock": MockTeacher,
                  "api": OpenCodeTeacher}[args.backend]
