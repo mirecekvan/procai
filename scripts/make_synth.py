@@ -251,6 +251,73 @@ ARITH_TIERS = {"add2": lambda r: _add(r, 99), "sub2": lambda r: _sub(r, 99), "ad
                "div": _div, "sum3": _add3, "prec": _prec}
 
 
+def _trace_add_text(a, b):
+    """Pure formatter: addition columns least-significant first, zero-padded to max width.
+
+    `4827+3956` -> prefix `What is 4827 + 3956? Work:`, continuation
+    `7+6+0=13 2+5+1=8 8+9+0=17 4+3+1=8 Answer: 8783`. Each column is
+    da+db+carry_in=total (total 0-19, carry_out implicit: 1 iff total>9). No
+    overflow column: 999+999 traces 3 columns and the leading `1` of `1998`
+    is the final carry, which the model must prepend."""
+    ncols = max(len(str(a)), len(str(b)))
+    carry, cols = 0, []
+    for i in range(ncols):
+        da, db = (a // 10 ** i) % 10, (b // 10 ** i) % 10
+        t = da + db + carry
+        cols.append(f"{da}+{db}+{carry}={t}")
+        carry = int(t > 9)
+    return f"What is {a} + {b}? Work:", f"{' '.join(cols)} Answer: {a + b}"
+
+
+def _trace_sub_text(a, b):
+    """Pure formatter: subtraction columns least-significant first (a>=b).
+
+    `824-457` -> `4-7-0=7 2-5-1=6 8-4-1=3 Answer: 367`. Each column is
+    da-db-borrow_in=(diff mod 10), borrow_out implicit (1 iff da-db-borrow<0).
+    Zero-padded to max width; a leading `0` column (e.g. 100-7) means the
+    answer has fewer digits than the columns."""
+    ncols = max(len(str(a)), len(str(b)))
+    borrow, cols = 0, []
+    for i in range(ncols):
+        da, db = (a // 10 ** i) % 10, (b // 10 ** i) % 10
+        d = da - db - borrow
+        cols.append(f"{da}-{db}-{borrow}={d % 10}")
+        borrow = int(d < 0)
+    return f"What is {a} - {b}? Work:", f"{' '.join(cols)} Answer: {a - b}"
+
+
+def _trace_add(rng, hi=None):
+    hi = hi or (99 if rng.random() < 0.55 else 999)
+    a, b = _balanced(rng, hi, False)
+    return ("+", tuple(sorted((a, b)))), _trace_add_text(a, b)
+
+
+def _trace_sub(rng, hi=None):
+    hi = hi or (99 if rng.random() < 0.55 else 999)
+    a, b = _balanced(rng, hi, True)
+    return ("-", (a, b)), _trace_sub_text(a, b)
+
+
+def gen_trace(rng):
+    """Work-mode scratchpad: fixed-shape least-significant-column-first traces.
+
+    Addition: `What is 4827 + 3956? Work: 7+6+0=13 2+5+1=8 8+9+0=17 4+3+1=8
+    Answer: 8783` (columns ones->thousands, da+db+carry_in=total, carry implicit;
+    unequal lengths zero-padded: 45+7 -> `5+7+0=12 4+0+1=5 Answer: 52`).
+    Subtraction: `What is 824 - 457? Work: 4-7-0=7 2-5-1=6 8-4-1=3 Answer: 367`
+    (diff mod 10, borrow implicit). Token-clean on the digit tokenizer (single
+    tokens ` 7`,`+`,`6`,`+`,`0`,`=`,`1`,`3`,` Answer`,`:`, 7-8 tokens/column).
+    Training operands are hi<=999 ONLY (<=3 digits; 4+ digits NEVER generated,
+    keeping the length test pure); keys reuse ("+"/"-") so the hash-held-out
+    slice is shared with direct mode. Prefix ends after `Work:`.
+
+    Explicit non-prediction: direct-mode add4 (scripts/eval_arith.py, `What is
+    A + B? Answer:` with 4-digit operands) is expected to stay ~0 after trace
+    training. The trace teaches the Work format, not direct length generalisation.
+    """
+    return _until(rng, _trace_add if rng.random() < 0.5 else _trace_sub)
+
+
 def gen_arith(rng):
     fn = rng.choices([_add, _sub, _mul, _div, _add3], [28, 25, 20, 15, 12])[0]
     return _until(rng, fn)
@@ -376,6 +443,141 @@ def gen_recall(rng):
     return f"The password is {' '.join(ws)}. The password is {' '.join(ws[:2])}", ws[2]
 
 
+# --- gapped recall: distance curriculum (paper 2609.16183) ---
+# Frozen distractor filler: pottery-workshop prose, DISJOINT from longctx_check
+# FILLER_TEXT (science prose). No digits; avoids NOUNS/COLORS/OBJECTS/THINGS/
+# PLACES/NAMES/ITEMS/DAYS/MONTHS vocab and every EVAL_PROMPTS substring (checked).
+GAP_FILLER_SENTENCES = [
+    "The potter shapes wet clay on the turning wheel each morning.",
+    "Fresh glaze waits in covered jars beside the studio wall.",
+    "Thick dust settles over the unused molds and tools.",
+    "The apprentice wipes the workbench after every long shift.",
+    "Soft light falls through the high narrow panes at noon.",
+    "Clay dust hangs gently in the still warm air.",
+    "The kiln cools slowly through the quiet night hours.",
+    "Finished vases line the wooden racks along the corridor.",
+    "The master checks each rim for chips and rough edges.",
+    "A damp cloth covers the half formed bowls nearby.",
+    "Pale slip pools around the base of the tall jug.",
+    "The wheel hums steady while the hands guide the form.",
+    "New batches rest under plastic sheets until they stiffen.",
+    "The studio orders fresh pigment from the distant supplier.",
+    "Careful notes record each heating cycle and its steady outcome.",
+    "Dull thuds echo from the wedging room next door.",
+    "Rows of mugs and saucers wait for their glaze.",
+    "A quiet radio plays low behind the mixing bench.",
+    "The floor stays damp near the wide washing trough.",
+    "Thick gloves hang beside the heavy apron on its peg.",
+    "The potter trims the foot of each leather hard pot.",
+    "Small test tiles show how the glaze will settle.",
+    "Evening settles over the rooftops while the kiln still glows.",
+    "Morning brings new orders and the promise of steady work.",
+]
+GAP_PLACES = ["shed", "vault", "gate", "storage unit", "bike lock", "garage", "cellar", "boathouse"]
+GAP_MAX_TOK = 512
+GAP_TOK_PER_WORD = 1.62  # measured 369 tok / 228 w on bpe_v3_12000_digits
+
+
+def _gap_filler(rng, gap_tok):
+    """Frozen-distractor filler of ~gap_tok tokens: tile GAP_FILLER_SENTENCES whole
+    (always ends at a sentence end, cf. longctx_check sec 6 snap-back)."""
+    if gap_tok < 4:
+        return ""  # true gap~0: the curriculum's easy end is adjacent, like gen_recall
+    target = int(gap_tok / GAP_TOK_PER_WORD)
+    if target < 3:
+        return ""
+    start = rng.randrange(len(GAP_FILLER_SENTENCES))
+    words, i = [], 0
+    while len(words) < target:
+        words.extend(GAP_FILLER_SENTENCES[(start + i) % len(GAP_FILLER_SENTENCES)].split())
+        i += 1
+    return " ".join(words)
+
+
+def _recall_gap_inner(rng):
+    r = rng.random()
+    gap_tok = rng.randint(0, GAP_MAX_TOK)  # uniform [0, 512]: the distance curriculum
+    filler = _gap_filler(rng, gap_tok)
+    if r < 0.50:  # numeric code: 4-digit, disjoint by length from the probe's 5-digit NEEDLE_CODES
+        place = pick(rng, GAP_PLACES)
+        code = str(rng.randint(1000, 9999))
+        t = rng.randrange(4)
+        needle = (f"The {place} code is {code}." if t == 0 else
+                  f"The combination for the {place} is {code}." if t == 1 else
+                  f"Note: the {place} opens with {code}." if t == 2 else
+                  f"Reminder: {place} code {code}.")
+        t = rng.randrange(4)
+        query = (f"The {place} code is" if t == 0 else
+                 f"The combination for the {place} is" if t == 1 else
+                 f"The {place} opens with" if t == 2 else
+                 f"What is the {place} code? Answer:")
+        key, ans = ("rgc", place, code), code
+    elif r < 0.80:  # word list: singular NOUNS + list headers, never the eval's plural Meeting-notes list
+        k = rng.randint(4, 7)
+        ws = rng.sample(NOUNS, k)
+        items = ", ".join(ws)
+        t = rng.randrange(3)
+        needle = (f"Supply list: {items}." if t == 0 else
+                  f"Inventory: {items}." if t == 1 else f"Packing note: {items}.")
+        ords = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh"]
+        if rng.random() < 0.3:
+            t = rng.randrange(3)
+            query = ("The last item was" if t == 0 else "What was the last item? Answer:" if t == 1
+                     else f"Item {k} on the list was")
+            key, ans = ("rgl", tuple(ws), -1), ws[-1]
+        else:
+            j = rng.randrange(min(k, 5))
+            t = rng.randrange(3)
+            query = (f"The {ords[j]} item was" if t == 0 else f"What was the {ords[j]} item? Answer:"
+                     if t == 1 else f"Item {j + 1} on the list was")
+            key, ans = ("rgl", tuple(ws), j), ws[j]
+    else:  # crate: "crate", never the eval's "box", so no EVAL_PROMPTS substring can match
+        c1, c2 = rng.sample(COLORS, 2)
+        o1, o2 = rng.sample(OBJECTS, 2)
+        art = lambda w: "an" if w[0] in "aeiou" else "a"
+        first = rng.random() < 0.5
+        c, o = (c1, o1) if first else (c2, o2)
+        if rng.random() < 0.5:
+            needle = (f"The {c1} crate holds {art(o1)} {o1}. "
+                      f"The {c2} crate holds {art(o2)} {o2}.")
+        else:
+            needle = (f"Stored: {art(o1)} {o1} in the {c1} crate, "
+                      f"{art(o2)} {o2} in the {c2} crate.")
+        t = rng.randrange(3)
+        query = (f"The {c} crate holds {art(o)}" if t == 0 else
+                 f"The {c} crate contains {art(o)}" if t == 1 else
+                 f"What is in the {c} crate? Answer:")
+        key, ans = ("rgb", c1, o1, c2, o2, first), o
+    prefix = needle if not filler else f"{needle} {filler}"
+    return key, (f"{prefix} {query}", ans, gap_tok)
+
+
+def gen_recall_gap(rng):
+    """Gapped recall: needle fact + frozen-distractor gap (uniform 0-512 tok) + query.
+
+    Motivation (paper 2609.16183): fixed-state recurrences fail gapped recall because
+    training never shows gaps (interference under sparse supervision); a distance
+    curriculum (gap uniform [0, max], success-gated ramp) fixes it 0.02 -> 1.00.
+    ProcAI's gen_recall glues fact+query adjacent (gap~0); this family teaches
+    retrieval across interference.
+
+    Format reuses longctx_check section 6 (NEEDLE + FILLER + QUESTION) with DISJOINT
+    content: 4-digit codes (probe uses 5-digit NEEDLE_CODES), crate/list paraphrases,
+    pottery-workshop GAP_FILLER_SENTENCES (probe uses science FILLER_TEXT). Same fact,
+    varied needle/question wording (Lee et al. hybrid-memory paraphrase finding).
+    Keys ("rgc"/"rgl"/"rgb") go through usable(), so the 10% hash-held-out slice is
+    never generated; EVAL_PROMPTS/EVAL_FULL substrings are dropped in main().
+
+    Returns (prefix, answer, gap_tok) for {"text", "prefix", "gap"} rows; prefix ends
+    at the query so answer-masked training puts loss on the answer only.
+
+    Build:
+      .venv/bin/python scripts/make_synth.py --profile recall --n 200000 --out data/synth_recall.jsonl
+      .venv/bin/python scripts/build_synth_masked.py data/synth_recall.jsonl data/synth_recall
+    """
+    return _until(rng, _recall_gap_inner)
+
+
 FAMILIES = [(gen_arith, 28), (gen_multi, 10), (gen_arith2, 12), (gen_fact, 8), (gen_seq, 9), (gen_common, 7), (gen_recall, 20)]
 # stage 2: the same families, numbers-heavy (profile "arith"); facts / common stay as format keepers
 PROFILES = {"default": FAMILIES,
@@ -383,7 +585,14 @@ PROFILES = {"default": FAMILIES,
             "mixed": [(gen_arith, 26), (gen_multi, 8), (gen_arith2, 8), (gen_fact, 16), (gen_seq, 10),
                       (gen_common, 18), (gen_recall, 14)],
             "arith": [(gen_arith, 52), (gen_multi, 16), (gen_arith2, 14), (gen_seq, 6), (gen_recall, 8),
-                      (gen_fact, 2), (gen_common, 2)]}
+                      (gen_fact, 2), (gen_common, 2)],
+            # Work-mode scratchpad experiment: trace-heavy; direct-mode add4 expected to stay ~0
+            "trace": [(gen_trace, 62), (gen_arith, 12), (gen_multi, 8), (gen_arith2, 6), (gen_seq, 4),
+                      (gen_recall, 6), (gen_fact, 1), (gen_common, 1)],
+            # Gapped-recall distance curriculum + direct-answer keepers (adjacent recall,
+            # fact, common, seq hold the short-answer format while gaps are learned)
+            "recall": [(gen_recall_gap, 60), (gen_recall, 15), (gen_fact, 10),
+                       (gen_common, 10), (gen_seq, 5)]}
 
 
 def main():
@@ -405,8 +614,15 @@ def main():
         written = 0
         while written < args.n:
             fn = rng.choices(gens, weights)[0]
-            p, a = fn(rng)
-            end = "." if (rng.random() < 0.25 and not a.isdigit() and not p.endswith(",")) else ""
+            res = fn(rng)
+            if len(res) == 3:  # gen_recall_gap: (prefix, answer, gap_tok)
+                p, a, gap = res
+                extra = {"gap": gap}
+            else:
+                p, a = res
+                extra = {}
+            end = "." if (rng.random() < 0.25 and not a.isdigit() and not p.endswith(",")
+                          and not p.endswith("Work:")) else ""
             text = f"{p} {a}{end}"
             low = text.lower()
             # an eval item, or a text that CONTAINS an eval prompt or prompt+answer (a longer sequence
@@ -414,7 +630,7 @@ def main():
             if any(e in low for e in EVAL_PROMPTS) or any(e in low for e in EVAL_FULL):
                 dropped += 1
                 continue
-            f.write(json.dumps({"text": text, "prefix": p}) + "\n")
+            f.write(json.dumps({"text": text, "prefix": p, **extra}) + "\n")
             counts[fn.__name__] += 1
             written += 1
     print(f"wrote {written} examples to {args.out}; dropped {dropped} that equalled an eval item")
