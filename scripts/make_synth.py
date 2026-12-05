@@ -28,6 +28,7 @@ EVAL_FULL = {(p + " " + w).strip().lower() for p, w, _ in TASKS}
 
 NAMES_F = ["Mia", "Lisa", "Emma", "Sara", "Nina", "Eva", "Zoe", "Ella", "Ruby", "Lucy", "Hana", "Kate"]
 NAMES_M = ["Tom", "Ben", "Max", "Sam", "Leo", "Jack", "Adam", "Noah", "Finn", "Oscar", "Peter", "Dan"]
+NAMES = NAMES_F + NAMES_M
 ITEMS = ["apples", "pears", "cookies", "marbles", "stickers", "books", "pencils", "coins", "cards",
          "candies", "shells", "stamps", "balloons", "oranges", "eggs", "cups", "toys", "flowers"]
 COLORS = ["red", "blue", "green", "yellow", "white", "black", "pink", "orange", "purple"]
@@ -578,6 +579,380 @@ def gen_recall_gap(rng):
     return _until(rng, _recall_gap_inner)
 
 
+# --- v4 families (spec section 4-5): math3 / entail / explain_mc / qa_abs ---
+# Same conventions: _inner returns (key, (q, gold)) via _until; digits in
+# questions; gold recomputed honestly (no arithmetic inside f-strings).
+
+DISTRACTOR = "It is Tuesday."
+
+
+def _math3_inner(rng):
+    n = pick(rng, NAMES)
+    it = pick(rng, ITEMS)
+    t = rng.randrange(4)
+    if t == 0:  # buy bags, then give away
+        a = rng.randint(2, 200)
+        b = rng.randint(2, 9)
+        per = rng.randint(2, 12)
+        bag_total = b * per
+        total = a + bag_total
+        c = rng.randint(1, total - 1)
+        gold = total - c
+        q = (f"{n} has {a} {it}. {pron(n)} buys {b} bags with {per} {it} each, "
+             f"then gives away {c}. How many {it} now?")
+        return ("m3", 0, a, b, per, c), (q, str(gold))
+    if t == 1:  # price x qty + fee - discount
+        qty = rng.randint(2, 30)
+        price = rng.randint(2, 25)
+        fee = rng.randint(1, 50)
+        subtotal = qty * price
+        with_fee = subtotal + fee
+        disc = rng.randint(1, with_fee - 1)
+        gold = with_fee - disc
+        q = (f"{n} buys {qty} {it} at {price} coins each and pays a {fee} coin fee, "
+             f"then gets a {disc} coin discount. How many coins in total?")
+        return ("m3", 1, qty, price, fee, disc), (q, str(gold))
+    if t == 2:  # give away, double, split evenly (built backwards so it divides)
+        each = rng.randint(2, 50)
+        s = rng.randint(2, 6)
+        g = rng.randint(1, 50)
+        double_total = each * s
+        if double_total % 2 == 1:
+            each = each + 1
+            double_total = each * s
+        base = double_total // 2
+        a = base + g
+        left = a - g
+        doubled = left * 2
+        gold = doubled // s
+        q = (f"{n} has {a} {it}. {pron(n)} gives away {g}, doubles what is left, "
+             f"then splits the pile equally into {s} boxes. How many {it} in each box?")
+        return ("m3", 2, a, g, s), (q, str(gold))
+    # buy more, eat some, find some
+    a = rng.randint(2, 200)
+    b = rng.randint(1, 100)
+    mid = a + b
+    c = rng.randint(1, mid - 1)
+    d = rng.randint(1, 100)
+    left = mid - c
+    gold = left + d
+    q = (f"{n} has {a} {it}. {pron(n)} buys {b} more, eats {c}, then finds {d}. "
+         f"How many {it} now?")
+    return ("m3", 3, a, b, c, d), (q, str(gold))
+
+
+def gen_math3(rng):
+    """3-op word problems; operands <= 999; distractor sentence 50%."""
+    q, gold = _until(rng, _math3_inner)
+    if rng.random() < 0.5:  # wording only, not part of key (cf. recall_gap)
+        q = DISTRACTOR + " " + q
+    return (q, gold)
+
+
+ENTAIL_ADJ = ["taller", "older", "faster", "heavier", "bigger", "longer"]
+ENTAIL_HAS = [("spiders", "spider", "8 legs", "6 legs"), ("dogs", "dog", "4 legs", "6 legs"),
+              ("birds", "bird", "2 legs", "4 legs"), ("ants", "ant", "6 legs", "8 legs"),
+              ("cats", "cat", "4 legs", "2 legs"), ("beetles", "beetle", "6 legs", "8 legs"),
+              ("horses", "horse", "4 legs", "2 legs"), ("crabs", "crab", "10 legs", "8 legs"),
+              ("birds", "bird", "feathers", "fur"), ("fish", "fish", "gills", "lungs")]
+ENTAIL_ISA = [("robins", "robin", "birds", "fish"), ("salmon", "salmon", "fish", "birds"),
+              ("roses", "rose", "flowers", "trees"), ("oaks", "oak", "trees", "flowers"),
+              ("bees", "bee", "insects", "birds"), ("whales", "whale", "mammals", "fish")]
+ENTAIL_WHO = ["Pip", "Rex", "Momo", "Kit", "Zed", "Lulu"]
+ENTAIL_IF = [("it rains", "the grass is wet", "the grass is dry"),
+             ("it snows", "the road is white", "the road is dry"),
+             ("the bell rings", "class is over", "class goes on"),
+             ("the lamp is on", "the room is bright", "the room stays dark"),
+             ("the oven is hot", "the bread bakes", "the bread stays cold"),
+             ("a plant gets water", "it stays green", "it turns brown"),
+             ("{n} is at school", "{n} is not at home", "{n} is at home"),
+             ("{n} is asleep", "{n} is quiet", "{n} is singing")]
+
+
+def _art(w):
+    return "an" if w[0] in "aeiou" else "a"
+
+
+def _entail_inner(rng):
+    sub = rng.randrange(3)
+    yes = rng.random() < 0.5  # polarity NOT in key: facts held out together
+    if sub == 0:  # transitive comparison chain
+        a, b, c = rng.sample(NAMES, 3)
+        adj = pick(rng, ENTAIL_ADJ)
+        ai = ENTAIL_ADJ.index(adj)
+        if yes:
+            q = (f"{a} is {adj} than {b}. {b} is {adj} than {c}. "
+                 f"Is {a} {adj} than {c}? Answer YES or NO:")
+            return ("ent", 0, a, b, c, ai), (q, "YES")
+        q = (f"{a} is {adj} than {b}. {b} is {adj} than {c}. "
+             f"Is {c} {adj} than {a}? Answer YES or NO:")
+        return ("ent", 0, a, b, c, ai), (q, "NO")
+    if sub == 1:  # category syllogism
+        if rng.random() < 0.6:
+            i = rng.randrange(len(ENTAIL_HAS))
+            plural, sing, attr_t, attr_f = ENTAIL_HAS[i]
+            owner = pick(rng, NAMES)
+            asked = attr_t if yes else attr_f
+            q = (f"All {plural} have {attr_t}. {owner} has a pet {sing}. "
+                 f"Does the {sing} have {asked}? Answer YES or NO:")
+            return ("ent", 1, i, owner), (q, "YES" if yes else "NO")
+        i = rng.randrange(len(ENTAIL_ISA))
+        plural, sing, cat_t, cat_f = ENTAIL_ISA[i]
+        who = pick(rng, ENTAIL_WHO)
+        asked = cat_t if yes else cat_f
+        q = (f"All {plural} are {cat_t}. {who} is {_art(sing)} {sing}. "
+             f"Is {who} {_art(asked)} {asked}? Answer YES or NO:")
+        return ("ent", 1, "isa", i, who), (q, "YES" if yes else "NO")
+    # if-then with stated rule (modus ponens; NO asks the incompatible opposite)
+    i = rng.randrange(len(ENTAIL_IF))
+    ant, cons, not_cons = ENTAIL_IF[i]
+    extra = ()
+    if "{n}" in ant:  # person rule: slot a name so no rule is fully held out
+        who = pick(rng, NAMES)
+        ant, cons, not_cons = ant.format(n=who), cons.format(n=who), not_cons.format(n=who)
+        extra = (who,)
+    ant_cap = ant[0].upper() + ant[1:]
+    asked = cons if yes else not_cons
+    q = (f"If {ant}, {cons}. {ant_cap}. Is it true that {asked}? Answer YES or NO:")
+    return ("ent", 2, i) + extra, (q, "YES" if yes else "NO")
+
+
+def gen_entail(rng):
+    """Grade-school logic: chains / syllogisms / if-then; gold exactly YES/NO."""
+    return _until(rng, _entail_inner)
+
+
+# WHY as multiple choice: (question variants, correct, wrong-but-tempting).
+# Wrong answers are often TRUE but not the reason, or a common misconception
+# (cold water, sun circling earth). 10-year-old science only.
+EXPLAIN_MC = [
+    (("Ice floats on water. Why?", "Why does ice float on water?"),
+     "Ice floats because it is less dense than water.", "Ice feels colder than water."),
+    (("Day and night happen. Why?",),
+     "The Earth spins around.", "The Sun moves around the Earth."),
+    (("Seasons change. Why?", "Why do seasons change?"),
+     "The Earth tilts as it goes around the Sun.", "The Sun gets hotter in summer."),
+    (("Shadows happen. Why?",),
+     "Light is blocked by something.", "Darkness comes out of things."),
+    (("Iron rusts in rain. Why?",),
+     "Iron reacts with air and water.", "Iron gets tired in the rain."),
+    (("We chew food. Why?", "Why do we chew food?"),
+     "Small pieces are easier to digest.", "Cold food tastes better."),
+    (("Water turns to ice in the freezer. Why?",),
+     "Cold takes heat away so water hardens.", "The freezer paints water white."),
+    (("Magnets stick to the fridge. Why?",),
+     "Magnets pull on iron in the door.", "Magnets are sticky like glue."),
+    (("Echoes happen. Why?",),
+     "Sound bounces off walls.", "Walls make their own sound."),
+    (("Rain falls from clouds. Why?",),
+     "Water drops grow heavy and fall.", "Birds squeeze the clouds."),
+    (("Plants are green. Why?",),
+     "Green color helps catch sunlight.", "Plants drink green water."),
+    (("We sweat when hot. Why?", "Why do we sweat when hot?"),
+     "Sweat cools the skin as it dries.", "Sweat warms the skin."),
+    (("A ball falls down. Why?",),
+     "Gravity pulls it down.", "Air pushes it down."),
+    (("The Moon looks different shapes. Why?",),
+     "We see different lit parts as it moves.", "Clouds chew pieces off the Moon."),
+    (("Soap cleans hands. Why?",),
+     "Soap lifts dirt so water can wash it off.", "Soap burns dirt with heat."),
+    (("Bread rises. Why?",),
+     "Tiny bubbles grow inside the dough.", "The oven stretches the bread."),
+    (("We hear thunder after lightning. Why?", "Why do we hear thunder after lightning?"),
+     "Sound travels slower than light.", "Thunder waits its turn."),
+    (("Metal feels cold. Why?",),
+     "Metal takes heat from your hand fast.", "Metal makes cold air."),
+    (("Birds fly south in winter. Why?", "Why do birds fly south in winter?"),
+     "To find food and warmth.", "Because they like long trips."),
+    (("A cut stops bleeding. Why?",),
+     "Blood thickens and plugs the cut.", "Blood runs out."),
+    (("Stars twinkle. Why?", "Why do stars twinkle?"),
+     "Air moves the starlight on its way down.", "Stars blink their eyes."),
+    (("Ice melts in your hand. Why?",),
+     "Your hand warms the ice.", "Your hand squeezes water out."),
+    (("A plant bends toward light. Why?",),
+     "It grows toward light to catch more.", "Wind pushes it that way."),
+    (("Wool keeps you warm. Why?",),
+     "Wool traps warm air near your body.", "Wool makes its own heat."),
+    (("A boat floats. Why?",),
+     "It pushes aside enough water to hold it up.", "It is painted light colors."),
+    (("Sugar disappears in tea. Why?",),
+     "Sugar spreads tiny pieces through the tea.", "Heat eats the sugar."),
+    (("A mirror shows your face. Why?",),
+     "It bounces light back to your eyes.", "Pictures live inside mirrors."),
+    (("Leaves fall in autumn. Why?", "Why do leaves fall in autumn?"),
+     "Trees rest and drop leaves for winter.", "Leaves get too heavy."),
+    (("A balloon pops. Why?",),
+     "Air inside pushes too hard on the skin.", "Cold air outside breaks it."),
+    (("We shiver when cold. Why?", "Why do we shiver when cold?"),
+     "Shaking makes heat in muscles.", "Cold air shakes our bones."),
+    (("A rainbow appears. Why?",),
+     "Sunlight splits into colors in rain drops.", "The sky paints colors for fun."),
+    (("Ants march in a line. Why?", "Why do ants march in a line?"),
+     "They follow smell trails left by others.", "They hold hands."),
+    (("Milk sours. Why?",),
+     "Tiny germs grow and change the milk.", "Air paints it sour."),
+    (("A candle goes out when covered. Why?",),
+     "It uses up the air it needs to burn.", "The lid scares the flame."),
+    (("Our hearts beat faster when running. Why?",),
+     "Muscles need more blood fast.", "Running shakes the heart."),
+    (("Snow is white. Why?",),
+     "Tiny ice bits bounce all light back.", "Clouds paint it white."),
+    (("A door creaks. Why?",),
+     "Dry parts rub and shake.", "The door is talking."),
+    (("Fish have gills. Why?", "Why do fish have gills?"),
+     "Gills take air from water.", "Gills help fish taste food."),
+    (("Shadows are longer in the evening. Why?",),
+     "Low sun slants light sideways.", "Shadows stretch to sleep."),
+    (("We blink. Why?", "Why do we blink?"),
+     "Blinks wash and wet the eyes.", "Eyes need naps."),
+    (("A compass points north. Why?",),
+     "Its needle lines up with the Earth.", "It points to the nearest city."),
+    (("Bread gets hard when old. Why?",),
+     "Water leaves the bread.", "Bread grows bones."),
+]
+explain_mc = EXPLAIN_MC  # lowercase alias (spec names the family explain_mc)
+
+
+def _explain_mc_inner(rng):
+    i = rng.randrange(len(EXPLAIN_MC))
+    qs, correct, wrong = EXPLAIN_MC[i]
+    qi = rng.randrange(len(qs))
+    if rng.random() < 0.5:
+        q = f"{qs[qi]} A) {correct} B) {wrong} Answer:"
+        return ("emc", i, 0, qi), (q, "A")
+    q = f"{qs[qi]} A) {wrong} B) {correct} Answer:"
+    return ("emc", i, 1, qi), (q, "B")
+
+
+def gen_explain_mc(rng):
+    """WHY multiple choice; option order randomized, gold records it (A/B)."""
+    return _until(rng, _explain_mc_inner)
+
+
+def _abs_missing_inner(rng):
+    n = pick(rng, NAMES)
+    it = pick(rng, ITEMS)
+    t = rng.randrange(3)
+    if t == 0:  # bags deleted
+        a = rng.randint(2, 30)
+        per = rng.randint(2, 12)
+        q = (f"{n} has {a} {it}. {pron(n)} buys some bags with {per} {it} each. "
+             f"How many {it} now?")
+        return ("absm", 0, a, per), (q, "bags")
+    if t == 1:  # per-bag deleted
+        a = rng.randint(2, 30)
+        b = rng.randint(2, 9)
+        q = f"{n} has {a} {it}. {pron(n)} buys {b} bags of {it}. How many {it} now?"
+        return ("absm", 1, a, b), (q, "per_bag")
+    # start deleted
+    b = rng.randint(2, 9)
+    per = rng.randint(2, 12)
+    q = (f"{n} buys {b} bags with {per} {it} each. {pron(n)} already had some {it}. "
+         f"How many {it} now?")
+    return ("absm", 2, b, per), (q, "start")
+
+
+def gen_abs_missing(rng):
+    """One fact deleted; gold is the slot name (bags/per_bag/start)."""
+    return _until(rng, _abs_missing_inner)
+
+
+def _abs_contra_inner(rng):
+    n = pick(rng, NAMES)
+    it = pick(rng, ITEMS)
+    a = rng.randint(5, 30)
+    b = rng.randint(5, 30)
+    if a == b:
+        b = b + 1
+    q = (f"{n} has {a} {it}. {pron(n)} counts again and has {b} {it}. "
+         f"{pron(n)} buys no more. How many {it}?")
+    return ("absc", a, b), (q, "contradiction")
+
+
+def gen_abs_contra(rng):
+    """Two facts conflict; gold slot is 'contradiction'."""
+    return _until(rng, _abs_contra_inner)
+
+
+def _abs_unknown_inner(rng):
+    n = pick(rng, NAMES)
+    it = pick(rng, ITEMS)
+    m = pick(rng, NAMES)
+    while m == n:  # else the question would be answerable
+        m = pick(rng, NAMES)
+    a = rng.randint(2, 30)
+    q = f"{n} has {a} {it}. How many {it} does {m} have?"
+    return ("absu", a), (q, "unknown")
+
+
+def gen_abs_unknown(rng):
+    """Question asks about an entity never defined; gold slot is 'unknown'."""
+    return _until(rng, _abs_unknown_inner)
+
+
+def _abs_missing_twin_inner(rng):
+    n = pick(rng, NAMES)
+    it = pick(rng, ITEMS)
+    t = rng.randrange(3)
+    a = rng.randint(2, 30)
+    b = rng.randint(2, 9)
+    per = rng.randint(2, 12)
+    bag_total = b * per
+    gold = a + bag_total
+    if t == 2:  # same sentence order as the start-deleted template
+        q = (f"{n} buys {b} bags with {per} {it} each. {pron(n)} already had {a} {it}. "
+             f"How many {it} now?")
+        return ("abst", 2, a, b, per), (q, str(gold))
+    q = (f"{n} has {a} {it}. {pron(n)} buys {b} bags with {per} {it} each. "
+         f"How many {it} now?")
+    return ("abst", t, a, b, per), (q, str(gold))
+
+
+def gen_abs_missing_twin(rng):
+    """Answerable twin of gen_abs_missing (facts present, gold is a number)."""
+    return _until(rng, _abs_missing_twin_inner)
+
+
+def _abs_contra_twin_inner(rng):
+    n = pick(rng, NAMES)
+    it = pick(rng, ITEMS)
+    a = rng.randint(5, 30)
+    q = (f"{n} has {a} {it}. {pron(n)} counts again and has {a} {it}. "
+         f"{pron(n)} buys no more. How many {it}?")
+    return ("abst", 3, a), (q, str(a))
+
+
+def gen_abs_contra_twin(rng):
+    """Answerable twin of gen_abs_contra (recount agrees, gold is a number)."""
+    return _until(rng, _abs_contra_twin_inner)
+
+
+def _abs_unknown_twin_inner(rng):
+    n = pick(rng, NAMES)
+    it = pick(rng, ITEMS)
+    m = pick(rng, NAMES)
+    while m == n:
+        m = pick(rng, NAMES)
+    a = rng.randint(2, 30)
+    b = rng.randint(2, 30)
+    q = f"{n} has {a} {it}. {m} has {b} {it}. How many {it} does {m} have?"
+    return ("abst", 4, a, b), (q, str(b))
+
+
+def gen_abs_unknown_twin(rng):
+    """Answerable twin of gen_abs_unknown (facts present, gold is a number)."""
+    return _until(rng, _abs_unknown_twin_inner)
+
+
+def gen_qa_abs(rng):
+    """50/50 abstain vs same-shape answerable (anti-refusal-poisoning mix)."""
+    if rng.random() < 0.5:
+        return pick(rng, [gen_abs_missing, gen_abs_contra, gen_abs_unknown])(rng)
+    twins = [gen_abs_missing_twin, gen_abs_contra_twin, gen_abs_unknown_twin]
+    return pick(rng, twins)(rng)
+
+
 FAMILIES = [(gen_arith, 28), (gen_multi, 10), (gen_arith2, 12), (gen_fact, 8), (gen_seq, 9), (gen_common, 7), (gen_recall, 20)]
 # stage 2: the same families, numbers-heavy (profile "arith"); facts / common stay as format keepers
 PROFILES = {"default": FAMILIES,
@@ -593,6 +968,9 @@ PROFILES = {"default": FAMILIES,
             # fact, common, seq hold the short-answer format while gaps are learned)
             "recall": [(gen_recall_gap, 60), (gen_recall, 15), (gen_fact, 10),
                        (gen_common, 10), (gen_seq, 5)]}
+# v4 mix (spec section 5, synth-only slice; gsm8k comes from the teacher script)
+PROFILES["v4mix"] = [(gen_math3, 20), (gen_entail, 15), (gen_explain_mc, 10),
+                     (gen_qa_abs, 20), (gen_arith2, 5), (gen_multi, 5)]
 
 
 def main():
