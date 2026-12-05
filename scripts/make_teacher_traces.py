@@ -38,6 +38,34 @@ def v2_prompt(question):
     return SYSTEM_V2 + "\n\nProblem: " + question.strip() + "\nAnswer:\n"
 
 
+SYSTEM_V3 = """Show work in exactly this shape. Nothing before GIVEN, nothing after ####.
+
+GIVEN: <each fact as name = number unit, separated by ; >
+WANT: <unknown name (unit)>
+FIRST: <order: story order / times before plus / brackets first>
+1. <what>: <a> <op> <b> = <c> [unit]
+(more numbered steps, max 6, one = each)
+<k>. Check: <recompute the answer a different way> = <n> matches
+#### <number>
+
+Rules: plain words, no hedging, CHECK must recompute differently (never restate), #### line has digits only.
+
+Example:
+Problem: Mia has 4 apples. She buys 2 bags with 6 apples each. How many apples now?
+Answer with steps:
+GIVEN: start = 4 apples; bags = 2; per bag = 6 apples
+WANT: now (apples)
+FIRST: times before plus
+1. Bag apples: 2 * 6 = 12 apples.
+2. Total: 4 + 12 = 16 apples.
+3. Check: 6 + 6 + 4 = 16 matches total.
+#### 16"""
+
+
+def v3_prompt(question):
+    return SYSTEM_V3 + "\n\nProblem: " + question.strip() + "\nAnswer with steps:\n"
+
+
 def v1_prompt(question, kind):
     if kind == "gsm8k":
         return question + "\nSolve in at most 6 short steps, then write the final answer as #### <number> and stop.\nAnswer: "
@@ -57,21 +85,102 @@ import make_synth as ms  # noqa: E402
 ms.MODE = "train"  # NEVER the held-out slice: same discipline as make_synth.py
 
 
-def gold_answer(a):  # GSM8K #### verifier, same as rft.py
-    mm = re.search(r"####\s*(-?[\d,.]+)", a)
-    return mm.group(1).replace(",", "").strip() if mm else None
+def gold_answer(a):  # LAST #### wins (a trace may discuss then conclude)
+    mms = re.findall(r"####\s*(-?[0-9]+(?:\.[0-9]+)?)", a)
+    return mms[-1] if mms else None
 
 
-def last_number_ok(trace, want):  # fallback if no #### marker: CoT traces end with the answer
-    ms = re.findall(r"\d+", trace)
-    return bool(ms) and ms[-1] == want
+def norm_num(s):  # 0125 -> 125, 125.0 -> 125 (same value, one spelling)
+    s = s.strip()
+    neg = s.startswith("-")
+    if neg:
+        s = s[1:]
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    s = s.lstrip("0") or "0"
+    return ("-" if neg and s != "0" else "") + s
 
 
-def check_trace(trace, want):  # #### marker wins; else the last number written
+def check_trace(trace, want):
     g = gold_answer(trace)
-    if g is not None:
-        return g == want
-    return last_number_ok(trace, want)
+    if g is None:
+        return False  # strict: no #### = reject (no last-number fallback: it accepts poison)
+    return norm_num(g) == norm_num(want)
+
+
+_BANNED_WORDS = ("maybe", "probably", "perhaps", "possibly", "likely", "i think", "i believe",
+                 "seems", "appears", "might", "could", "should", "hopefully", "assuming",
+                 "sorry", "apologies", "okay", "hmm", "wait", "yep", "yeah", "trick")
+
+
+def format_ok(trace, version="v3"):
+    """Pedagogy gate: is this trace shaped well enough to teach from?"""
+    lines = [l for l in trace.strip().splitlines() if l.strip()]
+    if not lines or not re.fullmatch(r"#### -?\d+(\.\d+)?", lines[-1]):
+        return False
+    if sum(1 for l in lines if "####" in l) != 1:
+        return False
+    if version == "v1":
+        return True
+    if not any(re.match(r"\d+\.\s+Check:", l) or l.startswith("Check:") for l in lines):
+        return False
+    if version == "v2":
+        return lines[0].startswith("1.")
+    # v3 LEDGER: GIVEN/WANT/FIRST header, ASCII, banned words, one = per step
+    if not lines[0].startswith("GIVEN:"):
+        return False
+    try:
+        trace.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    if any(w in trace.lower() for w in _BANNED_WORDS):
+        return False
+    for l in lines:
+        if re.match(r"\d+\.\s", l) and "Check:" not in l and l.count("=") != 1:
+            return False
+    return True
+
+
+def _arith_eval(expr):
+    """Safe arithmetic eval (no names, no calls): + - * / and parens only."""
+    import ast
+    import operator
+    ops = {ast.Add: operator.add, ast.Sub: operator.sub,
+           ast.Mult: operator.mul, ast.Div: operator.truediv}
+
+    def ev(n):
+        if isinstance(n, ast.Constant):
+            return float(n.value)
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub):
+            return -ev(n.operand)
+        if isinstance(n, ast.BinOp) and type(n.op) in ops:
+            return ops[type(n.op)](ev(n.left), ev(n.right))
+        raise ValueError(f"bad node {type(n).__name__}")
+
+    return ev(ast.parse(expr, mode="eval").body)
+
+
+def equations_ok(trace):
+    """Every stepped equation recomputes in Python. Catches right-answer-wrong-steps."""
+    found = 0
+    for line in trace.strip().splitlines():
+        m = re.match(r"\d+\.\s*(?:Check:\s*)?(.*)", line.strip())
+        if not m:
+            continue
+        body = m.group(1)
+        for w, op in (("times", "*"), ("plus", "+"), ("minus", "-"), ("divided by", "/")):
+            body = body.replace(w, op)
+        frag = body.rsplit(":", 1)[-1]  # drop "Label:" prefix, keep the equation
+        mm = re.match(r"\s*(.+?)\s*=\s*(-?[\d.]+)", frag)
+        if not mm or not re.fullmatch(r"[\d\s+\-*/.()]+", mm.group(1)):
+            return False
+        try:
+            if abs(_arith_eval(mm.group(1)) - float(mm.group(2))) > 1e-9 * max(1.0, abs(float(mm.group(2)))):
+                return False
+        except Exception:
+            return False
+        found += 1
+    return found > 0
 
 
 class Teacher:
@@ -165,7 +274,8 @@ class MockTeacher(Teacher):  # deterministic, tests only: pass_rate cycles 1.0/.
         for j in range(k):
             ok = True if r == 0 else (j % 2 == 0) if r == 1 else (j == 0) if r == 2 else False
             v = want if ok else wrong
-            out.append(f"Working through it step by step, the result is {v}. #### {v}")
+            out.append(f"GIVEN: a = {v}\nWANT: x\nFIRST: story order\n"
+                       f"1. Value: 0 + {v} = {v}.\n2. Check: {v} - 0 = {v} matches.\n#### {v}")
         return out
 
 
@@ -183,9 +293,11 @@ def build_prompts(n, gsm_frac, seed, version="v2"):
             q, want = ds[i]["question"].strip(), gold_answer(ds[i]["answer"])
             if want is not None:
                 recs.append((q, want, "gsm8k"))
+    fmt = {"v1": (lambda p, k: v1_prompt(p, k)), "v2": (lambda p, k: v2_prompt(p)),
+           "v3": (lambda p, k: v3_prompt(p))}[version]
     out = []
     for p, a, kind in recs:
-        out.append((v2_prompt(p) if version == "v2" else v1_prompt(p, kind), a, kind))
+        out.append((fmt(p, kind), a, kind))
     rng.shuffle(out)
     return out
 
@@ -202,8 +314,13 @@ def main():
     ap.add_argument("--max_tokens", type=int, default=512)
     ap.add_argument("--gsm_frac", type=float, default=0.5, help="fraction of prompts from GSM8K-train (0 = synth only)")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--prompt_version", choices=["v1", "v2"], default="v2")
+    ap.add_argument("--prompt_version", choices=["v1", "v2", "v3"], default="v3")
+    ap.add_argument("--jobs", type=int, default=4,
+                    help="parallel generation workers (API/ollama backends; HF forced to 1)")
     args = ap.parse_args()
+    if args.backend == "hf" and args.jobs != 1:
+        print("note: --backend hf forces --jobs 1 (transformers generate is not thread-safe)")
+        args.jobs = 1
     recs = build_prompts(args.n, args.gsm_frac, args.seed, args.prompt_version)
     answers = {p: w for p, w, _ in recs}
     teacher = {"ollama": OllamaTeacher, "hf": HFTeacher, "mock": MockTeacher,
@@ -216,24 +333,50 @@ def main():
             kw["effort"] = args.effort
         teacher = teacher(**kw)
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
-    kept, tot_c, tot_k = 0, 0, 0
-    with open(args.out, "w") as f:
-        for i, (prompt, want, kind) in enumerate(recs):
+    from concurrent.futures import ThreadPoolExecutor
+
+    def valid(c, want):
+        return check_trace(c, want) and format_ok(c, args.prompt_version) and equations_ok(c)
+
+    def gen_one(rec):
+        prompt, want, kind = rec
+        try:
+            conts = teacher.sample(prompt, k=args.k, n=args.max_tokens, temp=args.temp)
+        except RuntimeError as e:
+            return ([], 0, 0, 0, f"skipped ({e})")
+        good = sorted([c for c in conts if valid(c, want)], key=len)[:2]  # keep best 2 shortest
+        rows = [(prompt, want, kind, c, len(good) / max(1, len(conts))) for c in good]
+        n_rat = 0
+        if not good and want:  # rationalization (STaR): retry WITH the gold answer
+            rprompt = (prompt + f"\n(The correct final answer is {want}. Show the steps that lead "
+                                f"to it, following the same Rules.)\n")
             try:
-                conts = teacher.sample(prompt, k=args.k, n=args.max_tokens, temp=args.temp)
-            except RuntimeError as e:
-                print(f"prompt {i} skipped ({e})", flush=True)
-                continue
-            good = [c for c in conts if check_trace(c, want)]
-            tot_c += len(good)
-            tot_k += len(conts)
-            if good:  # first correct wins, as in rft.py
-                f.write(json.dumps({"text": prompt + good[0], "prefix": prompt,
-                                    "pass_rate": len(good) / len(conts), "source": kind}) + "\n")
-                kept += 1
-            if (i + 1) % 25 == 0:
-                print(f"gen {i+1}/{len(recs)} kept={kept} pass@1={tot_c/max(1,tot_k):.2f}", flush=True)
-    print(f"kept {kept}/{len(recs)} first-correct traces -> {args.out} (pass@1 {tot_c/max(1,tot_k):.2f})")
+                conts2 = teacher.sample(rprompt, k=2, n=args.max_tokens, temp=args.temp)
+            except RuntimeError:
+                conts2 = []
+            good2 = sorted([c for c in conts2 if valid(c, want)], key=len)[:1]
+            rows += [(prompt, want, kind, c, 0.25) for c in good2]  # original prompt stored (hint stripped)
+            n_rat = len(good2)
+        return (rows, len(good), len(conts), n_rat, None)
+
+    kept, tot_c, tot_k, rat = 0, 0, 0, 0
+    with open(args.out, "w") as f:
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            for i, (rows, nc, nk, n_rat, err) in enumerate(pool.map(gen_one, recs)):
+                if err:
+                    print(f"prompt {i} {err}", flush=True)
+                    continue
+                tot_c += nc
+                tot_k += nk
+                rat += n_rat
+                for (prompt, want, kind, c, pr) in rows:
+                    f.write(json.dumps({"text": prompt + c, "prefix": prompt,
+                                        "pass_rate": pr, "source": kind}) + "\n")
+                    kept += 1
+                if (i + 1) % 25 == 0:
+                    print(f"gen {i+1}/{len(recs)} kept={kept} pass@1={tot_c/max(1,tot_k):.2f}", flush=True)
+    print(f"kept {kept} traces from {len(recs)} prompts -> {args.out} "
+          f"(pass@1 {tot_c/max(1,tot_k):.2f}, {rat} via rationalization)")
 
 
 if __name__ == "__main__":
