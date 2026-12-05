@@ -38,7 +38,7 @@ How it was found and what each stage did: [`docs/REASONING_PLAN.md`](docs/REASON
 A research artifact, not an assistant. It writes fluent English and then gets things wrong.
 
 * **Format was the biggest problem, and it is fixed.** The base model knew most answers but kept writing web
-  text instead of the answer (ranking the right answer first: 31/53; greedy: 17/53). Short answer-first training
+  text instead of the answer (ranking the right answer first: 31/53; greedy: 17/53 word-boundary). Short answer-first training
   moved it to 34/53.
 * **It computes short numbers, not numbers.** Held-out 2-3 digit add / subtract are 68-88 %, but products above
   12x12 are 25 %, division 30 %, and **4-digit addition is 1 of 40**: it learned a procedure for the sizes it was
@@ -83,7 +83,7 @@ From the release file (tokenizer embedded):
 
 ```bash
 PYTHONPATH=src python eval_reason.py --ckpt release/procai_v3_1_bf16.pt --device cpu        # 36/53, FIRST 34/53
-PYTHONPATH=src python scripts/eval_arith.py --ckpt release/procai_v3_1_bf16.pt --device cpu  # 252/400 held-out
+PYTHONPATH=src python scripts/eval_arith.py --ckpt release/procai_v3_1_bf16.pt --device cpu  # 253/400 held-out (252 on fp32)
 ```
 
 The rest needs local training checkpoints (`checkpoints/`, git-ignored):
@@ -102,11 +102,11 @@ python scripts/longctx_check.py          # prefill == step == forward, 1M-token 
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | speed, cost per million tokens, long-context behaviour |
 | [`docs/TRAINING.md`](docs/TRAINING.md) | setup, training command, data, evaluation, post-training |
 | [`docs/USAGE.md`](docs/USAGE.md) | generation, CPU vs GPU, dtypes |
-| [`docs/MODEL_CARD.md`](docs/MODEL_CARD.md) | draft model card for a weights release (files, measured results, limits, open licence questions) |
+| [`docs/MODEL_CARD.md`](docs/MODEL_CARD.md) | model card for the weights release (files, measured results, limits, licence) |
 | [`docs/REASONING_PLAN.md`](docs/REASONING_PLAN.md) | why the base failed the 53 tasks, what fixed it, stage-by-stage numbers |
-| [`docs/STATUS.md`](docs/STATUS.md) | v3 base results, model lineage, known gaps |
+| [`docs/STATUS.md`](docs/STATUS.md) | results, model lineage, known gaps |
 | [`docs/ideas.md`](docs/ideas.md) | experiment log: bets, parked ideas, verdict numbers |
 
 ## License
 
-MIT, see [`LICENSE`](LICENSE).
+Code: MIT, see [`LICENSE`](LICENSE). Weights: Apache-2.0 (see [`docs/MODEL_CARD.md`](docs/MODEL_CARD.md)).
