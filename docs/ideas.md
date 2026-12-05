@@ -21,13 +21,19 @@ Three things are true at once and they define the next move:
    optimizers beyond Muon) has now failed a pilot. The corpus is the lever
    that is still unspent: `data/reasoning_bpe_v3_12000` (731M train / 15M val
    tokens, built 2026-09-21) is **tokenized, frozen and never trained on**.
+   (Update 2026-11-02: the #11 pilot below spent this exact lever and it was
+   a domain shift, not a gain. The corpus lever that *did* work was different:
+   synthetic answer-only tasks plus replay - see #16.)
 2. **Arithmetic and multi-step reasoning are the hole**, not knowledge:
    seq 7/10 and fact 6/14 vs arith 1/8 and arith2 0/6. The model can recall
-   and complete patterns, it cannot compute.
+   and complete patterns, it cannot compute. (Update 2026-11-02: v3.1 shrank
+   this hole without closing it - held-out 2-3 digit add/subtract are 68-88 %,
+   but products past 12x12 and 4-digit addition still fail. See #16.)
 3. **Post-training is starved by its own data.** RFT pass@4 on GSM8K is 3.5%
    (14 correct traces from 400 problems x 4 samples). RFT round 1 cost ~55 min
    of GPU and scored 17/53, one *below* the base. The loop is fine; the yield
    is not. Until pass@k is high enough to matter, RFT is not the lever.
+   (Still true after v3.1 - RFT was never run on it.)
 
 ## Active candidates
 
@@ -73,7 +79,9 @@ Three things are true at once and they define the next move:
    Weakness: every step teaches too little. Metric: VAL/hour. Profile done:
    matmuls at hardware ceiling, OOM (not tok/s) is the binding constraint.
    Verdict so far: the per-step-densification well is dry at 93M. Stop
-   optimizing the step, start changing the data (#11).
+   optimizing the step, start changing the data (#11). (Update 2026-11-02:
+   #11 piloted negative. The data change that worked instead was synthetic
+   answer-only tasks - see #16.)
 9. **A completely new training loop (instead of backprop)** - backprop eats
    memory (stores all activations); forward-only methods use O(1) memory,
    which means 10x bigger batches on the same laptop. Candidates:
@@ -94,7 +102,7 @@ Three things are true at once and they define the next move:
    NOTE 2026-09-28: generation is no longer the bottleneck - rft.py batches k
    streams per step now (exact, ~4x on the 3070: ~54 min -> ~13 min for
    400x4x150), so a "raise k to 16" probe is cheap on wall clock. The open
-   question is still the 3.5% yield.
+   question is still the 3.5% yield. (Still open - v3.1 never ran RFT.)
 11. **The corpus is the unspent lever (QUEUED NEXT)** - the reasoning mix
    `data/reasoning_bpe_v3_12000` (731M train / 15.0M val tokens over 1.59M
    docs, frozen split 2026-09-21, of which 7,459 are GSM8K solutions) is
@@ -192,7 +200,8 @@ decode -9%, fresh lineage + full retrain; buys distance, not reliability);
 long-term memory, new arch); (d) more params/corpus, which is what the floor is
 actually asking for. Status: infrastructure ready, bet NOT placed - the corpus
 (#11) still outranks it, and (2) says a memory trick is treating the wrong
-symptom.
+symptom. (Update 2026-12-05: #11 has since piloted negative, so this ranking
+no longer holds - but nothing has taken its place yet.)
 
 ## 15. Long context: the cheapest experiment that would settle it (QUEUED)
 
@@ -218,3 +227,17 @@ If it stays 0/3, the wall is the *readout*, not the reach (the 6/10 floor says
 it is), and no window size will help: then stop, and spend the time on the
 corpus and on parameters. Cost: 2-3 days, no new lineage, and the negative
 result is worth as much as the positive one. Status: queued, not started.
+
+## 16. Answer-only continuation with digit-split numbers (DONE 2026-11-02)
+
+This one did not come from the list above - it came from the diagnosis in
+`docs/REASONING_PLAN.md` (the base knew the answers but wrote web text instead:
+ranked-first 31/53, greedy 17/53; plus irregular number tokens and zero arithmetic).
+Fix, in stages from v3 step 120000: digit-split tokenizer, 2.4M synthetic task
+examples with the 53 tasks held out, loss on the answer only, replay of the
+original corpus. Result: 53 tasks 18 -> **36** (FIRST 15 -> 34), held-out
+arithmetic 9 -> **252/400**, digit-free loss +5 % perplexity. A fourth balanced
+stage gained nothing (35/33, within noise) - stopped there. This is the v3.1
+release. Lesson for the list above: the lever was never more clever steps (#8)
+or more web-shaped tokens (#11) - it was the training *signal* (mask the
+question, grade the answer) plus aligned number tokens.
