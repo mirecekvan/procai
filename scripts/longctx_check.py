@@ -12,6 +12,11 @@ Sections (run all by default, pick with --sections):
                before the fix) and a real-v3 prefill+generate past 8192.
   4 bench    - prefill throughput at the v3 shape, chunk-size sweep, and the
                projection to a 1M-token prompt.
+  5 e2e      - the same text from the old token-by-token path and the new
+               prefill path, on a short and a 9k-token prompt.
+  6 needle   - feedable vs usable: one secret code in frozen filler, the
+               exact-recall curve by distance and context length.
+  7 decode   - decode throughput: dtype x batch, aggregate tok/s.
 
 Usage:
   PYTHONPATH=src .venv/bin/python scripts/longctx_check.py
@@ -25,9 +30,9 @@ import traceback
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-import torch  # noqa: E402
+import torch
 
-from procai.torch_model import (ProcLMv2, SlidingWindowAttn, _rope_apply,  # noqa: E402
+from procai.torch_model import (ProcLMv2, SlidingWindowAttn, _rope_apply,
                                 model_from_ckpt)
 
 LEGACY_ROPE_MAX = 8192  # the removed table ceiling, kept here as the reference
@@ -82,14 +87,13 @@ def sec_rope(dev):
     attn = SlidingWindowAttn(64, heads=4, window=64).to(dev).eval()
     dh = attn.dh
     torch.manual_seed(0)
-    q = torch.randn(1, 4, 1, dh, device=dev)
     direct = getattr(tm, "_rope_direct", None)  # None before the fix
     print(f"  module has _rope_direct (no table, no ceiling): {direct is not None}")
     print("  NOTE pre-fix mechanism: cos[pos:pos+1] is EMPTY past ROPE_MAX, cos.view(1,1,-1,dh/2)"
           "\n        resolves to [1,1,0,dh/2], broadcasting silently zeroes the token axis ->"
           "\n        q/k become length 0 and forward_step dies on the output reshape.")
 
-    sub(f"probe q [1,H,T=3,dh] at absolute pos, legacy table slice vs direct angles")
+    sub("probe q [1,H,T=3,dh] at absolute pos, legacy table slice vs direct angles")
     print(f"  {'pos':>9}  {'legacy table slice':<46} {'direct angles':<26} "
           f"{'SlidingWindowAttn.forward_step':<44} |legacy-direct|")
     for pos in (0, 1, 4096, LEGACY_ROPE_MAX - 1, LEGACY_ROPE_MAX, 100_000, 1_000_000):
@@ -123,13 +127,13 @@ def sec_rope(dev):
                                                        and ref.shape == newr.shape) else "n/a"
         print(f"  {pos:>9}  {leg:<46} {new:<26} {step:<44} {d}")
 
-    sub("state size per token (v3: 14 PGLR blocks d=640, 2 attn blocks, 8 heads x 512 window)")
-    d, heads, win, n_pglr, k = 640, 8, 512, 14, 4
+    sub("state size, per conversation (v3/v3.1: 14 PGLR blocks d=640, 2 attn blocks, 8 heads x 512 window)")
+    d, heads, win, n_pglr, n_blocks, k = 640, 8, 512, 14, 16, 4
     n_h = n_pglr * d
-    n_conv = n_pglr * (k - 1) * d
+    n_conv = n_blocks * (k - 1) * d  # every block keeps a conv buffer, incl. the 2 attention blocks
     n_kv = 2 * 2 * heads * win * (d // heads)
     tot = n_h + n_conv + n_kv
-    for nm, n in (("recurrence h (14 x 640)", n_h), ("conv buffers (14 x 3 x 640)", n_conv),
+    for nm, n in (("recurrence h (14 x 640)", n_h), ("conv buffers (16 x 3 x 640)", n_conv),
                   ("KV cache, both attn blocks (2 * k * v * 8 * 512 * 80)", n_kv)):
         print(f"  {nm:<50} {n:>9,}  {n/tot*100:5.1f}%")
     print(f"  {'TOTAL':<50} {tot:>9,}")
@@ -194,7 +198,7 @@ def sec_prefill(dev, ckpt="checkpoints/procai_v3.pt"):
         lg, _ = m3.prefill(ids, None, chunk=500, last_only=False)
         d = float((lg - ref).abs().max())
         top1 = float((lg.argmax(-1) == ref.argmax(-1)).float().mean()) * 100
-        a, st = m3.prefill(ids[:, :700], None, chunk=500)
+        _, st = m3.prefill(ids[:, :700], None, chunk=500)
         b, _ = m3.prefill(ids[:, 700:], st, chunk=500)
         full, _ = m3.prefill(ids, None, chunk=1500)
         d2 = float((b - full).abs().max())
@@ -205,7 +209,7 @@ def sec_prefill(dev, ckpt="checkpoints/procai_v3.pt"):
 
 # --------------------------------------------------------------- 3: long
 @torch.no_grad()
-def sec_long(dev, ckpt="checkpoints/procai_v3.pt"):
+def sec_long(dev, ckpt="checkpoints/procai_v3.pt", tok_path=None):
     head("3. decode past position 8192")
     sub("tiny (random) model, genuine sequential decode 0 -> 8300 (no state surgery)")
     model = tiny_model(dev)
@@ -229,9 +233,9 @@ def sec_long(dev, ckpt="checkpoints/procai_v3.pt"):
     if not hasattr(m3, "prefill"):
         print("  prefill: ABSENT -> prompt can only be streamed token by token")
         return
-    from procai.bpe import BPETokenizer
-    tok = BPETokenizer.load("checkpoints/bpe_v3_12000.json")
-    text = open("docs/BENCHMARKS.md").read()
+    from procai.bpe import resolve_tokenizer
+    tok = resolve_tokenizer(m3, tok_path)
+    text = FILLER_TEXT
     while len(tok.encode(text)) < 8300:
         text += "\n" + text  # synthetic filler, then append real English at the end
     ids = tok.encode(text)[:8300]
@@ -294,16 +298,16 @@ def sec_bench(dev, tokens, seqlen_chunk, batch=1, ckpt="checkpoints/procai_v3.pt
 
 # ------------------------------------------------------------ 5: end-to-end
 @torch.no_grad()
-def sec_e2e(dev, ckpt="checkpoints/procai_v3.pt", n=60):
+def sec_e2e(dev, ckpt="checkpoints/procai_v3.pt", n=60, tok_path=None):
     head("5. end-to-end: the same text from the old token-by-token path and the new prefill path")
     m3, _ = v3_model(dev, ckpt)
     if m3 is None:
         return
     import numpy as onp
-    from procai.bpe import BPETokenizer
+    from procai.bpe import resolve_tokenizer
     from procai.sample import generate_stateful
-    tok = BPETokenizer.load("checkpoints/bpe_v3_12000.json")
-    base = open("docs/BENCHMARKS.md").read()
+    tok = resolve_tokenizer(m3, tok_path)
+    base = FILLER_TEXT
     long_prompt = base
     while len(tok.encode(long_prompt)) < 9000:  # past the old 8192 wall
         long_prompt += "\n" + base
@@ -376,7 +380,7 @@ habit: write down what you actually did, not what you meant to do.
 
 # ---------------------------------------------------------- 6: needle probe
 @torch.no_grad()
-def sec_needle(dev, ckpt="checkpoints/procai_v3.pt", lengths=None, back_list=None):
+def sec_needle(dev, ckpt="checkpoints/procai_v3.pt", lengths=None, back_list=None, tok_path=None):
     """What context length is actually USABLE (not just feedable)?
 
     The RoPE fix removed the crash; it did not add memory. This measures the
@@ -387,8 +391,8 @@ def sec_needle(dev, ckpt="checkpoints/procai_v3.pt", lengths=None, back_list=Non
     m, _ = v3_model(dev, ckpt)
     if m is None:
         return
-    from procai.bpe import BPETokenizer
-    tok = BPETokenizer.load("checkpoints/bpe_v3_12000.json")
+    from procai.bpe import resolve_tokenizer
+    tok = resolve_tokenizer(m, tok_path)
     stream = tok.encode(FILLER_TEXT)                     # frozen, see FILLER_TEXT
     qid = tok.encode(QUESTION)
     DOT = next(i for i in stream if tok.decode([i]) == ".")   # bare full stop
@@ -454,7 +458,7 @@ def sec_decode(dev, ckpt="checkpoints/procai_v3.pt", batches=(1, 4, 8, 16, 32, 6
     Every layer's streaming state is [B, ...], so B streams read the weights
     once per step instead of B times. Exact - no approximation.
     """
-    head("7. decode throughput: dtype x batch (aggregate tok/s, CPU)")
+    head(f"7. decode throughput: dtype x batch (aggregate tok/s, {dev})")
     from procai.torch_model import apply_dtype, model_from_ckpt
     if not os.path.exists(ckpt):
         print("  no checkpoint found")
@@ -483,6 +487,8 @@ def main():
     ap.add_argument("--sections", default="1,2,3,4,5,6,7")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--ckpt", default="checkpoints/procai_v3.pt")
+    ap.add_argument("--tok_path", default=None,
+                    help="BPE vocab (default: embedded in release ckpt, else v3)")
     ap.add_argument("--threads", type=int, default=14)
     ap.add_argument("--bench-tokens", type=int, default=262144)
     ap.add_argument("--bench-chunks", default="512,1024,2048,4096")
@@ -499,14 +505,14 @@ def main():
     if "2" in secs:
         sec_prefill(dev, a.ckpt)
     if "3" in secs:
-        sec_long(dev, a.ckpt)
+        sec_long(dev, a.ckpt, a.tok_path)
     if "4" in secs:
         sec_bench(dev, a.bench_tokens, [int(x) for x in a.bench_chunks.split(",")],
                   a.batch, a.ckpt)
     if "5" in secs:
-        sec_e2e(dev, a.ckpt, a.gen_tokens)
+        sec_e2e(dev, a.ckpt, a.gen_tokens, a.tok_path)
     if "6" in secs:
-        sec_needle(dev, a.ckpt)
+        sec_needle(dev, a.ckpt, tok_path=a.tok_path)
     if "7" in secs:
         sec_decode(dev, a.ckpt)
     print("\ndone.")

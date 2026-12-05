@@ -1,5 +1,6 @@
 """RFT loop: generate K solutions per verifiable problem (v3 base, GPU),
 keep only checker-correct traces, train on those. Post-training phase 1.
+Verdict: starved (GSM8K pass@4 3.5%), round 1 scored 17/53, one below base - see docs/STATUS.md, ideas #10.
 
 Usage:
   .venv/bin/python rft.py --problems 200 --k 4 --rounds 1   # pilot
@@ -34,7 +35,7 @@ def gold_answer(a):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", default="checkpoints/procai_v3_best.pt")
+    ap.add_argument("--ckpt", default="checkpoints/procai_v3.pt")
     ap.add_argument("--tok_path", default="checkpoints/bpe_v3_12000.json")
     ap.add_argument("--out", default="checkpoints/procai_v3_rft1.pt")
     ap.add_argument("--problems", type=int, default=200)
@@ -47,12 +48,14 @@ def main():
                     help="write kept traces to jsonl and exit (no training)")
     ap.add_argument("--traces_in", default=None,
                     help="train from traces jsonl files (comma-separated), skip generation")
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default="auto")
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--force", action="store_true",
                     help="allow --out to overwrite an existing checkpoint")
     args = ap.parse_args()
+    if args.device == "auto":
+        args.device = "cuda" if torch.cuda.is_available() else "cpu"
 
     if not args.traces_out and os.path.exists(args.out) and not args.force:
         raise SystemExit(f"{args.out} already exists - pass a new --out (the default is "
@@ -66,7 +69,10 @@ def main():
     vocab = model.E.num_embeddings
     print(f"base step={ck.get('step')}, params={model.n_params()/1e6:.1f}M on {args.device}")
 
-    ds = load_dataset("openai/gsm8k", "main", split="train")
+    try:
+        ds = load_dataset("openai/gsm8k", "main", split="train")
+    except Exception as e:
+        raise SystemExit(f"need GSM8K from the Hub (pip install datasets + network): {str(e)[:150]}")
     pool = [d for d in ds][:args.problems]
     if args.nshards > 1:
         pool = [d for i, d in enumerate(pool) if i % args.nshards == args.shard]

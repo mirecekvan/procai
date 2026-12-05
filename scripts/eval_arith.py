@@ -6,7 +6,7 @@ a memorised training example. Scored by the FIRST number the model writes: echoi
 question or listing numbers earns nothing. Tiers beyond the trained range (add4/mul beyond
 25) measure whether an algorithm was learned rather than a table.
 
-  PYTHONPATH=src .venv/bin/python scripts/eval_arith.py --ckpt checkpoints/procai_v3.pt
+  PYTHONPATH=src .venv/bin/python scripts/eval_arith.py --ckpt release/procai_v3_1_bf16.pt --device cpu  # 253/400 held-out
   (release files embed the tokenizer; training checkpoints need their --tok_path)
 """
 import argparse
@@ -57,11 +57,16 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default="checkpoints/procai_v3.pt")
     ap.add_argument("--tok_path", default=None,
-                    help="BPE vocab (default: embedded in release ckpt, else v3)")
-    ap.add_argument("--device", default="cuda")
+                    help="BPE vocab (default: embedded in release ckpt, else v3; pass ..._digits.json for night/stage ckpts)")
+    ap.add_argument("--device", default="auto")
     ap.add_argument("--per_tier", type=int, default=40)
     ap.add_argument("--show", type=int, default=2, help="failures to print per tier")
     args = ap.parse_args()
+    if args.device == "auto":
+        args.device = "cuda" if torch.cuda.is_available() else "cpu"
+    if not os.path.exists(args.ckpt):
+        raise SystemExit(f"{args.ckpt} not found - download the release (README Quickstart) "
+                         f"or pass --ckpt to a local training checkpoint")
     model, ck = model_from_ckpt(args.ckpt, map_location=args.device)
     tok = resolve_tokenizer(model, args.tok_path)
     print(f"ckpt {args.ckpt} step={ck.get('step')}  tokenizer {args.tok_path or 'embedded'}")

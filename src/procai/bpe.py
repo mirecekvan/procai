@@ -38,7 +38,7 @@ class BPETokenizer:
         return BPETokenizer(Tokenizer.from_str(text))
 
 
-def ensure_bpe(corpus_path, save_path="checkpoints/bpe_tokenizer.json", vocab_size=8000):
+def ensure_bpe(corpus_path, save_path="checkpoints/bpe_v3_12000.json", vocab_size=12000):
     if os.path.exists(save_path):
         t = BPETokenizer.load(save_path)
         if t.vocab_size == vocab_size:

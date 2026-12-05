@@ -8,6 +8,8 @@ integration (patch encoder instead of embedding lookup) is phase 2.
 
 Entropy model: byte n-gram (order N) with add-k smoothing over observed
 contexts only (sparse dict, no 256^N table). CPU-friendly, deterministic.
+
+Status: parked research, no callers yet (see docs/ARCHITECTURE.md code map).
 """
 import math
 from collections import defaultdict

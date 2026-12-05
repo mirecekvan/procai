@@ -16,14 +16,12 @@ Diagnosis only: it reads the 53 tasks, it never trains on them.
 import argparse
 import os
 import random
-import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 import torch
-import torch.nn.functional as F
 
 from eval_reason import TASKS, hit_strict
 from procai.bpe import BPETokenizer
@@ -67,10 +65,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default="checkpoints/procai_v3.pt")
     ap.add_argument("--tok_path", default="checkpoints/bpe_v3_12000.json")
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default="auto")
     ap.add_argument("--shots", type=int, default=3)
     args = ap.parse_args()
+    if args.device == "auto":
+        args.device = "cuda" if torch.cuda.is_available() else "cpu"
     dev = args.device
+    if not os.path.exists(args.ckpt):
+        raise SystemExit(f"{args.ckpt} not found (local training checkpoint; see docs/TRAINING.md)")
     tok = BPETokenizer.load(args.tok_path)
     model, ck = model_from_ckpt(args.ckpt, map_location=dev)
     print(f"ckpt {args.ckpt} step={ck.get('step')}")
@@ -81,7 +83,7 @@ def main():
         print(f"  {s!r:18s} -> {[tok.decode([i]) for i in tok.encode(s)]}")
 
     # A. decode offset
-    print("\n== A. decode offset in eval_reason.greedy_continue")
+    print("\n== A. decode offset in eval_reason.greedy_continue (pre-fix artifact; current code decodes new ids only)")
     p = TASKS[14][0]
     d = tok.decode(tok.encode(p))
     print(f"  prompt {p!r} (len {len(p)}), decode(encode(prompt)) = {d!r} (len {len(d)})")
@@ -118,7 +120,7 @@ def main():
     # C. few-shot greedy
     print(f"\n== C. greedy, {args.shots} solved examples of the same kind in front (leave-one-out)")
     rng = random.Random(0)
-    base_s = base_x = few_s = few_x = 0
+    base_s = few_s = 0
     per = {}
     for kind, items in kinds.items():
         for pr, w in items:

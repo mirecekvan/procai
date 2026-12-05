@@ -1,5 +1,5 @@
-"""Honest eval: validation loss on a held-out tail + generation speed.
-Usage: .venv/bin/python eval.py [--ckpt checkpoints/procai_v3.pt] [--batches 12]
+"""Honest eval: VAL on the frozen split (legacy tail fallback) + generation speed.
+Usage: .venv/bin/python eval.py [--ckpt release/procai_v3_1_bf16.pt] [--batches 12]
 
 Val set = frozen val split (see procai.cachev) when present, else last 512k
 tokens of the cache with a fixed seed -> comparable across ckpts.
@@ -24,8 +24,8 @@ VAL_TOKENS = 512 * 1024
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default="checkpoints/procai_v3.pt")
-    ap.add_argument("--tok_path", default="checkpoints/bpe_v3_12000.json",
-                    help="tokenizer for GEN speed test (must match ckpt vocab)")
+    ap.add_argument("--tok_path", default=None,
+                    help="tokenizer for GEN speed test (default: embedded in release ckpt, else v3)")
     ap.add_argument("--cache", default="data/train_v3full_bpe_v3_12000",
                     help="val token source: a frozen-split prefix or an .npy "
                          "(with or without the .npy suffix). Default is the v3 "
@@ -39,14 +39,17 @@ def main():
                     help="eval device: cpu (default, inference stays CPU) or cuda")
     ap.add_argument("--dtype", default="fp32", choices=["auto", "fp32", "bf16", "int8"],
                     help="inference precision (procai.torch_model.apply_dtype). "
-                         "fp32 keeps the tracked 2.111 number; bf16 measures 2.107")
+                         "fp32 keeps the tracked v3-base 2.111 (bf16 2.107); v3.1 replay-split 2.127 both dtypes")
     args = ap.parse_args()
+    if not os.path.exists(args.ckpt):
+        raise SystemExit(f"{args.ckpt} not found - download the release (README Quickstart) "
+                         f"or pass --ckpt to a local training checkpoint")
 
     nproc = os.cpu_count() or 16
     torch.set_num_threads(args.threads or nproc)
     torch.set_num_interop_threads(1)
 
-    from procai.bpe import BPETokenizer
+    from procai.bpe import resolve_tokenizer
     from procai.cachev import has_split, split_paths
     from procai.torch_model import apply_dtype, model_from_ckpt
 
@@ -112,11 +115,11 @@ def main():
     print(f"VAL loss={vl:.3f} ppl={onp.exp(vl):.1f} ({args.batches} batches, {dt:.0f}s)")
 
     # generation speed
-    tok = BPETokenizer.load(args.tok_path)
+    tok = resolve_tokenizer(model, args.tok_path)
     if tok.vocab_size != vocab:
         raise SystemExit(f"ERROR: tokenizer vocab {tok.vocab_size} != ckpt vocab "
                          f"{vocab} - wrong --tok_path for this checkpoint "
-                         f"(v3: checkpoints/bpe_v3_12000.json)")
+                         f"(v3: bpe_v3_12000.json; digit ckpts: bpe_v3_12000_digits.json or embedded)")
     out = tok.encode("The history of science shows that ")
     t0 = time.time()
     with torch.no_grad():

@@ -6,6 +6,7 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 STEPS=${STAGE3_STEPS:-134500}   # 5000 steps after stage 2's 129500
 [ -f checkpoints/procai_v3_stage2.pt ] || { echo "run scripts/stage2.sh first"; exit 1; }
+[ -f data/replay_digits_v3_train.npy ] || { echo "run scripts/overnight.sh first (replay cache)"; exit 1; }
 [ -f data/synth_v3_train.npy ] || { .venv/bin/python scripts/make_synth.py --profile arith --balance --seed 2 --n 2400000 --out data/synth_v3.jsonl \
     && .venv/bin/python scripts/build_synth_masked.py data/synth_v3.jsonl data/synth_v3; }
 [ -f checkpoints/procai_v3_stage3.pt ] || cp checkpoints/procai_v3_stage2.pt checkpoints/procai_v3_stage3.pt

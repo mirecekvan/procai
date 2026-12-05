@@ -17,6 +17,8 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", str(max(4, NPROC - 2)))
 
 
 def default_ckpt():
+    if os.path.exists("release/procai_v3_1_bf16.pt"):
+        return "release/procai_v3_1_bf16.pt"
     return "checkpoints/procai_v3.pt"
 
 
@@ -115,7 +117,7 @@ def main():
 
     ckpt = args.ckpt or default_ckpt()
     if not os.path.exists(ckpt):
-        print(f"No checkpoint at {ckpt}. Train one (see docs/TRAINING.md) or pass --ckpt/--tok_path.")
+        print(f"No checkpoint at {ckpt}. Download the release (see README Quickstart) or pass --ckpt/--tok_path.")
         return
     device = resolve_device(args.device)
     model = load_ckpt_torch(ckpt, device=device, dtype=args.dtype)

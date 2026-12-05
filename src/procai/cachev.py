@@ -12,7 +12,7 @@ changes unless explicitly rebuilt, so VAL is comparable forever.
 Documents are joined with an encoded "\\n\\n" boundary so the model never
 learns glued cross-document transitions.
 
-Outputs for prefix P (e.g. data/mix_best_bpe_mix8000):
+Outputs for prefix P (e.g. data/train_v3full_bpe_v3_12000):
   P_train.npy      int32 train tokens
   P_val.npy        int32 frozen val tokens
   P_manifest.json  counts, source file, sizes, tok file, created
@@ -107,8 +107,8 @@ def _tok_worker(args):
     return (side, idx, out, n_toks, n_docs)
 
 
-def build_split_cache(txt_path, tok, out_prefix, val_pct=2, batch_toks=1_000_000,
-                      max_tokens=None, workers=None, tok_path=None):
+def build_split_cache(txt_path, tok, out_prefix, tok_path, val_pct=2,
+                      max_tokens=None, workers=None):
     """Tokenize docs into frozen train/val npy files. Returns manifest.
 
     Streaming + int32 throughout (no full-text or int64 peaks). max_tokens
@@ -116,13 +116,12 @@ def build_split_cache(txt_path, tok, out_prefix, val_pct=2, batch_toks=1_000_000
     then encode) - for corpora bigger than RAM or training budget.
     workers: parallel tokenizer processes (default: all but 2 cores).
     Output is bit-identical regardless of worker count (ordered chunks).
+    tok_path: tokenizer file (workers load it; recorded in the manifest).
     """
     import multiprocessing as mp
     os.makedirs(os.path.dirname(out_prefix) or ".", exist_ok=True)
     if workers is None:
         workers = max(1, (os.cpu_count() or 4) - 2)
-    if tok_path is None:
-        tok_path = getattr(tok, "_save_path", None)
     t0 = time.time()
     keep_prob = 1.0
     if max_tokens:
@@ -160,8 +159,6 @@ def build_split_cache(txt_path, tok, out_prefix, val_pct=2, batch_toks=1_000_000
                 n_doc_t += 1
     print(f"split-cache: assigned train={n_doc_t} val={n_doc_v} skipped={n_skip} "
           f"({time.time()-t0:.0f}s), tokenizing on {workers} workers...", flush=True)
-    if tok_path is None:
-        raise ValueError("parallel build needs tok_path (tokenizer file)")
     check_tok = tok if not isinstance(tok, str) else None
     sep = list((check_tok or __import__("procai.bpe", fromlist=["BPETokenizer"])
                 .BPETokenizer.load(tok_path)).encode(SEP_TEXT))
@@ -218,7 +215,7 @@ def build_split_cache(txt_path, tok, out_prefix, val_pct=2, batch_toks=1_000_000
     except OSError:
         pass
     manifest = {
-        "txt": os.path.abspath(txt_path),
+        "txt": os.path.relpath(txt_path),
         "val_pct": val_pct,
         "boundary": SEP_TEXT,
         "docs_train": n_doc_t,

@@ -49,7 +49,7 @@ def sample_next_batch(logits, temp=0.8, top_k=40, top_p=0.0, rep_penalty=1.0, se
     draw) - that is why generate_stateful() is not routed through this.
     """
     l = logits.float() / max(temp, 1e-6)
-    B, V = l.shape
+    _, V = l.shape
     if rep_penalty != 1.0 and seen is not None and seen.numel():
         idx = seen.clamp(0, V - 1)                       # [B,S]
         vals = l.gather(1, idx)
@@ -98,7 +98,7 @@ def generate_batched(model, tok, prompts, k=1, n=150, temp=0.8, top_k=40, top_p=
     The streaming state is [B, ...] at every layer, so B streams cost ONE read
     of the 355 MiB of weights per step instead of B. That is the whole trick and
     it moves no numbers beyond float assoc. Measured on v3 / i7-11800H,
-    aggregate tok/s: fp32 61 (B=1) -> 310 (B=8); bf16 93 (B=1) -> 516 (B=32).
+    aggregate tok/s: fp32 60 (B=1) -> 1,500 (B=128); bf16 83 (B=1) -> 743 (B=128).
 
     This is THROUGHPUT, not latency: a single conversation still wants B=1. Use
     it for k samples of one prompt (RFT), batch jobs, or anything where you
@@ -157,7 +157,7 @@ def generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
     Bit-exact vs generate() up to float assoc (verified ~1e-7 on blocks).
 
     The prompt is fed by model.prefill in parallel chunks of prefill_chunk
-    tokens (same state math, GEMM speed instead of ~53 tok/s token-by-token);
+    tokens (same state math, GEMM speed instead of ~60 tok/s token-by-token);
     pass prefill_chunk=0 to stream the prompt one token at a time. Decoding
     after the prompt is always one token per step."""
     from procai.torch_model import model_device

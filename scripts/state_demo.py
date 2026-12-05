@@ -6,7 +6,7 @@
   3. fork the one saved state into k different continuations without re-reading
      the prompt
 
-  .venv/bin/python scripts/state_demo.py --prompt "The history of science shows that " --k 4
+  .venv/bin/python scripts/state_demo.py --ckpt release/procai_v3_1_bf16.pt --prompt "The history of science shows that " --k 4
 """
 import argparse
 import os
@@ -36,6 +36,9 @@ def main():
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--out", default=None, help="keep the state file here (default: temp, deleted)")
     args = ap.parse_args()
+    if not os.path.exists(args.ckpt):
+        raise SystemExit(f"{args.ckpt} not found - download the release (README Quickstart) "
+                         f"or pass --ckpt to a local training checkpoint")
 
     torch.set_num_threads(args.threads)
     torch.manual_seed(0)
@@ -54,10 +57,10 @@ def main():
 
     # 2. restore and continue; compare three greedy paths
     mem, _ = continue_from(model, states, logits, args.n, greedy=True)
-    st2, lg2, meta = load_state(path, args.device)
+    st2, lg2, _ = load_state(path, args.device)
     disk, _ = continue_from(model, st2, lg2, args.n, greedy=True)
     full = generate_batched(model, tok, args.prompt, k=1, n=args.n, greedy=True)[0]
-    txt_mem, txt_disk = tok.decode(tok.encode(args.prompt) + mem[0]), tok.decode(tok.encode(args.prompt) + disk[0])
+    txt_disk = tok.decode(tok.encode(args.prompt) + disk[0])
     print(f"restored == in-memory : {mem == disk}")
     print(f"restored == full path : {txt_disk == full}")
     if not (mem == disk and txt_disk == full):

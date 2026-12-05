@@ -24,8 +24,12 @@ def main():
     ap.add_argument("--tok_path", default="checkpoints/bpe_v3_12000.json")
     ap.add_argument("--windows", type=int, default=192)
     ap.add_argument("--seqlen", type=int, default=1024)
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default="auto")
     args = ap.parse_args()
+    if args.device == "auto":
+        args.device = "cuda" if torch.cuda.is_available() else "cpu"
+    if not os.path.exists(args.val):
+        raise SystemExit(f"{args.val} not found (local training cache; see docs/TRAINING.md Evaluate)")
     tok = BPETokenizer.load(args.tok_path)
     digit_ids = onp.array([i for i in range(tok.vocab_size) if re.search(r"\d", tok.tok.id_to_token(i) or "")])
     val = onp.load(args.val, mmap_mode="r")
