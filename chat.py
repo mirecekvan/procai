@@ -2,7 +2,7 @@
 Usage:
   .venv/bin/python chat.py --prompt "Hello" --n 300
   .venv/bin/python chat.py --device cpu --k 8 --prompt "Hello"   # 8 samples, one batch
-  (8k lineages: --ckpt checkpoints/procai_L12_mix.pt --tok_path checkpoints/bpe_mix8000.json)
+  (older 8k lineages are local-only; see docs/STATUS.md)
 """
 import argparse
 import os
@@ -88,7 +88,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default=None)
     ap.add_argument("--tok_path", default=None,
-                    help="BPE vocab (default: v3, checkpoints/bpe_v3_12000.json; 8k lineages: bpe_mix8000.json)")
+                    help="BPE vocab (default: embedded in release ckpt, else v3)")
     ap.add_argument("--prompt", default="Hello, who are you? ")
     ap.add_argument("--n", type=int, default=300)
     ap.add_argument("--temp", type=float, default=0.8)
