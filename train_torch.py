@@ -191,6 +191,15 @@ def main():
                     help="activation checkpointing per block: recompute (not store) "
                          "activations in backward. ~+20%% step time for much less "
                          "peak activation memory. OOM guard, default off.")
+    ap.add_argument("--loop_core", action="store_true",
+                    help="LoopCore-2: run core blocks 4-11 T=--loop_T times (shared "
+                         "weights) with the gated loop adapter (~2.5k new params). "
+                         "Requires --hybrid; pilot uses plain forward() only.")
+    ap.add_argument("--loop_freeze", action="store_true",
+                    help="with --loop_core: freeze E/nout/blocks 0-3,12-15, train "
+                         "core+adapter (+U per spec). Applied BEFORE optimizer build.")
+    ap.add_argument("--loop_T", type=int, default=2, choices=[1, 2],
+                    help="loop passes (2 = looped pilot; 1 = base-path parity check)")
     ap.add_argument("--ckpt", default="checkpoints/procai_v3.pt")
     ap.add_argument("--stop_at", type=int, default=None,
                     help="end the run at this step while the LR schedule keeps using "
@@ -319,6 +328,20 @@ def main():
         model.init_mtp(args.mtp, args.mtp_style)
         print(f"MTP: {args.mtp} extra heads ({args.mtp_style}), "
               f"params: {model.n_params()/1e6:.1f}M")
+    if args.loop_core and not args.hybrid:
+        raise SystemExit("--loop_core needs --hybrid (the v3.1 backbone)")
+    if args.loop_core and args.mtp:
+        raise SystemExit("--loop_core + --mtp untested (forward_mtp is base-path only)")
+    if args.loop_core:
+        model.init_loop(passes=args.loop_T)
+        print(f"loop: enabled (T={args.loop_T}, prelude 0-3, core 4-11, coda 12-15)")
+        if args.loop_freeze:
+            from procai.torch_model import freeze_for_loop
+            tr, fr = freeze_for_loop(model)
+            print(f"loop: frozen {fr/1e6:.1f}M, trainable {tr/1e6:.1f}M (core+adapter+U)")
+    if args.loop_core and args.compile:
+        print("WARN: --compile with --loop_core: the loop_stats side-channel "
+              "may not update under inductor (pilot: drop --compile)")
     raw_model = model  # state_dict always via raw (compile adds _orig_mod. prefix)
     raw_model.to(device)
     dev_type = "cuda" if args.device == "cuda" else "cpu"
@@ -395,11 +418,17 @@ def main():
                 own, have = set(raw_model.state_dict()), set(ck["sd"])
                 missing, unexpected = own - have, have - own
                 gap = {k for k in missing if k.endswith((".Wf.bias", ".Wi.bias"))}
+                loop_gap = {k for k in missing if "loop_" in k}
+                gap |= loop_gap
                 assert not (missing - gap) and not unexpected, \
                     f"ckpt/model mismatch: missing={sorted(missing - gap)[:5]} unexpected={sorted(unexpected)[:5]}"
                 raw_model.load_state_dict(ck["sd"], strict=False)
-                if gap:
-                    print(f"note: {len(gap)} gate biases start fresh (forget-bias upgrade)")
+                if gap - loop_gap:
+                    print(f"note: {len(gap - loop_gap)} gate biases start fresh (forget-bias upgrade)")
+                if loop_gap:
+                    print(f"note: loop adapter starts fresh ({len(loop_gap)} keys, ckpt predates LoopCore-2)")
+                if bool(ck.get("loop", False)) != bool(args.loop_core):
+                    print(f"note: ckpt loop={bool(ck.get('loop', False))} but this run loop={bool(args.loop_core)}")
                 if args.fresh_opt:
                     print("fresh optimizer (requested, weights+step kept)")
                 elif ck.get("optim") not in (None, args.optim):
@@ -501,6 +530,7 @@ def main():
                    "muon": _snapshot(lambda: _cpu_copy(opts[0][1].state_dict()))
                            if len(opts) > 1 else None,
                    "optim": args.optim,
+                   "loop": bool(args.loop_core),
                    "cfg": cfg, "step": step}
         bad_w = [k for k, v in payload["sd"].items()
                  if torch.is_tensor(v) and not torch.isfinite(v.float()).all()]
@@ -641,10 +671,16 @@ def main():
         finish_opts()
         if step % 10 == 0 or step == 1:
             print(f"step {step}/{args.steps} loss={loss.item():.3f} gnorm={float(gnorm):.2f} lr={opts[0][1].param_groups[0]['lr']:.1e} ({time.time()-t0:.0f}s)", flush=True)
+        if args.loop_core and args.loop_T == 2 and step % 50 == 0:
+            st = getattr(raw_model, "loop_stats", None) or {}
+            if st:
+                print(f"  loop g0={st['g0'].item():.3f} g1={st['g1'].item():.3f} "
+                      f"|h2|/|h1|={st['h_ratio'].item():.3f}", flush=True)
         if step % args.save_every == 0:
             save(step)
             print("  saved", args.ckpt)
-            print("  sample: " + sample_preview(raw_model, tok).replace("\n", " ")[:220])
+            tag = "(base-path sample; loop has no streaming yet) " if args.loop_core else ""
+            print("  sample: " + tag + sample_preview(raw_model, tok).replace("\n", " ")[:220])
         if step % args.val_every == 0:
             if val_frozen:
                 vl = val_loss(raw_model, val_ids, tok.vocab_size, batch=args.batch,

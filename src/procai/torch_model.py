@@ -569,7 +569,115 @@ class ProcLMv2(ProcLM):
             self.U = nn.Linear(d, vocab, bias=False)
             nn.init.normal_(self.U.weight, std=0.02)
 
+        # --- LoopCore-2 adapter (Huginn-style loop on the frozen backbone) ---
+        # Gate: one Linear(2d->1) shared across passes, bias init +1.0 (OPEN,
+        # sigmoid(1) ~= 0.73). loop_embed0: exact zeros, FROZEN (so the pass-0
+        # core input IS prelude_out). loop_embed1: trainable N(0,0.02).
+        # New params ~2.5k at d=640 (gate 1281 + 2x640 embeds, RMS is free).
+        # Inactive unless init_loop() is called; base forward() is untouched.
+        # TODO(streaming): forward_step_looped / looped prefill do not exist
+        # yet - the pilot uses plain forward() only. forward_step/prefill/
+        # forward_chunk below still run the BASE path even when loop_enabled.
+        self.loop_gate = nn.Linear(2 * d, 1, bias=True)
+        nn.init.normal_(self.loop_gate.weight, std=0.02)
+        nn.init.constant_(self.loop_gate.bias, 1.0)
+        self.loop_embed0 = nn.Parameter(torch.zeros(d), requires_grad=False)
+        self.loop_embed1 = nn.Parameter(torch.randn(d) * 0.02)
+        self.loop_enabled = False
+        self.loop_passes = 2
+        self.loop_prelude_n = 4    # prelude = blocks [0, prelude_n)
+        self.loop_core_end = 12    # core = blocks [prelude_n, core_end)
+        self.loop_stats = {}       # side-channel: g0/g1 means, |h2|/|h1|
+
+    def init_loop(self, prelude_n=4, core_end=12, passes=2):
+        """Enable the looped forward (call BEFORE building optimizers).
+
+        prelude = blocks [0, prelude_n), core = [prelude_n, core_end) run
+        `passes` times with SHARED weights, coda = [core_end, L). v3.1:
+        prelude 0-3, core 4-11 (both SWA layers), coda 12-15.
+        passes=1 is the base path (bit-for-bit parity check), 2 is the pilot.
+        """
+        L = len(self.blocks)
+        assert 0 < prelude_n < core_end <= L, \
+            f"loop range [{prelude_n},{core_end}) invalid for {L} blocks"
+        assert passes in (1, 2), f"loop passes must be 1 or 2, got {passes}"
+        self.loop_prelude_n, self.loop_core_end = prelude_n, core_end
+        self.loop_passes = passes
+        self.loop_enabled = True
+        return self
+
+    def forward(self, ids):
+        if getattr(self, "loop_enabled", False):
+            return self.forward_loop(ids)
+        return super().forward(ids)
+
+    def _loop_run(self, blocks, x):
+        """Run a block slice, honoring --ckpt_blocks like forward()."""
+        if self.ckpt_blocks:
+            from torch.utils.checkpoint import checkpoint
+            for b in blocks:
+                x = checkpoint(b, x, use_reentrant=False)
+        else:
+            for b in blocks:
+                x = b(x)
+        return x
+
+    def forward_loop(self, ids, passes=None):
+        """Looped forward: prelude once, core `passes`x (shared), coda once.
+
+        Junction per pass t: inp = h + prelude_out + loop_embed[t] (t=0
+        short-circuits to prelude_out itself: h0 and loop_embed0 are exact
+        zeros, so c0 is bit-identical to the base core computation); c =
+        core(inp); g = sigmoid(Gate([RMS(c), RMS(h)]) + b); h += g*(c-h).
+        Each pass re-scans PGLR from h0=0 (no recurrent state crosses
+        passes) and recomputes attention; autograd flows through both passes.
+        """
+        P = self.loop_passes if passes is None else passes
+        if P == 1:
+            return super().forward(ids)  # T=1 IS base: parity by construction
+        assert P == 2, f"loop passes must be 1 or 2, got {P}"
+        pn, ce = self.loop_prelude_n, self.loop_core_end
+        prelude_out = self._loop_run(self.blocks[:pn], self.E(ids))
+        h = torch.zeros_like(prelude_out)
+        gmeans, hs = [], []
+        for t in range(2):
+            emb = self.loop_embed0 if t == 0 else self.loop_embed1
+            inp = prelude_out if t == 0 else h + prelude_out + emb
+            c = self._loop_run(self.blocks[pn:ce], inp)
+            # parameter-free RMS (no scale): the adapter stays gate+embeds.
+            cn = c * torch.rsqrt(c.pow(2).mean(-1, keepdim=True) + 1e-6)
+            hn = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + 1e-6)
+            g = torch.sigmoid(self.loop_gate(torch.cat([cn, hn], dim=-1)))
+            h = h + g * (c - h)
+            gmeans.append(g.detach().mean())
+            hs.append(h.detach())
+        with torch.no_grad():
+            self.loop_stats = {
+                "g0": gmeans[0], "g1": gmeans[1],
+                "h_ratio": hs[1].float().norm() / hs[0].float().norm().clamp_min(1e-12),
+            }
+        return self.unembed(self.nout(self._loop_run(self.blocks[ce:], h)))
+
     # forward_step inherited from ProcLM (exact streaming for both block types)
+
+
+def freeze_for_loop(model, prelude_n=4, core_end=12):
+    """Freeze everything except the loop core + loop adapter (+ U).
+
+    Frozen: E, nout, blocks [0, prelude_n) and [core_end, L). Trainable: core
+    blocks, loop_gate/loop_embed1, and U (the output projection is NOT in the
+    LoopCore-2 freeze list, so it stays trainable per spec).
+    Call BEFORE optimizer construction (split_params skips requires_grad=False).
+    Returns (n_trainable, n_frozen) param counts.
+    """
+    model.E.requires_grad_(False)
+    model.nout.requires_grad_(False)
+    for i, b in enumerate(model.blocks):
+        if i < prelude_n or i >= core_end:
+            b.requires_grad_(False)
+    tr = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    fr = sum(p.numel() for p in model.parameters() if not p.requires_grad)
+    return tr, fr
 
 
 def model_device(model):
@@ -627,8 +735,9 @@ def cfg_key(cfg):
 def model_from_ckpt(ckpt_path, map_location="cpu"):
     """Build the right model class from ckpt cfg and load weights.
 
-    Tolerates exactly one upgrade gap: missing Wf/Wi biases (forget-bias
-    arch change). Anything else missing/unexpected raises.
+    Tolerates upgrade gaps: missing Wf/Wi biases (forget-bias arch change)
+    and missing loop_* keys (pre-LoopCore-2 ckpts: fresh adapter).
+    Anything else missing/unexpected raises.
     Returns (model.eval() ON map_location, ckpt_dict).
 
     map_location does BOTH jobs: where torch.load puts the tensors and where
@@ -658,12 +767,16 @@ def model_from_ckpt(ckpt_path, map_location="cpu"):
     own, have = set(model.state_dict()), set(ck["sd"])
     missing, unexpected = own - have, have - own
     allowed = {k for k in missing if k.endswith((".Wf.bias", ".Wi.bias"))}
+    allowed |= {k for k in missing if "loop_" in k}  # pre-loop ckpts: fresh adapter
     if (missing - allowed) or unexpected:
         raise RuntimeError(
             f"ckpt/model mismatch: missing={sorted(missing - allowed)[:5]} "
             f"unexpected={sorted(unexpected)[:5]}")
-    if allowed:
-        print(f"note: {len(allowed)} new gate biases start fresh (forget-bias upgrade)")
+    gate_gap = {k for k in allowed if "loop_" not in k}
+    if gate_gap:
+        print(f"note: {len(gate_gap)} new gate biases start fresh (forget-bias upgrade)")
+    if any("loop_" in k for k in allowed):
+        print("note: loop adapter starts fresh (ckpt predates LoopCore-2)")
     model.load_state_dict(ck["sd"], strict=False)
     model.tokenizer_json = ck.get("tokenizer_json")  # release files embed their tokenizer
     if isinstance(map_location, (str, torch.device)):
