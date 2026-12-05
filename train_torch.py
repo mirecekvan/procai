@@ -33,16 +33,23 @@ def sample_preview(model, tok, prompt="The history of science shows that ", n=60
             raise AttributeError
     except (ImportError, AttributeError):
         from procai.sample import generate as _gen
-    was_training = model.training
-    text = _gen(model, tok, prompt, n=n, temp=temp, top_k=40, top_p=0.9,
-                rep_penalty=1.15, ctx=512)
-    model.train(was_training)
-    return text
+    loop_was_on = getattr(model, "loop_enabled", False)
+    if loop_was_on:
+        model.loop_enabled = False  # preview is base-path (streaming has no loop yet)
+    try:
+        was_training = model.training
+        text = _gen(model, tok, prompt, n=n, temp=temp, top_k=40, top_p=0.9,
+                    rep_penalty=1.15, ctx=512)
+        model.train(was_training)
+        return text
+    finally:
+        if loop_was_on:
+            model.loop_enabled = True
 
 
 @torch.no_grad()
 def val_loss(model, ids, vocab, batch=16, seqlen=128, batches=20, tail=None,
-             bf16_cuda=True):
+             bf16_cuda=True, ignore_first=0):
     """Val on a FROZEN val array (same batches every call -> comparable).
 
     ids must be the frozen val split (separate file, see procai.cachev).
@@ -50,10 +57,13 @@ def val_loss(model, ids, vocab, batch=16, seqlen=128, batches=20, tail=None,
     while the underlying file never changes).
     bf16_cuda: autocast val on CUDA (same numbers within noise, 2x less val
     activation memory); CPU val stays fp32 for exact comparability.
+    ignore_first: mirror train --loss_ignore_first (drop blind-start positions).
     """
     model.eval()
     dev = model_device(model)
     use_bf16 = bf16_cuda and dev.type == "cuda"
+    if tail is not None:
+        tail = min(tail, max(seqlen + 1, len(ids) // 2))  # tiny corpora: don't let the tail eat everything
     val = ids[len(ids) - tail:] if tail else ids
     rng = onp.random.default_rng(999)
     N = len(val)
@@ -62,6 +72,8 @@ def val_loss(model, ids, vocab, batch=16, seqlen=128, batches=20, tail=None,
         starts = rng.integers(0, N - seqlen - 1, size=batch)
         b = torch.tensor(onp.stack([val[s:s + seqlen] for s in starts]), dtype=torch.long,
                          device=dev)
+        if ignore_first:
+            b = b[:, ignore_first:]
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=use_bf16):
             logits = model(b[:, :-1])
             tot += F.cross_entropy(logits.float().reshape(-1, vocab),
@@ -292,7 +304,7 @@ def main():
     val_ids = None
     val_frozen = False
     if has_split(prefix):
-        ids, val_ids, manifest = load_split(prefix, mmap_train=True)
+        ids, val_ids, manifest = load_split(prefix, mmap_train=True, vocab=tok.vocab_size)
         val_frozen = True
         print(f"frozen split: train={len(ids)} val={len(val_ids)} "
               f"(docs {manifest['docs_train']}/{manifest['docs_val']}, "
@@ -302,13 +314,22 @@ def main():
         print(f"loaded cached ids: {cache}, tokens: {len(ids)}")
     else:
         raw = open(data_path).read()
-        # chunked: a one-shot encode of 300MB+ text would eat >12 GB RAM (OOM)
+        # chunked: a one-shot encode of 300MB+ text would eat >12 GB RAM (OOM).
+        # Cuts land on doc boundaries so prefix-space BPE matches per-doc
+        # encoding (legacy flat caches still are NOT comparable to frozen splits).
         CH = 4 * 1024 * 1024
         parts = []
-        for i in range(0, len(raw), CH):
-            parts.append(onp.array(tok.encode(raw[i:i + CH]), dtype=onp.int64))
+        i = 0
+        while i < len(raw):
+            j = i + CH
+            if j < len(raw):
+                k = raw.rfind("\n\n", i, j)
+                if k > i:
+                    j = k + 2
+            parts.append(onp.array(tok.encode(raw[i:j]), dtype=onp.int64))
             if (i // CH) % 10 == 0:
                 print(f"  tokenize {i/1e6:.0f}/{len(raw)/1e6:.0f} MB", flush=True)
+            i = j
         ids = onp.concatenate(parts)
         nchars = len(raw)
         del parts, raw
@@ -345,6 +366,8 @@ def main():
     raw_model = model  # state_dict always via raw (compile adds _orig_mod. prefix)
     raw_model.to(device)
     dev_type = "cuda" if args.device == "cuda" else "cpu"
+    if args.compile and (args.accum > 1 or args.surprise_keep < 1.0):
+        print("WARN: --compile with --accum>1/surprise<1 recompiles per micro-shape; expect stalls")
     if args.compile:
         print("compiling model with inductor (takes minutes, one time)...", flush=True)
         t0c = time.time()
@@ -385,7 +408,8 @@ def main():
         from procai.muon import split_params as _split
         mp, ap_ = _split(raw_model)
         print(f"muonclip params: {sum(p.numel() for p in mp)/1e6:.1f}M, adam params: {sum(p.numel() for p in ap_)/1e6:.1f}M")
-        muon_opt = MuonClip(mp, lr=args.muon_lr, ns_steps=args.ns_steps)
+        muon_opt = MuonClip(mp, lr=args.muon_lr, ns_steps=args.ns_steps,
+                             ns_bf16=args.ns_bf16)
         adam_opt = make_adam(ap_, lr=args.lr)
         opts = [("muonclip", muon_opt, args.muon_lr), ("adam", adam_opt, args.lr)]
     elif args.optim == "schedulefree":
@@ -401,6 +425,8 @@ def main():
         opts = [("adam", make_adam(raw_model.parameters(), lr=args.lr), args.lr)]
     is_schedulefree = args.optim == "schedulefree"
     N = len(ids)
+    if not val_frozen and len(ids) > 512 * 1024 + args.seqlen + 1:
+        N = len(ids) - 512 * 1024  # legacy tail val: keep train off the val region
     mix_ids = None
     if args.mix_prefix and args.mix_frac > 0:
         mix_ids = onp.load(args.mix_prefix + "_train.npy", mmap_mode="r")
@@ -429,6 +455,13 @@ def main():
                     print(f"note: loop adapter starts fresh ({len(loop_gap)} keys, ckpt predates LoopCore-2)")
                 if bool(ck.get("loop", False)) != bool(args.loop_core):
                     print(f"note: ckpt loop={bool(ck.get('loop', False))} but this run loop={bool(args.loop_core)}")
+                if isinstance(ck.get("sched"), dict):
+                    for k, v in (("steps", args.steps), ("schedule", args.schedule),
+                                 ("decay_frac", args.decay_frac), ("warmup", args.warmup),
+                                 ("lr", args.lr), ("muon_lr", args.muon_lr),
+                                 ("tok", args.tok_path), ("vocab", tok.vocab_size)):
+                        if ck["sched"].get(k) != v:
+                            print(f"note: ckpt {k}={ck['sched'].get(k)} != run {k}={v}")
                 if args.fresh_opt:
                     print("fresh optimizer (requested, weights+step kept)")
                 elif ck.get("optim") not in (None, args.optim):
@@ -479,11 +512,13 @@ def main():
                 start = int(new_ck.get("step", 0)) + 1
                 print(f"resumed from step {start-1}")
             else:
-                print("ckpt config mismatch, training from scratch")
+                raise SystemExit(f"ckpt config mismatch, refusing to overwrite {args.ckpt} "
+                                 f"(check --d/--layers/--tie/--hybrid/--tok_path)")
 
     # seed from start step: a resume continues with fresh batches instead of
     # replaying the step 1..N sequence (old default_rng(0) did exactly that)
     rng = onp.random.default_rng(start)
+    torch.manual_seed(start)
     print(f"train batches rng seed={start} (N={N} tokens)")
 
     import threading
@@ -500,6 +535,8 @@ def main():
         # nan; torn weights = silent corruption. Sync copies cost ~ms per save.
         def _cpu_copy(obj):
             if torch.is_tensor(obj):
+                # .clone(): on CUDA .to("cpu") already copies, but on CPU it is
+                # a no-op alias - without clone the async writer would race training.
                 return obj.detach().to("cpu").clone()
             if isinstance(obj, dict):
                 return {k: _cpu_copy(v) for k, v in obj.items()}
@@ -531,11 +568,18 @@ def main():
                            if len(opts) > 1 else None,
                    "optim": args.optim,
                    "loop": bool(args.loop_core),
+                   "sched": {"steps": args.steps, "schedule": args.schedule,
+                             "decay_frac": args.decay_frac, "warmup": args.warmup,
+                             "lr": args.lr, "muon_lr": args.muon_lr,
+                             "tok": args.tok_path, "vocab": tok.vocab_size},
                    "cfg": cfg, "step": step}
         bad_w = [k for k, v in payload["sd"].items()
                  if torch.is_tensor(v) and not torch.isfinite(v.float()).all()]
         if bad_w:
-            print(f"WARN: step {step}: non-finite weights in snapshot: {bad_w[:5]}")
+            print(f"WARN: step {step}: non-finite weights in snapshot: {bad_w[:5]} - "
+                  f"NOT overwriting {args.ckpt} (writing {args.ckpt}.corrupt instead)")
+            torch.save(payload, args.ckpt + ".corrupt")
+            return
         prev = _save_thread[0]
         if prev is not None:
             prev.join()  # never overlap two writers; tmp+replace keeps ckpt valid
@@ -555,8 +599,8 @@ def main():
     s0 = args.sched_from or 0
 
     def set_lrs(step):
-        ramp = (min(1.0, (step - s0) / max(1, args.rewarm)) if args.rewarm
-                else min(1.0, step / max(1, args.warmup)))
+        ramp = (min(1.0, max(0, step - s0) / max(1, args.rewarm)) if args.rewarm
+                else min(1.0, max(0, step) / max(1, args.warmup)))
         f = 1.0 if is_schedulefree else lr_factor(step - s0, args.steps - s0,
                                                  args.schedule, args.decay_frac)
         for _, o, base in opts:
@@ -586,11 +630,12 @@ def main():
         """Keep the hardest fraction of sequences (no-grad scoring forward)."""
         if args.surprise_keep >= 1.0 or mb.shape[0] < 2:
             return mb
+        mb_pos = torch.where(mb >= 0, mb, -mb - 1)  # decode -(id+1) markers: never feed negatives to Embedding
         with torch.autocast(dev_type, dtype=torch.bfloat16, enabled=args.bf16):
             with torch.no_grad():
-                lg = model(mb[:, :-1])
+                lg = model(mb_pos[:, :-1])
                 per = F.cross_entropy(
-                    lg.float().reshape(-1, tok.vocab_size), mb[:, 1:].reshape(-1),
+                    lg.float().reshape(-1, tok.vocab_size), mb_pos[:, 1:].reshape(-1),
                     reduction="none").view(mb.shape[0], -1).mean(1)
         k = max(1, int(mb.shape[0] * args.surprise_keep))
         keep = torch.topk(per, k, sorted=False).indices
@@ -601,22 +646,27 @@ def main():
 
         Rows from --mix_prefix may mark context-only tokens (a synthetic task's question) as -(id+1):
         they are fed to the model as ordinary ids but excluded from the loss, so the gradient comes
-        from the answer instead of from predicting random operands (irreducible noise)."""
+        from the answer instead of from predicting random operands (irreducible noise).
+        Returns (loss, n_valid): the caller weights micros by valid tokens so the
+        step gradient is the true per-token mean even when micros mask different amounts."""
         keep = mb >= 0
         mb = torch.where(keep, mb, -mb - 1)
         with torch.autocast(dev_type, dtype=torch.bfloat16, enabled=args.bf16):
             if args.mtp:
                 outs = model.forward_mtp(mb[:, :-1], extra=args.mtp)
-                loss, w = 0.0, 1.0
+                loss, w, wsum = 0.0, 1.0, 0.0
                 for k, lg in enumerate(outs):
-                    tgt = mb[:, 1 + k:]
+                    tgt = mb[:, 1 + k:].masked_fill(~keep[:, 1 + k:], -100)
                     if args.loss_ignore_first:
                         kk = args.loss_ignore_first
                         lg, tgt = lg[:, kk:], tgt[:, kk:]
                     loss = loss + w * F.cross_entropy(
-                        lg.float().reshape(-1, tok.vocab_size), tgt.reshape(-1))
+                        lg.float().reshape(-1, tok.vocab_size), tgt.reshape(-1),
+                        ignore_index=-100)
+                    wsum += w
                     w *= 0.5
-                return loss
+                n_main = mb.shape[0] * max(1, mb.shape[1] - 1 - (args.loss_ignore_first or 0))
+                return loss / wsum, n_main
             logits = model(mb[:, :-1])
             tgt = mb[:, 1:].masked_fill(~keep[:, 1:], -100)
             k = args.loss_ignore_first
@@ -631,9 +681,11 @@ def main():
                         reduction="sum", ignore_index=-100)
                     n = n + (tc != -100).sum()
                     off += chunk.shape[1]
-                return tot / (n.clamp(min=1) if torch.is_tensor(n) else max(1, n))
+                n = n.clamp(min=1) if torch.is_tensor(n) else max(1, n)
+                return tot / n, n
+            n = (tgt != -100).sum().clamp(min=1)
             return F.cross_entropy(logits.float().reshape(-1, tok.vocab_size), tgt.reshape(-1),
-                                   ignore_index=-100)
+                                   ignore_index=-100), n
 
     t0 = time.time()
     print(f"precision: {'bf16-mixed (fp32 master, bf16 VAL on CUDA)' if args.bf16 else 'fp32'}")
@@ -662,15 +714,30 @@ def main():
         if args.surprise_keep < 1.0 and not args.mtp:
             micros = [m for m in (surprise_subset(mb) for mb in micros) if m.shape[0] > 0]
         # backward per micro (not one at the end): each graph frees before the
-        # next is built, so peak = 1 micro-batch. Same math (grads accumulate).
+        # next is built, so peak = 1 micro-batch. Weighted by valid tokens so
+        # the step gradient is the true per-token mean even when micros mask
+        # different amounts (answer-only rows, ignored prefix, surprise).
+        tot_n = 0
         for mb in micros:
-            l = micro_loss(mb) / max(1, len(micros))
-            l.backward()
-            loss = loss + l.detach()
-        gnorm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+            l, n = micro_loss(mb)
+            n_int = int(n) if not torch.is_tensor(n) else int(n.item())
+            tot_n += n_int
+            (l * n_int).backward()
+            loss = loss + (l.detach() * n_int)
+        tot_n = max(1, tot_n)
+        loss = loss / tot_n
+        for p in raw_model.parameters():
+            if p.grad is not None:
+                p.grad.div_(tot_n)
+        gnorm = 0.0
+        for _, o, _ in opts:  # clip per optimizer: Muon grads are scale-invariant,
+            op = [p for g in o.param_groups for p in g["params"] if p.grad is not None]
+            if op:  # joint clipping would only mis-scale the Adam side
+                gnorm = max(gnorm, float(torch.nn.utils.clip_grad_norm_(op, 1.0)))
         finish_opts()
         if step % 10 == 0 or step == 1:
-            print(f"step {step}/{args.steps} loss={loss.item():.3f} gnorm={float(gnorm):.2f} lr={opts[0][1].param_groups[0]['lr']:.1e} ({time.time()-t0:.0f}s)", flush=True)
+            lrs = "/".join(f"{o.param_groups[0]['lr']:.1e}" for _, o, _ in opts)
+            print(f"step {step}/{args.steps} loss={loss.item():.3f} gnorm={float(gnorm):.2f} lr={lrs} ({time.time()-t0:.0f}s)", flush=True)
         if args.loop_core and args.loop_T == 2 and step % 50 == 0:
             st = getattr(raw_model, "loop_stats", None) or {}
             if st:
@@ -684,12 +751,13 @@ def main():
         if step % args.val_every == 0:
             if val_frozen:
                 vl = val_loss(raw_model, val_ids, tok.vocab_size, batch=args.batch,
-                              seqlen=args.seqlen, batches=args.val_batches)
+                              seqlen=args.seqlen, batches=args.val_batches,
+                              ignore_first=args.loss_ignore_first)
                 src = "frozen val"
             else:
                 vl = val_loss(raw_model, ids, tok.vocab_size, batch=args.batch,
                               seqlen=args.seqlen, batches=args.val_batches,
-                              tail=512 * 1024)
+                              tail=512 * 1024, ignore_first=args.loss_ignore_first)
                 src = "held-out tail (LEGACY, rebuild split for comparability)"
             print(f"  VAL loss={vl:.3f} ({src}, {args.val_batches} fixed batches)", flush=True)
 
@@ -715,7 +783,7 @@ def lr_factor(step, total, schedule="cosine", decay_frac=0.1):
         decay_start = total * (1 - decay_frac)
         if step < decay_start:
             return 1.0
-        p = (step - decay_start) / max(1, total - decay_start)
+        p = min(max((step - decay_start) / max(1, total - decay_start), 0.0), 1.0)
         return 0.5 * (1 + math.cos(math.pi * p))
     return cosine_lr(step, total, 1.0)
 

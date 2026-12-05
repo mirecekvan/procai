@@ -43,11 +43,13 @@ def scan_recurrence(f, i, z, h0=None):
     lets a chunk of a long prompt be scanned in parallel while continuing from
     the state the previous chunk left behind.
     """
+    if f.shape[1] == 0:
+        raise ValueError("scan_recurrence: empty sequence (T=0)")
     A = f
     Bc = i * z
     if h0 is not None:
         # h_0 = f_0*h0 + i_0*z_0 (out-of-place cat, keeps the graph intact)
-        Bc = torch.cat([Bc[:, :1] + A[:, :1] * h0.reshape(Bc.shape[0], 1, -1).to(Bc.dtype),
+        Bc = torch.cat([Bc[:, :1] + A[:, :1] * h0.reshape(Bc.shape[0], 1, -1).to(dtype=Bc.dtype, device=Bc.device),
                         Bc[:, 1:]], dim=1)
     # NOTE (verified): associative_scan is only equal here in eager, where its
     # backward allocates ~10GB; under inductor it compiles 2.4x SLOWER than
@@ -99,6 +101,7 @@ class ProcBlock(nn.Module):
         st: incoming streaming state; only the recurrence state h is read, so a
         chunk of a long prompt continues from where the previous chunk stopped.
         """
+        assert self.pglr, "ProcBlock(pglr=False) must override mixer (see HybridBlock)"
         f = torch.sigmoid(self.Wf(hn))
         i = torch.sigmoid(self.Wi(hn))
         z = torch.tanh(self.Wz(hn))
@@ -117,8 +120,8 @@ class ProcBlock(nn.Module):
     def init_state(self, B, device=None, dtype=None):
         """Streaming state for O(1) per-token generation (no ctx re-feeds)."""
         kw = {} if device is None else {"device": device}
-        return {"buf": torch.zeros(B, self.conv.kernel_size[0] - 1, self.n1.w.shape[0],
-                                   dtype=dtype or self.n1.w.dtype, **kw),
+        return {"conv": torch.zeros(B, self.conv.kernel_size[0] - 1, self.n1.w.shape[0],
+                                    dtype=dtype or self.n1.w.dtype, **kw),
                 "h": torch.zeros(B, self.n1.w.shape[0],
                                  dtype=dtype or self.n1.w.dtype, **kw)}
 
@@ -139,7 +142,7 @@ class ProcBlock(nn.Module):
         kk = self.conv.kernel_size[0]
         # prepend the last kk-1 conv samples; the conv then needs no padding and
         # lands on exactly T outputs (identical to forward()'s zero-padded form)
-        w = torch.cat([st["buf"].to(x.dtype), xn], dim=1)  # [B, kk-1+T, D]
+        w = torch.cat([st["conv"].to(dtype=x.dtype, device=x.device), xn], dim=1)  # [B, kk-1+T, D]
         c = F.conv1d(w.transpose(1, 2), self.conv.weight.to(x.dtype),
                      self.conv.bias.to(x.dtype) if self.conv.bias is not None else None,
                      groups=self.conv.groups)  # [B, D, T]
@@ -148,7 +151,8 @@ class ProcBlock(nn.Module):
         out = h + self.Wv(y)
         m = self.n4(out)
         out = out + self.W2(F.silu(self.W1(m)))
-        new = {"buf": w[:, -(kk - 1):, :].detach(), "h": hh.detach()}
+        keep = w[:, -(kk - 1):, :] if kk > 1 else w[:, 0:0, :]  # -0 == 0: k=1 keeps nothing
+        new = {"conv": keep.detach(), "h": hh.detach()}
         return out, new
 
     def forward_step(self, x, st):
@@ -156,7 +160,7 @@ class ProcBlock(nn.Module):
         if st is None:
             st = self.init_state(x.shape[0], device=x.device, dtype=x.dtype)
         xn = self.n1(x)
-        w = torch.cat([st["buf"].to(x.dtype), xn.unsqueeze(1)], dim=1)
+        w = torch.cat([st["conv"].to(dtype=x.dtype, device=x.device), xn.unsqueeze(1)], dim=1)
         c = F.conv1d(w.transpose(1, 2), self.conv.weight.to(x.dtype),
                      self.conv.bias.to(x.dtype) if self.conv.bias is not None else None,
                      groups=self.conv.groups)
@@ -166,12 +170,12 @@ class ProcBlock(nn.Module):
         i = torch.sigmoid(self.Wi(hn))
         z = torch.tanh(self.Wz(hn))
         o = self.Wo(hn)
-        hh = f * st["h"].to(x.dtype) + i * z
+        hh = f * st["h"].to(dtype=x.dtype, device=x.device) + i * z
         y = torch.sigmoid(o) * self.n3(hh)
         out = h + self.Wv(y)
         m = self.n4(out)
         out = out + self.W2(F.silu(self.W1(m)))
-        return out, {"buf": w[:, 1:, :].detach(), "h": hh.detach()}
+        return out, {"conv": w[:, 1:, :].detach(), "h": hh.detach()}
 
 
 _INV_CACHE = {}
@@ -182,7 +186,10 @@ def _rope_inv(dh, device, base=10000.0):
     key = (dh, str(device), base)
     inv = _INV_CACHE.get(key)
     if inv is None:
-        inv = 1.0 / (base ** (torch.arange(0, dh, 2, device=device).float() / dh))
+        # cached in fp64: every _rope_direct call needs double angles, and
+        # .double() on each call reallocates. ("cuda" vs "cuda:0" may double
+        # one tiny entry; harmless.)
+        inv = 1.0 / (base ** (torch.arange(0, dh, 2, device=device).double() / dh))
         if len(_INV_CACHE) < 16:
             _INV_CACHE[key] = inv
     return inv
@@ -207,7 +214,7 @@ def _rope_direct(dh, pos, device=None, dtype=None, base=10000.0):
     on the i7 - against 506 ms for a whole attention block forward, so under
     0.5% of any real step. Not worth a dtype branch to shave.
     """
-    inv = _rope_inv(dh, device, base).double()
+    inv = _rope_inv(dh, device, base)  # already fp64 (cached)
     if torch.is_tensor(pos):
         ang = pos.reshape(-1, 1).to(inv.device).double() * inv
     else:
@@ -254,6 +261,8 @@ class SlidingWindowAttn(nn.Module):
     def __init__(self, d, heads=8, window=256):
         super().__init__()
         assert d % heads == 0
+        assert window >= 1, f"window must be >= 1, got {window}"
+        assert (d // heads) % 2 == 0, f"dh={d // heads} must be even for RoPE halves"
         self.heads, self.dh, self.window = heads, d // heads, window
         self.Wqkv = nn.Linear(d, 3 * d, bias=False)
         self.Wo = nn.Linear(d, d, bias=False)
@@ -281,15 +290,16 @@ class SlidingWindowAttn(nn.Module):
         q, k, v = self._qkv_rope(x, 0)
         if _HAS_FLEX and x.is_cuda:
             win = self.window
-            key = (B, self.heads, T, x.device)
+            key = (win, B, self.heads, T, x.device)
             bm = _BM_CACHE.get(key)
             if bm is None:
                 def _win_mask(b, h, q_idx, kv_idx):
                     return (q_idx >= kv_idx) & (q_idx - kv_idx < win)
 
                 bm = _block_mask(_win_mask, B, self.heads, T, T, device=x.device)
-                if len(_BM_CACHE) < 8:
-                    _BM_CACHE[key] = bm
+                if len(_BM_CACHE) >= 8:
+                    _BM_CACHE.pop(next(iter(_BM_CACHE)))  # evict oldest: bounded cache
+                _BM_CACHE[key] = bm
             y = _flex_attn(q, k, v, block_mask=bm)
         else:
             i = torch.arange(T, device=x.device)
@@ -308,11 +318,11 @@ class SlidingWindowAttn(nn.Module):
         B, D = x.shape
         pos = 0 if st is None or not isinstance(st, dict) else st.get("pos", 0)
         q, k, v = self._qkv_rope(x.unsqueeze(1), pos)  # [B,H,1,Dh]
-        if st is None or "k" not in st:
+        if st is None or st.get("k") is None:
             st = {"k": k, "v": v, "pos": pos + 1}
         else:
-            st = {"k": torch.cat([st["k"], k], dim=2)[:, :, -self.window:].detach(),
-                  "v": torch.cat([st["v"], v], dim=2)[:, :, -self.window:].detach(),
+            st = {"k": torch.cat([st["k"].to(dtype=k.dtype, device=k.device), k], dim=2)[:, :, -self.window:].detach(),
+                  "v": torch.cat([st["v"].to(dtype=v.dtype, device=v.device), v], dim=2)[:, :, -self.window:].detach(),
                   "pos": pos + 1}
         y = F.scaled_dot_product_attention(q, st["k"], st["v"])
         return self.Wo(y.transpose(1, 2).reshape(B, D)), st
@@ -333,8 +343,8 @@ class SlidingWindowAttn(nn.Module):
         S = 0
         if isinstance(st, dict) and st.get("k") is not None:
             S = st["k"].shape[2]
-            k = torch.cat([st["k"], k], dim=2)
-            v = torch.cat([st["v"], v], dim=2)
+            k = torch.cat([st["k"].to(dtype=k.dtype, device=k.device), k], dim=2)
+            v = torch.cat([st["v"].to(dtype=v.dtype, device=v.device), v], dim=2)
         if S:
             i = torch.arange(T, device=x.device)
             kp = torch.arange(pos0 - S, pos0 + T, device=x.device)
@@ -358,6 +368,13 @@ class HybridBlock(ProcBlock):
         super().__init__(d, mlp, k, pglr=False)
         self.attn = SlidingWindowAttn(d, heads, window)
 
+    def init_state(self, B, device=None, dtype=None):
+        """Hybrid schema: conv buffer + KV cache (no recurrence h)."""
+        kw = {} if device is None else {"device": device}
+        return {"conv": torch.zeros(B, self.conv.kernel_size[0] - 1, self.n1.w.shape[0],
+                                    dtype=dtype or self.n1.w.dtype, **kw),
+                "kv": None}
+
     def mixer(self, hn, st=None):
         """Attention mixer. st=None is the training path (whole sequence, no
         cache); with a state the chunk runs parallel on top of the KV cache."""
@@ -368,11 +385,9 @@ class HybridBlock(ProcBlock):
 
     def forward_step(self, x, st):
         if st is None:
-            st = {"conv": torch.zeros(x.shape[0], self.conv.kernel_size[0] - 1, x.shape[1],
-                                      device=x.device, dtype=x.dtype),
-                  "kv": None, "h": None}
+            st = self.init_state(x.shape[0], device=x.device, dtype=x.dtype)
         xn = self.n1(x)
-        w = torch.cat([st["conv"].to(x.dtype), xn.unsqueeze(1)], dim=1)
+        w = torch.cat([st["conv"].to(dtype=x.dtype, device=x.device), xn.unsqueeze(1)], dim=1)
         c = F.conv1d(w.transpose(1, 2), self.conv.weight.to(x.dtype),
                      self.conv.bias.to(x.dtype) if self.conv.bias is not None else None,
                      groups=self.conv.groups)
@@ -381,7 +396,7 @@ class HybridBlock(ProcBlock):
         out = h + self.Wv(y)
         m = self.n4(out)
         out = out + self.W2(F.silu(self.W1(m)))
-        return out, {"conv": w[:, 1:, :].detach(), "kv": kv, "h": None}
+        return out, {"conv": w[:, 1:, :].detach(), "kv": kv}
 
     def forward_chunk(self, x, st=None):
         """Parallel prefill of T tokens on top of the streaming state.
@@ -392,12 +407,10 @@ class HybridBlock(ProcBlock):
         """
         B, T, D = x.shape
         if st is None:
-            st = {"conv": torch.zeros(B, self.conv.kernel_size[0] - 1, D,
-                                      device=x.device, dtype=x.dtype),
-                  "kv": None, "h": None}
+            st = self.init_state(B, device=x.device, dtype=x.dtype)
         xn = self.n1(x)
         kk = self.conv.kernel_size[0]
-        w = torch.cat([st["conv"].to(x.dtype), xn], dim=1)
+        w = torch.cat([st["conv"].to(dtype=x.dtype, device=x.device), xn], dim=1)
         c = F.conv1d(w.transpose(1, 2), self.conv.weight.to(x.dtype),
                      self.conv.bias.to(x.dtype) if self.conv.bias is not None else None,
                      groups=self.conv.groups)
@@ -406,7 +419,8 @@ class HybridBlock(ProcBlock):
         out = h + self.Wv(y)
         m = self.n4(out)
         out = out + self.W2(F.silu(self.W1(m)))
-        new = {"conv": w[:, -(kk - 1):, :].detach(), "kv": kv, "h": None}
+        keep = w[:, -(kk - 1):, :] if kk > 1 else w[:, 0:0, :]  # -0 == 0: k=1 keeps nothing
+        new = {"conv": keep.detach(), "kv": kv}
         return out, new
 
 
@@ -482,6 +496,8 @@ class ProcLM(nn.Module):
     def forward_step(self, ids, states):
         """Streaming: ids [B] token ids, states list per block (or None).
         Returns (logits [B,vocab], new states). Exact match of forward()."""
+        if getattr(self, "loop_enabled", False):
+            raise RuntimeError("looped streaming not implemented: use forward() (see forward_loop TODO)")
         x = self.E(ids)
         new_states = []
         for b, st in zip(self.blocks, states if states is not None else [None] * len(self.blocks)):
@@ -507,6 +523,8 @@ class ProcLM(nn.Module):
         position's logits [B,V] (all a sampler needs), last_only=False returns
         [B,T,V] and then T must fit in RAM.
         """
+        if getattr(self, "loop_enabled", False):
+            raise RuntimeError("looped streaming not implemented: use forward() (see forward_loop TODO)")
         states = list(states) if states is not None else [None] * len(self.blocks)
         T = ids.shape[1]
         if chunk is None or T <= chunk:
@@ -670,6 +688,7 @@ def freeze_for_loop(model, prelude_n=4, core_end=12):
     Call BEFORE optimizer construction (split_params skips requires_grad=False).
     Returns (n_trainable, n_frozen) param counts.
     """
+    assert hasattr(model, "loop_gate"), "freeze_for_loop needs ProcLMv2 (call init_loop first)"
     model.E.requires_grad_(False)
     model.nout.requires_grad_(False)
     for i, b in enumerate(model.blocks):
@@ -682,7 +701,13 @@ def freeze_for_loop(model, prelude_n=4, core_end=12):
 
 def model_device(model):
     """Device of model parameters (train on cuda, chat on cpu - shared code)."""
-    return next(model.parameters()).device
+    p = next(model.parameters(), None)
+    if p is not None:
+        return p.device
+    b = next(model.buffers(), None)
+    if b is not None:
+        return b.device
+    return torch.device("cpu")
 
 
 INFER_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
@@ -705,7 +730,8 @@ def apply_dtype(model, dtype="fp32"):
     numbers stay fp32; on v3.1 bf16 matches at 36/53). bf16 halves the weight
     bytes and is the precision the model was trained in, so the loss itself is
     unchanged - but a v3 task flipped, which is why every eval entry point
-    defaults to fp32.
+    defaults to fp32. int8 is validated on forward() only, not on the
+    streaming paths.
     """
     if dtype == "auto":
         dtype = "bf16" if next(model.parameters()).is_cuda else "fp32"
@@ -719,17 +745,20 @@ def apply_dtype(model, dtype="fp32"):
 
 
 def cosine_lr(step, total, base, floor=0.1):
-    return base * (floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * step / total)))
+    p = min(max(step / max(1, total), 0.0), 1.0)
+    return base * (floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * p)))
 
 
 def cfg_key(cfg):
     """Normalized arch identity for resume compat checks. Accepts legacy
-    3-tuples (vocab, d, layers) and new 4-tuples (vocab, d, layers, opts)."""
+    3-tuples (vocab, d, layers) and new 4-tuples (vocab, d, layers, opts).
+    Compares the full arch (attn map, heads, window included)."""
     if len(cfg) == 3:
         vocab, d, layers = cfg
-        return (vocab, d, layers, False, False)
+        return (vocab, d, layers, False, False, (), 8, 256)
     vocab, d, layers, opts = cfg
-    return (vocab, d, layers, bool(opts.get("hybrid")), bool(opts.get("tie")))
+    return (vocab, d, layers, bool(opts.get("hybrid")), bool(opts.get("tie")),
+            tuple(opts.get("attn_at", ())), opts.get("heads", 8), opts.get("window", 256))
 
 
 def model_from_ckpt(ckpt_path, map_location="cpu"):
@@ -807,7 +836,10 @@ def surgery_v1_to_v2(v1_ckpt_path, attn_at=(4, 9), heads=8, window=256, tie=Fals
               "opt": None, "muon": None, "optim": ck.get("optim", "adamw"),
               "cfg": (vocab, d, layers, {"hybrid": True, "attn_at": tuple(attn_at),
                                          "heads": heads, "window": window, "tie": tie}),
+              # step kept, optimizer dropped: resume mid-schedule with fresh
+              # moments (run a warmup) or reset --steps.
               "step": int(ck.get("step", 0)),
+              "tokenizer_json": ck.get("tokenizer_json"),
               "surgery_from": v1_ckpt_path}
     if out_path:
         torch.save(new_ck, out_path)

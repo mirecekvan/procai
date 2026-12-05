@@ -33,7 +33,7 @@ class Lion(torch.optim.Optimizer):
                 if "m" not in st:
                     st["m"] = torch.zeros_like(p)
                 m = st["m"]
-                upd = m.mul(b1).add_(g, alpha=1.0 - b1).sign()
+                upd = (b1 * m + (1.0 - b1) * g).sign()  # old m on purpose (not the b2 update below)
                 m.mul_(b2).add_(g, alpha=1.0 - b2)
                 if wd:
                     p.mul_(1.0 - lr * wd)
@@ -166,6 +166,9 @@ class ScheduleFreeAdamW(torch.optim.Optimizer):
                               group["weight_decay"], group["lr"])
             for p in group["params"]:
                 if p.grad is None:
+                    xs = self.state[p].get("x_saved")
+                    if xs is not None:  # prepare() moved it: restore even without grad
+                        p.data.copy_(xs)
                     continue
                 g = p.grad
                 st = self.state[p]
