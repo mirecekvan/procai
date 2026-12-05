@@ -4,7 +4,11 @@ import torch
 
 
 def sample_next(logits_1d, temp=0.8, top_k=40, top_p=0.0, rep_penalty=1.0, seen=None):
-    """logits_1d: [V] torch tensor. Returns int token id."""
+    """logits_1d: [V] torch tensor. Returns int token id. temp<=0 means greedy."""
+    if top_k is not None and top_k < 0:
+        raise ValueError(f"top_k must be >= 0, got {top_k}")
+    if temp <= 0:
+        return int(torch.argmax(logits_1d))
     l = logits_1d.float() / max(temp, 1e-6)
     if rep_penalty != 1.0 and seen is not None and len(seen):
         # no dedup needed: vals is read BEFORE the write, so repeated ids all
@@ -44,16 +48,24 @@ def sample_next(logits_1d, temp=0.8, top_k=40, top_p=0.0, rep_penalty=1.0, seen=
 def sample_next_batch(logits, temp=0.8, top_k=40, top_p=0.0, rep_penalty=1.0, seen=None):
     """logits [B,V] -> [B] token ids. Row-wise twin of sample_next().
 
-    seen: [B,S] recent ids per row. Draws with torch.multinomial, so the random
-    stream differs from the single-row sampler (same distribution, different
-    draw) - that is why generate_stateful() is not routed through this.
+    Same filtering semantics as sample_next (top-k, then nucleus within it;
+    top-p alone supported). seen: [B,S] recent ids per row (out-of-range ids
+    ignored). Draws with torch.multinomial, so the random stream differs from
+    the single-row sampler (same distribution, different draw) - that is why
+    generate_stateful() is not routed through this.
     """
+    if top_k is not None and top_k < 0:
+        raise ValueError(f"top_k must be >= 0, got {top_k}")
+    if temp <= 0:
+        return logits.argmax(-1)
     l = logits.float() / max(temp, 1e-6)
     _, V = l.shape
     if rep_penalty != 1.0 and seen is not None and seen.numel():
+        valid = (seen >= 0) & (seen < V)
         idx = seen.clamp(0, V - 1)                       # [B,S]
         vals = l.gather(1, idx)
-        l = l.scatter(1, idx, torch.where(vals > 0, vals / rep_penalty, vals * rep_penalty))
+        adj = torch.where(vals > 0, vals / rep_penalty, vals * rep_penalty)
+        l = l.scatter(1, idx, torch.where(valid, adj, vals))
     if top_k and top_k < V:
         v, ix = torch.topk(l, top_k, dim=-1)              # [B,k]
         if top_p and 0.0 < top_p < 1.0:
@@ -62,12 +74,26 @@ def sample_next_batch(logits, temp=0.8, top_k=40, top_p=0.0, rep_penalty=1.0, se
             over = cp > top_p                            # the first id over the cut is KEPT
             shifted = torch.zeros_like(over)
             shifted[:, 1:] = over[:, :-1]
-            ix = ix.gather(1, order).masked_fill(over & shifted, -1)
-            keep = ix >= 0
-            ix = ix.clamp(min=0)
-            l = l.scatter(1, ix, torch.gather(l, 1, ix).masked_fill(~keep, float("-inf")))
+            base = torch.full_like(l, float("-inf"))
+            for b in range(l.shape[0]):  # k<=40, B small: exact, no duplicate-scatter hazard
+                kix = ix[b].gather(0, order[b])[~(over[b] & shifted[b])]
+                base[b, kix] = l[b, kix]
+            l = base
         else:
-            l = l.scatter(1, ix, v)
+            base = torch.full_like(l, float("-inf"))
+            base.scatter_(1, ix, v)
+            l = base
+    elif top_p and 0.0 < top_p < 1.0:
+        order = torch.argsort(l, descending=True, dim=-1)
+        cp = torch.softmax(l.gather(1, order), -1).cumsum(-1)
+        over = cp > top_p
+        shifted = torch.zeros_like(over)
+        shifted[:, 1:] = over[:, :-1]
+        base = torch.full_like(l, float("-inf"))
+        for b in range(l.shape[0]):
+            kix = order[b][~(over[b] & shifted[b])]
+            base[b, kix] = l[b, kix]
+        l = base
     return torch.multinomial(torch.softmax(l, -1), 1).squeeze(1)
 
 
@@ -109,6 +135,8 @@ def generate_batched(model, tok, prompts, k=1, n=150, temp=0.8, top_k=40, top_p=
     """
     from procai.torch_model import model_device
     dev = model_device(model)
+    if ctx is not None and ctx < 0:
+        raise ValueError(f"ctx must be >= 0, got {ctx}")
     prompts = [prompts] * k if isinstance(prompts, str) else list(prompts)
     idss = [tok.encode(p) for p in prompts]
     if not idss or min(map(len, idss)) == 0:
@@ -123,29 +151,37 @@ def generate_batched(model, tok, prompts, k=1, n=150, temp=0.8, top_k=40, top_p=
             logits, states = None, None
             for j in range(t.shape[1]):
                 logits, states = model.forward_step(t[:, j], states)
-        seen = t[:, -ctx:].clone()
+        seen = t[:, -ctx:].clone() if ctx > 0 else t[:, 0:0].clone()
         for _ in range(n):
             nxt = (logits.argmax(-1) if greedy
                    else sample_next_batch(logits, temp, top_k, top_p, rep_penalty, seen))
             for r, i in enumerate(bucket):
                 outs[i].append(int(nxt[r]))
             logits, states = model.forward_step(nxt, states)
-            seen = torch.cat([seen[:, 1:], nxt[:, None]], dim=1)
+            if ctx > 0:
+                seen = torch.cat([seen, nxt[:, None]], dim=1)[:, -ctx:]
     return [tok.decode(o) for o in outs]
 
 
 @torch.no_grad()
 def generate(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
              rep_penalty=1.0, ctx=512):
+    """Naive reference generator: re-feeds the last ctx tokens every step (O(n*ctx)).
+
+    Pedagogical only - generate_stateful does the same math in O(n). ctx<=0
+    disables the window (empty history); empty prompt raises (T=0 guard)."""
+    if ctx is not None and ctx < 0:
+        raise ValueError(f"ctx must be >= 0, got {ctx}")
     from procai.torch_model import model_device
     dev = model_device(model)
     ids = tok.encode(prompt)
     out = list(ids)
     model.eval()
     for _ in range(n):
-        w = torch.tensor([out[-ctx:]], dtype=torch.long, device=dev)
+        hist = out[-ctx:] if ctx > 0 else []
+        w = torch.tensor([hist], dtype=torch.long, device=dev)
         logits = model(w)[0, -1]
-        out.append(sample_next(logits, temp, top_k, top_p, rep_penalty, out[-ctx:]))
+        out.append(sample_next(logits, temp, top_k, top_p, rep_penalty, hist))
     return tok.decode(out)
 
 
@@ -155,6 +191,7 @@ def generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
     """Same math as generate(), but O(1) per token: hidden states are carried,
     nothing is re-fed. Requires model.forward_step (ProcLM/ProcLMv2).
     Bit-exact vs generate() up to float assoc (verified ~1e-7 on blocks).
+    Empty prompt returns "" (unlike generate_batched, which raises).
 
     The prompt is fed by model.prefill in parallel chunks of prefill_chunk
     tokens (same state math, GEMM speed instead of ~60 tok/s token-by-token);
@@ -163,6 +200,8 @@ def generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
     from procai.torch_model import model_device
     dev = model_device(model)
     ids = tok.encode(prompt)
+    if ctx is not None and ctx < 0:
+        raise ValueError(f"ctx must be >= 0, got {ctx}")
     out = list(ids)
     model.eval()
     states, logits = None, None
@@ -177,7 +216,8 @@ def generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
     else:
         return tok.decode(out)
     for _ in range(n):
-        out.append(sample_next(logits[0], temp, top_k, top_p, rep_penalty, out[-ctx:]))
+        hist = out[-ctx:] if ctx > 0 else []
+        out.append(sample_next(logits[0], temp, top_k, top_p, rep_penalty, hist))
         logits, states = model.forward_step(
             torch.tensor([out[-1]], dtype=torch.long, device=dev), states)
     return tok.decode(out)

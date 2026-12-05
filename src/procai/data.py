@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import time
 
 FINEWEB_EDU = "HuggingFaceFW/fineweb-edu"
 
@@ -137,6 +138,22 @@ def _load_seen(path):
     return seen
 
 
+def _check_params(path, params):
+    """Warn if path was collected with different params (stale-dataset guard)."""
+    import json as _js
+    cur = _js.dumps(params, sort_keys=True)
+    mp = path + ".params.json"
+    if os.path.exists(path) and os.path.exists(mp) and open(mp).read() != cur:
+        print(f"WARNING: {path} was collected with different params "
+              f"({open(mp).read()} vs {cur}) - delete it to re-collect")
+
+
+def _write_params(path, params):
+    import json as _js
+    with open(path + ".params.json", "w") as f:
+        f.write(_js.dumps(params, sort_keys=True))
+
+
 def ensure_fineweb_edu(path="data/fineweb_edu.txt", target_mb=30, min_score=3,
                        min_len=800):
     """Stream FineWeb-Edu (modern, educationally filtered web English).
@@ -147,11 +164,13 @@ def ensure_fineweb_edu(path="data/fineweb_edu.txt", target_mb=30, min_score=3,
     (hash of normalized text). Needs: pip install datasets
     """
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    _check_params(path, {"min_score": min_score, "target_mb": target_mb})
     if os.path.exists(path) and os.path.getsize(path) > target_mb * 1e6 * 0.9:
         return path
     from datasets import load_dataset
     ds = load_dataset(FINEWEB_EDU, split="train", streaming=True)
-    kept, total, size = 0, 0, 0
+    have = os.path.getsize(path) if os.path.exists(path) else 0
+    kept, total, size, bad_score = 0, 0, have, 0
     target = int(target_mb * 1e6)
     # append mode: previous run may have collected part with same filters
     mode = "a" if os.path.exists(path) else "w"
@@ -159,11 +178,12 @@ def ensure_fineweb_edu(path="data/fineweb_edu.txt", target_mb=30, min_score=3,
     with open(path, mode) as f, open(path + ".sha1set", mode) as hf:
         for doc in ds:
             total += 1
-            score = doc.get("int_score", doc.get("score", min_score))
+            score = doc.get("int_score", doc.get("score", None))
             try:
-                ok = float(score) >= min_score
+                ok = score is not None and float(score) >= min_score
             except (TypeError, ValueError):
-                ok = True
+                ok = False
+                bad_score += 1
             if not ok:
                 continue
             text = (doc.get("text") or "").strip()
@@ -184,7 +204,8 @@ def ensure_fineweb_edu(path="data/fineweb_edu.txt", target_mb=30, min_score=3,
                 print(f"  kept {kept}/{total} docs, {size/1e6:.1f}/{target_mb} MB", flush=True)
             if size >= target:
                 break
-    print(f"FineWeb-Edu -> {path}: {kept}/{total} docs, {size/1e6:.1f} MB")
+    print(f"FineWeb-Edu -> {path}: {kept}/{total} docs, {size/1e6:.1f} MB, {bad_score} dropped (bad score)")
+    _write_params(path, {"min_score": min_score, "target_mb": target_mb})
     return path
 
 
@@ -242,6 +263,7 @@ def ensure_mix_dataset(path="data/mix_best.txt", target_mb=100, parts=None,
     from datasets import load_dataset
     os.makedirs(os.path.dirname(path), exist_ok=True)
     have = os.path.getsize(path) if os.path.exists(path) else 0
+    _check_params(path, {"parts": [list(p) for p in parts], "target_mb": target_mb, "fmt": fmt})
     if have > target_mb * 1e6 * 0.9:
         return path
     streams = []
@@ -266,7 +288,7 @@ def ensure_mix_dataset(path="data/mix_best.txt", target_mb=100, parts=None,
     caps = [int(part[2] * 1e6) for part in parts]
     got = [0] * len(parts)
     seen = _load_seen(path)
-    kept, total = 0, 0
+    kept, total, bad_score = 0, 0, 0
     fw_min = 4  # score filter applies to the fineweb-edu part only
     with open(path, "a" if have else "w") as f, open(path + ".sha1set", "a") as hf:
         while sum(got) + have < target:
@@ -276,12 +298,21 @@ def ensure_mix_dataset(path="data/mix_best.txt", target_mb=100, parts=None,
                     break
                 if it is None or got[pi] >= caps[pi]:
                     continue
-                try:
-                    doc = next(it)
-                except StopIteration:
-                    streams[pi] = None
-                    continue
-                except Exception:
+                doc = None
+                for attempt in range(4):  # transient net errors must not kill the stream
+                    try:
+                        doc = next(it)
+                        break
+                    except StopIteration:
+                        streams[pi] = None
+                        break
+                    except Exception as e:
+                        if attempt == 3:
+                            print(f"  stream {parts[pi][0]} error persists, skipping round: {str(e)[:100]}",
+                                  flush=True)
+                        else:
+                            time.sleep(2 ** attempt)
+                if doc is None:
                     continue
                 progressed = True
                 total += 1
@@ -290,10 +321,12 @@ def ensure_mix_dataset(path="data/mix_best.txt", target_mb=100, parts=None,
                     continue
                 if "fineweb-edu" in parts[pi][0]:
                     try:
-                        if float(doc.get("int_score", doc.get("score", fw_min))) < fw_min:
+                        score = doc.get("int_score", doc.get("score", None))
+                        if score is None or float(score) < fw_min:
                             continue
                     except (TypeError, ValueError):
-                        pass
+                        bad_score += 1
+                        continue
                 raw_text = _doc_text(doc).strip()
                 if keep_newlines:
                     lines = [ln.rstrip() for ln in raw_text.split("\n")]
@@ -316,8 +349,9 @@ def ensure_mix_dataset(path="data/mix_best.txt", target_mb=100, parts=None,
                 seen.add(h)
                 hf.write(h + "\n")
                 if fmt == "jsonl":
-                    f.write(json.dumps({"text": text}) + "\n")
-                    got[pi] += len(text) + 2
+                    line = json.dumps({"text": text}) + "\n"
+                    f.write(line)
+                    got[pi] += len(line.encode("utf-8"))
                 else:
                     f.write(text + "\n\n")
                     got[pi] += len(text) + 2
@@ -328,5 +362,7 @@ def ensure_mix_dataset(path="data/mix_best.txt", target_mb=100, parts=None,
             if not progressed:
                 print("  all streams exhausted/capped, stopping early", flush=True)
                 break
-    print(f"MIX -> {path}: {kept}/{total} docs, {(sum(got)+have)/1e6:.1f} MB per-part {got}")
+    _write_params(path, {"parts": [list(p) for p in parts], "target_mb": target_mb, "fmt": fmt})
+    print(f"MIX -> {path}: {kept}/{total} docs, {(sum(got)+have)/1e6:.1f} MB per-part {got}, "
+          f"{bad_score} dropped (bad score)")
     return path

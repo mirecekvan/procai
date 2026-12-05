@@ -160,6 +160,9 @@ def build_split_cache(txt_path, tok, out_prefix, tok_path, val_pct=2,
     print(f"split-cache: assigned train={n_doc_t} val={n_doc_v} skipped={n_skip} "
           f"({time.time()-t0:.0f}s), tokenizing on {workers} workers...", flush=True)
     check_tok = tok if not isinstance(tok, str) else None
+    # NOTE: sep encoded in isolation differs subtly from per-doc boundary
+    # encoding under prefix-space BPE (systematic artifact on every doc;
+    # frozen caches keep it - do not "fix" without a new lineage).
     sep = list((check_tok or __import__("procai.bpe", fromlist=["BPETokenizer"])
                 .BPETokenizer.load(tok_path)).encode(SEP_TEXT))
     jobs = []
@@ -216,6 +219,8 @@ def build_split_cache(txt_path, tok, out_prefix, tok_path, val_pct=2,
         pass
     manifest = {
         "txt": os.path.relpath(txt_path),
+        "tok": os.path.relpath(tok_path),
+        "vocab": getattr(tok, "vocab_size", None),
         "val_pct": val_pct,
         "boundary": SEP_TEXT,
         "docs_train": n_doc_t,
@@ -246,17 +251,23 @@ def has_split(cache_prefix):
     return all(os.path.exists(p) for p in split_paths(cache_prefix))
 
 
-def load_split(cache_prefix, mmap_train=False):
+def load_split(cache_prefix, mmap_train=False, vocab=None):
     """Returns (train_ids, val_ids, manifest); raises if trio incomplete.
     mmap_train: memory-map the (huge) train array instead of loading it
-    (OOM guard: OS pages 4KB chunks on demand, RAM stays free)."""
+    (OOM guard: OS pages 4KB chunks on demand, RAM stays free).
+    vocab: if given, assert manifest + ids agree with it (stale-cache guard)."""
     tr_p, va_p, ma_p = split_paths(cache_prefix)
     if not all(os.path.exists(p) for p in (tr_p, va_p, ma_p)):
         raise FileNotFoundError(f"incomplete frozen split for prefix {cache_prefix}")
     with open(ma_p) as f:
         manifest = json.load(f)
+    if vocab is not None and manifest.get("vocab") is not None and manifest["vocab"] != vocab:
+        raise ValueError(f"{ma_p}: vocab {manifest['vocab']} != tokenizer {vocab} (stale cache?)")
     train = onp.load(tr_p, mmap_mode="r" if mmap_train else None)
     val = onp.load(va_p)
     assert manifest["tokens_train"] == len(train), "train npy != manifest"
     assert manifest["tokens_val"] == len(val), "val npy != manifest"
+    if vocab is not None:
+        if int(train.max()) >= vocab or int(val.max()) >= vocab:
+            raise ValueError(f"{cache_prefix}: ids exceed vocab {vocab} (stale cache?)")
     return train, val, manifest
