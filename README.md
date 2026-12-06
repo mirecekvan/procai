@@ -11,7 +11,7 @@ on one gaming laptop (RTX 3070 Laptop 8 GB) and built to run on a CPU.
 
 Its mixer is a parallel gated linear recurrence plus two sliding-window attention
 layers, so generation costs the same per token at position 100 and position
-1,000,000 — and the entire state of a conversation fits in **~5.4 MB**.
+1,000,000 — and the entire state of a conversation fits in **\~5.4 MB**.
 
 ```bash
 pip install torch && git clone https://github.com/mirecekvan/procai.git && cd procai
@@ -22,11 +22,11 @@ python chat.py --ckpt release/procai_v3_1_bf16.pt --prompt "What is 27 + 35? Ans
 | | |
 |---|---|
 | parameters | 93.0M (16 blocks: 14 recurrent + 2 sliding-window attention, `d=640`, vocab 12k) |
-| training | 120,000 steps from scratch (1.97B tokens), then 14,500 continuation steps (0.24B tokens, ~8 GPU-hours) on synthetic tasks + replay |
-| decode, CPU (i7-11800H) | ~60 tok/s one conversation, ~1,500 tok/s batched (B=128) |
-| decode, GPU (3070 Laptop) | ~180 tok/s one conversation, ~12,000 tok/s batched (B=128) |
-| prompt prefill | 1M tokens in ~47 s on the GPU, under 1 GiB of memory |
-| state per conversation | ~1.35M numbers (~5.4 MB), independent of length: save, restore and fork it (`docs/USAGE.md`) |
+| training | 120,000 steps from scratch (1.97B tokens), then 14,500 continuation steps (0.24B tokens, \~8 GPU-hours) on synthetic tasks + replay |
+| decode, CPU (i7-11800H) | \~60 tok/s one conversation, \~1,500 tok/s batched (B=128) |
+| decode, GPU (3070 Laptop) | \~180 tok/s one conversation, \~12,000 tok/s batched (B=128) |
+| prompt prefill | 1M tokens in \~47 s on the GPU, under 1 GiB of memory |
+| state per conversation | \~1.35M numbers (\~5.4 MB), independent of length: save, restore and fork it (`docs/USAGE.md`) |
 
 CPU speeds and prefill were measured on the v3 base (architecture unchanged in v3.1); GPU decode was re-measured on the v3.1 release.
 
@@ -59,7 +59,7 @@ A research artifact, not an assistant. It writes fluent English and then gets th
   Its best trick is two-step word problems with small operands: 39/40.
 * **Facts it does not know stay wrong** (capital of France, largest planet, symbol of gold): that is the 93M
   parameters, and the 53 tasks are the test set, not training data.
-* Recall from the prompt is perfect inside ~250 tokens (10/10) and collapses just outside
+* Recall from the prompt is perfect inside \~250 tokens (10/10) and collapses just outside
   the 512-token attention window (`docs/BENCHMARKS.md`).
 
 What it is good for: a small, largely reproducible, non-transformer baseline (corpus recipe and base
