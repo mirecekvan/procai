@@ -1,17 +1,28 @@
 # ProcAI
 
-A 93M-parameter language model with **no transformer core**, trained from scratch
-on one gaming laptop (RTX 3070 Laptop 8 GB, 80 W) in about 4 days, and built to
-run on a CPU.
+[![Code: MIT](https://img.shields.io/badge/Code-MIT-green.svg)](LICENSE)
+[![Weights: Apache-2.0](https://img.shields.io/badge/Weights-Apache--2.0-blue.svg)](docs/MODEL_CARD.md)
+[![HF Model](https://img.shields.io/badge/%F0%9F%A4%80-HF_model-yellow.svg)](https://huggingface.co/MirecekVan/procai-v3-1)
+[![Release](https://img.shields.io/github/v/release/mirecekvan/procai)](https://github.com/mirecekvan/procai/releases/tag/v3.1)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](requirements.txt)
+
+A **93M-parameter language model with no transformer core**, trained from scratch
+on one gaming laptop (RTX 3070 Laptop 8 GB) and built to run on a CPU.
 
 Its mixer is a parallel gated linear recurrence plus two sliding-window attention
 layers, so generation costs the same per token at position 100 and position
-1,000,000, and the entire state of a conversation is ~5.4 MB.
+1,000,000 — and the entire state of a conversation fits in **~5.4 MB**.
+
+```bash
+pip install torch && git clone https://github.com/mirecekvan/procai.git && cd procai
+hf download MirecekVan/procai-v3-1 --local-dir release   # or grab the files from Releases
+python chat.py --ckpt release/procai_v3_1_bf16.pt --prompt "What is 27 + 35? Answer:" --n 10
+```
 
 | | |
 |---|---|
 | parameters | 93.0M (16 blocks: 14 recurrent + 2 sliding-window attention, `d=640`, vocab 12k) |
-| training | 120,000 steps from scratch (1.97B tokens, ~21 tokens/parameter), then 14,500 continuation steps (0.24B tokens, ~8 GPU-hours) on synthetic tasks + replay |
+| training | 120,000 steps from scratch (1.97B tokens), then 14,500 continuation steps (0.24B tokens, ~8 GPU-hours) on synthetic tasks + replay |
 | decode, CPU (i7-11800H) | ~60 tok/s one conversation, ~1,500 tok/s batched (B=128) |
 | decode, GPU (3070 Laptop) | ~180 tok/s one conversation, ~12,000 tok/s batched (B=128) |
 | prompt prefill | 1M tokens in ~47 s on the GPU, under 1 GiB of memory |
@@ -19,7 +30,7 @@ layers, so generation costs the same per token at position 100 and position
 
 CPU speeds and prefill were measured on the v3 base (architecture unchanged in v3.1); GPU decode was re-measured on the v3.1 release.
 
-## Two checkpoints
+## Results
 
 | | **v3** (base) | **v3.1** (continued) |
 |---|---|---|
@@ -61,14 +72,11 @@ filtering, four alternative optimizers, rejection-sampling and reasoning-mix fin
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-mkdir -p release && cd release
-curl -sO https://github.com/mirecekvan/procai/releases/download/v3.1/procai_v3_1_bf16.pt \
-         -O https://github.com/mirecekvan/procai/releases/download/v3.1/SHA256SUMS.json
-cd ..
+hf download MirecekVan/procai-v3-1 --local-dir release
 ```
 
-(Alternative: `hf download MirecekVan/procai-v3-1 --local-dir release` pulls the same files
-from [Hugging Face](https://huggingface.co/MirecekVan/procai-v3-1).)
+(Alternative: download `procai_v3_1_bf16.pt` and `SHA256SUMS.json` from the
+[v3.1 release](https://github.com/mirecekvan/procai/releases/tag/v3.1) into `release/`.)
 
 Then generate (the release file embeds the digit tokenizer, so no `--tok_path` anywhere):
 
@@ -83,6 +91,9 @@ The weights live in the [v3.1 release](https://github.com/mirecekvan/procai/rele
 `procai_v3_1_fp32.pt` (373 MB) and `procai_v3_1_bf16.pt` (187 MB, same 53-task scores; 253/400 held-out vs 252 on fp32), loadable with
 `weights_only=True`; hashes are in `SHA256SUMS.json`. `scripts/export_release.py` rebuilds them from a
 training checkpoint; retraining is described in `docs/TRAINING.md`.
+
+> These weights are custom `.pt` files, not a Transformers model: there is no
+> `from_pretrained` / pipeline support. The five lines above are the whole API.
 
 ## Reproduce the numbers
 
@@ -106,6 +117,20 @@ local checkpoints; the commands are in [`docs/TRAINING.md`](docs/TRAINING.md).
 | [`docs/REASONING_PLAN.md`](docs/REASONING_PLAN.md) | why the base failed the 53 tasks, what fixed it, stage-by-stage numbers |
 | [`docs/STATUS.md`](docs/STATUS.md) | results, model lineage, known gaps |
 | [`docs/ideas.md`](docs/ideas.md) | experiment log: bets, parked ideas, verdict numbers |
+
+## Citation
+
+```bibtex
+@misc{procai-v3-1,
+  author       = {Miroslav Vaněk},
+  title        = {ProcAI v3.1: a 93M-parameter non-transformer language model},
+  year         = {2026},
+  publisher    = {GitHub},
+  howpublished = {\url{https://github.com/mirecekvan/procai}},
+}
+```
+
+Also citable via the GitHub **Cite this repository** button (`CITATION.cff`).
 
 ## License
 
