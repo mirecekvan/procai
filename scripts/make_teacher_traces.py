@@ -543,6 +543,14 @@ class OpenCodeTeacher(Teacher):  # frontier API teacher; needs OPENCODE_API_KEY 
                         time.sleep(wait)
                         continue
                     raise RuntimeError(f"opencode API {self.model} failed: HTTP {e.code}")
+                except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+                    if attempt < 5:  # DNS/VPN flaps are transient: ride them out
+                        wait = 10 * (2 ** attempt)
+                        print(f"  [api] {self.model} net error ({str(e)[:60]}), "
+                              f"retry {attempt + 1}/6 in {wait}s", flush=True)
+                        time.sleep(wait)
+                        continue
+                    raise RuntimeError(f"opencode API {self.model} failed: {str(e)[:200]}")
                 except Exception as e:
                     raise RuntimeError(f"opencode API {self.model} failed: {str(e)[:200]}")
         if len(out) != k:
@@ -636,6 +644,15 @@ def main():
     if args.backend == "hf" and args.jobs != 1:
         print("note: --backend hf forces --jobs 1 (transformers generate is not thread-safe)")
         args.jobs = 1
+    if args.backend == "api":  # preflight: never burn 120 prompts into a dead network
+        import socket
+        from urllib.parse import urlparse
+        host = urlparse(OpenCodeTeacher.__init__.__defaults__[1]).hostname or "opencode.ai"
+        try:
+            socket.gethostbyname(host)
+        except OSError:
+            raise SystemExit(f"DNS cannot resolve {host} (VPN down?) - refusing to start; "
+                             f"fix the network and rerun (add --resume to keep prior rows)")
     recs = build_prompts(args.n, args.gsm_frac, args.seed, args.prompt_version)
     answers = {p: w for p, w, _ in recs}
     teacher = {"ollama": OllamaTeacher, "hf": HFTeacher, "mock": MockTeacher,
