@@ -118,6 +118,13 @@ Three things are true at once and they define the next move:
     came at 66-85% pos rates with mixed problems). Not promoted; RIFT stays in
     the toolbox for LATER (higher k, v4 D+, more epochs). See #18 for the pilot
     it staged on.
+
+    **CORRECTION 2026-12-06 (pre-launch audit P0):** the NULL above is
+    CONFOUNDED, not clean: train_rift's minority fallback repeated ONE positive
+    ~140x/epoch at 239/801 (measured 23x at 10/100). Treatment delivery was
+    broken, so ~zero effect proves nothing. Fix committed (modulo cycling +
+    FIRST-#### labeling + numeric-only D+ + seeds); verdict downgraded to
+    INVALID, honest re-run queued on the same 1040 samples when GPU frees.
 11. **The corpus is the unspent lever (PILOTED 2026-11-02, NEGATIVE)** - the reasoning mix
    `data/reasoning_bpe_v3_12000` (731M train / 15.0M val tokens over 1.59M
    docs, frozen split 2026-09-21, of which 7,459 are GSM8K solutions) is
@@ -308,7 +315,9 @@ v1 FIRES K1 (FIRST 29 < 32): loose LaTeX-slop traces actively hurt
 (arith -35, `####`-spam degeneration) - v1 as a data strategy is dead, and
 "is v3 really better" is settled downstream: yes, decisively. The no-CoT
 control memorizes (loss 0.045) and regresses (arith -23): K0 is inverted,
-traces beat answer-only, no reasoning cliff here. v3 holds the 53 (33, -1
+traces beat answer-only (magnitude caveated: ctrl rows shipped pass_rate=1.0
+while treatment hards got weight_hard 2x - direction robust, +33 arith may be
+slightly inflated; fixed for future runs). v3 holds the 53 (33, -1
 noise) and gains +10 arith; inspection shows it learned the LEDGER shape
 (GIVEN/WANT/steps/CHECK/####) but fails 2-digit arithmetic inside traces -
 even on a training item (23-15=10, CHECK "matches" imitated, not computed).
