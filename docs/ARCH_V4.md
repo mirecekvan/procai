@@ -27,7 +27,7 @@ Hard constraints honored: no 4th vertical loop, no PHOTON-clone, 8GB GPU, tiny-v
    with LM pretraining (all TRM wins are puzzle-specialists). So: no 4th vertical loop, no full
    horizontal bet; S1/S3 take the trainable middle (invariance + supervised associative write).
 
-## S1. Place-Value Gating (PVG) — length generalization [RANK 1]
+## S1. Place-Value Gating (PVG): length generalization [RANK 1]
 Attacks (2): 4-digit addition 1/40; products >12x12 at 25%.
 Mechanism: PGLR gates get a significance-conditioned bias. Significance s_t in {0..15,EMPTY}:
 R2L digit index (units=0) from (a) explicit col markers in work-mode traces (causal, already in
@@ -87,7 +87,7 @@ digits not yet emitted) so residue errors are independent of digit errors BY
 CONSTRUCTION TIMING; final-layer heads become the ablation. Kill rule (iv)
 (independence measurement) decides between them.
 
-## S2. Modular Audit (residue-checksum head) — honesty/verification [RANK 3]
+## S2. Modular Audit (residue-checksum head): honesty/verification [RANK 3]
 Attacks (2): CHECK-matches imitation (shape without verification); product/division digit slips.
 Mechanism: two aux heads on final hidden state at answer tokens: m^=softmax(W_m h) over mod-9,
 n^=softmax(W_n h) over mod-11 residues, joint CE (lambda=0.1). Inference: k=8 batched candidates
@@ -109,7 +109,7 @@ wrong belief and the audit is theater. Independence is MEASURED, not assumed.
 Top risk: correlated errors -- trunk derives wrong digits AND consistent-with-wrong residue from the
 same hidden state (CHECK-imitation one level up); plus yield cap (only helps the 25-70% band).
 
-## S3. Write-Gated Delta Slot (WGDS) — recall reach past 512 [RANK 2]
+## S3. Write-Gated Delta Slot (WGDS): recall reach past 512 [RANK 2]
 Attacks (1): 512-window recall cliff (1000+ tokens 0/10; data fixed floor, not reach).
 Mechanism: ONE delta-rule associative matrix S in R^{vxv} (v=64) after block 11 (deeper SWA reads
 exact local evidence, slot writes what it found). Per token: k=W_k h, q=W_q h, u=W_v h (d->v);

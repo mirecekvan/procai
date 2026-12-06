@@ -11,7 +11,7 @@ on one gaming laptop (RTX 3070 Laptop 8 GB) and built to run on a CPU.
 
 Its mixer is a parallel gated linear recurrence plus two sliding-window attention
 layers, so generation costs the same per token at position 100 and position
-1,000,000 — and the entire state of a conversation fits in **\~5.4 MB**.
+1,000,000. The entire state of a conversation fits in **\~5.4 MB**.
 
 ```bash
 pip install torch && git clone https://github.com/mirecekvan/procai.git && cd procai
