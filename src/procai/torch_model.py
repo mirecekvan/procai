@@ -756,13 +756,14 @@ class ProcLMv2(ProcLM):
         """Forward with S1 significance biases: s [B,T] long (0..15 R2L digit
         index, 16 EMPTY). Eager full-sequence path (tiny models; ckpt_blocks not
         honored here). Returns (logits [B,T,V], len_logits [B,8]) with L^ read
-        from mean-pooled block-0 input (prompt evidence, pre-computation)."""
+        from the last-position final hidden (full left context incl. length;
+        mean-pooling would normalize the count signal away)."""
         x = self.E(ids)
         pvg = (s, self.pv_table)
-        pooled = x.mean(dim=1)
         for b in self.blocks:
             x = b.forward(x, pvg=pvg)  # HybridBlock inherits forward, ignores pvg in mixer
-        return self.unembed(self.nout(x)), self.pv_lenhead(pooled)
+        h = self.nout(x)
+        return self.unembed(h), self.pv_lenhead(h[:, -1])
 
     def forward_loop(self, ids, passes=None):
         """Looped forward: prelude once, core `passes`x (shared), coda once.
