@@ -125,6 +125,14 @@ Three things are true at once and they define the next move:
     broken, so ~zero effect proves nothing. Fix committed (modulo cycling +
     FIRST-#### labeling + numeric-only D+ + seeds); verdict downgraded to
     INVALID, honest re-run queued on the same 1040 samples when GPU frees.
+
+    **RE-RUN 2026-12-06 (clean: modulo cycling, FIRST-#### labeling, 266/774):**
+    53 35->36, FIRST 33->34, arith 262->254 (gave back the SFT +10 again -
+    twice now, so likely real: RIFT un-does fragile SFT arith while adding
+    nothing), LEDGER 5->7 (noise), digit-free -0.009. Verdict: NULL, clean
+    this time. Parked: the paper's gains need high pos-rates we don't have
+    at ~4% self-yield; RIFT needs its own study (higher k, v4 D+, epochs),
+    not a Tuesday slot.
 11. **The corpus is the unspent lever (PILOTED 2026-11-02, NEGATIVE)** - the reasoning mix
    `data/reasoning_bpe_v3_12000` (731M train / 15.0M val tokens over 1.59M
    docs, frozen split 2026-09-21, of which 7,459 are GSM8K solutions) is

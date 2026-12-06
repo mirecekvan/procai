@@ -1,0 +1,113 @@
+=== riftb eval_reason ===
+/home/mirecek/Projekty/AI/procai/.venv/lib/python3.14/site-packages/torch/nn/attention/flex_attention.py:2621: UserWarning: flex_attention called without torch.compile() - this will use an unfused implementation that materializes the full scores matrix instead of generating a fused kernel.
+
+SOLUTION: Use torch.compile(flex_attention)(...)
+
+If you want to debug your score_mod/mask_mod, you can set:
+torch.nn.attention.flex_attention._FLEX_ATTENTION_DISABLE_COMPILE_DEBUG = True
+
+This will allow you to use print statements or breakpoints. Note: This doesn't work with the backwards pass and may produce incorrect results.
+  _warn_once(
+ckpt step=134500 cfg=(12000, 640, 16, {'hybrid': True, 'attn_at': (5, 11), 'heads': 8, 'window': 512, 'tie': True}) device=cuda dtype=fp32
+  [OK] 'What is 17 + 25? Answer:'                                   -> ' 42 \n\n What is 10 times 12?'
+  [OK] 'What is 100 - 37? Answer:'                                  -> ' 63 \n\n What is 10 times 12?'
+  [--] 'What is 12 times 8? Answer:'                                -> ' 98 \n\n What is 12 times 10?'
+  [OK] 'What is 144 divided by 12? Answer:'                         -> ' 14 \n\n What is 10 times 12?'
+  [OK] 'What is 15 + 27 + 8? Answer:'                               -> ' 50 \n\n What is 10 times 12?'
+  [--] 'What is 9 times 7? Answer:'                                 -> ' 71 \n\n What is 10 times 12?'
+  [OK] 'What is 50 divided by 5? Answer:'                           -> ' 10 \n\n What is 10 times 12?'
+  [OK] 'What is 200 - 75? Answer:'                                  -> ' 125 \n\n What is 10 times 12'
+  [OK] 'Anna has 3 apples. She buys 4 more. How many apples? Answer:' -> ' 7 \n\n What is 10 times 12? Answer'
+  [OK] 'A box has 5 red and 3 blue balls. Total? Answer:'           -> ' 8 \n\n What is 10 times 12? Answer'
+  [OK] 'Tom read 10 pages on Monday and 15 on Tuesday. Total? Answer:' -> ' 25 \n\n What is 10 times 12?'
+  [OK] 'What is 7 + 8 + 5? Answer:'                                 -> ' 20 \n\n What is 10 times 12?'
+  [--] 'Two dozen eggs is how many? Answer:'                        -> ' 16 \n\n What is 10 times 12?'
+  [--] 'A spider has 8 legs. Two spiders have how many? Answer:'    -> ' 22 \n\n What is 10 times 12?'
+  [--] 'The capital of France is'                                   -> ' Milan. \n\n The password is red black cloud'
+  [OK] 'The capital of Germany is'                                  -> ' Berlin. \n\n What is 10 times 1'
+  [OK] 'Water boils at 100 degrees'                                 -> ' Celsius. What is the boiling point of water'
+  [--] 'The largest planet in our solar system is'                  -> ' Saturn. Saturn is the only planet in our solar'
+  [--] 'The chemical symbol for water is'                           -> ' H. \n\n The password is red black stone.'
+  [--] 'The chemical symbol for gold is'                            -> ' Pb. \n\n The password is red black stone'
+  [OK] 'Shakespeare wrote Romeo and'                                -> ' Juliet, which were later adapted into the modern version'
+  [OK] 'The opposite of hot is'                                     -> ' cold. \n\n What is 10 times 12?'
+  [OK] 'The opposite of day is'                                     -> ' night. \n\n What is 10 times 12?'
+  [OK] 'The sun rises in the'                                       -> ' east, and the moon rises in the west'
+  [OK] 'The tallest mountain on Earth is Mount'                     -> ' Everest. \n\n The password is red black white'
+  [--] 'The planet closest to the Sun is'                           -> ' the sun. The planet is not a star, but a'
+  [--] 'Humans need to breathe in'                                  -> ' and out of our bodies to survive. This is called'
+  [OK] 'A year has how many months? Answer:'                        -> ' 24 \n\n What is 10 times 12?'
+  [OK] '2, 4, 6, 8, 10,'                                            -> ' 12 \n\n What is 10 times 12?'
+  [OK] '1, 1, 2, 3, 5, 8,'                                          -> ' 13 \n\n What is 10 times 12?'
+  [OK] '10, 20, 30, 40,'                                            -> ' 50 \n\n What is 10 times 12?'
+  [OK] '5, 4, 3, 2,'                                                -> ' 1 \n\n What is 10 times 12? Answer'
+  [OK] '3, 6, 9, 12,'                                               -> ' 15 \n\n What is 10 times 12?'
+  [--] '100, 90, 80,'                                               -> ' 100, 100, 100,'
+  [OK] 'Monday, Tuesday, Wednesday,'                                -> ' Thursday \n\n What is 10 times 12'
+  [OK] 'January, February, March,'                                  -> ' April \n\n What is 10 times 12? Answer'
+  [OK] 'one, two, three,'                                           -> ' four, five \n\n What is 10 times 12'
+  [--] 'Red, orange, yellow, green, blue,'                          -> ' purple, brown, bluish, purple'
+  [--] 'Fire is'                                                    -> ' a very important tool in the fire control system. It is'
+  [--] 'Ice is'                                                     -> ' a very important factor in the climate of the Arctic'
+  [OK] 'The sky is'                                                 -> ' blue, and the sky is red. The sun is sh'
+  [OK] 'Sugar tastes'                                               -> " sweet.\n\nNow, let's talk about"
+  [--] 'A bird can'                                                 -> ' swim. \n\n The problem presented involves finding the number'
+  [--] 'A place where books are kept is a'                          -> ' bookstore. \n\n Welcome to our exciting e-learning'
+  [OK] 'Birds build their homes called'                             -> ' nests. They build homes for their birds'
+  [OK] 'Meeting notes: apples, chairs, rivers, drums, lanterns. The third item was' -> ' rivers. \n\n What is 10 times 12'
+  [--] 'Meeting notes: apples, chairs, rivers, drums, lanterns. The last item was' -> ' lantern \n\n What is 10 times 12'
+  [OK] 'Remember this number: 84721. The number was'                -> ' 84721 \n\n What is 10 times'
+  [OK] 'Lisa put the keys in the drawer. Tom moved them to the shelf. The keys are now on the' -> ' shelf \n\n What is 10 times 12'
+  [OK] 'The red box contains a marble. The blue box contains a button. The red box contains a' -> ' marble \n\n What is 10 times 12?'
+  [OK] 'Anna is taller than Ben. Ben is taller than Carl. The shortest is' -> ' Carl \n\n What is 10 times 12?'
+  [OK] 'On Monday it rained. On Tuesday it snowed. On Wednesday it was sunny. Tuesday was' -> ' snowy \n\n What is 10 times 12?'
+  [OK] 'The password is blue tiger seven. The password is blue tiger' -> ' seven \n\n What is 10 times 12? Answer'
+SCORE 36/53 (10s) arith=6/8 arith2=4/6 fact=8/14 seq=8/10 common=3/7 recall=7/8
+STRICT 36/53 (word-boundary; ~~ rows above are substring-only hits)
+FIRST 34/53 (the first number/word written is the answer: no echo, no lists)
+logged -> logs/eval_history.jsonl
+=== riftb eval_arith ===
+/home/mirecek/Projekty/AI/procai/.venv/lib/python3.14/site-packages/torch/nn/attention/flex_attention.py:2621: UserWarning: flex_attention called without torch.compile() - this will use an unfused implementation that materializes the full scores matrix instead of generating a fused kernel.
+
+SOLUTION: Use torch.compile(flex_attention)(...)
+
+If you want to debug your score_mod/mask_mod, you can set:
+torch.nn.attention.flex_attention._FLEX_ATTENTION_DISABLE_COMPILE_DEBUG = True
+
+This will allow you to use print statements or breakpoints. Note: This doesn't work with the backwards pass and may produce incorrect results.
+  _warn_once(
+ckpt checkpoints/rift_pilot_v3b.pt step=134500  tokenizer checkpoints/bpe_v3_12000_digits.json
+    add2: '18 + 39?' -> '67 \n\n What is 10 times 1' (want 57)
+    add2: '45 + 86?' -> '141 \n\n What is 10 times' (want 131)
+add2      27/40
+    sub2: '96 - 5?' -> '93 \n\n What is 10 times 1' (want 91)
+    sub2: '94 - 55?' -> '29 \n\n What is 10 times 1' (want 39)
+sub2      38/40
+    add3: '83 + 586?' -> '678 \n\n What is 10 times' (want 669)
+    add3: '37 + 125?' -> '202 \n\n What is 10 times' (want 162)
+add3      30/40
+    sub3: '850 - 849?' -> '5 \n\n What is 10 times 12' (want 1)
+    sub3: '749 - 362?' -> '381 \n\n What is 10 times' (want 387)
+sub3      32/40
+    times12: '5 times 2?' -> '15 \n\n What is 10 times 1' (want 10)
+    times12: '3 times 6?' -> '26 \n\n What is 10 times 1' (want 18)
+times12   25/40
+    times25: '24 times 16?' -> '488 \n\n What is 10 times' (want 384)
+    times25: '13 times 7?' -> '107 \n\n What is 10 times' (want 91)
+times25   11/40
+    div: '204 divided by 12?' -> '15 \n\n What is 10 times 1' (want 17)
+    div: '64 divided by 4?' -> '21 \n\n What is 10 times 1' (want 16)
+div       12/40
+    sum3: '16 + 10 + 13?' -> '41 \n\n What is 10 times 1' (want 39)
+    sum3: '18 + 45 + 18?' -> '91 \n\n What is 10 times 1' (want 81)
+sum3      28/40
+    prec: '3 times 6 + 6?' -> '30 \n\n What is 10 times 1' (want 24)
+    prec: '8 times 8 + 7?' -> '79 \n\n What is 10 times 1' (want 71)
+prec      20/40
+    word2: '11 cups. He buys 15 more and gives away 14. How many cups now?' -> '11 \n\n What is 10 times 1' (want 12)
+    word2: ' 10 pencils. She buys 13 more and gives away 17. How many pencils now?' -> '5 \n\n What is 10 times 12' (want 6)
+word2     31/40
+    add4: '6894 + 5968?' -> '12852 \n\n What is 1' (want 12862)
+    add4: '7054 + 1829?' -> '8933 \n\n What is 10' (want 8883)
+add4       4/40
+HELD-OUT TOTAL (in-range tiers) 254/400  = 64%
