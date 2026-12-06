@@ -433,7 +433,9 @@ lineage (fresh pretrain). Filed in `docs/ARCH_V4.md`, all with tiny-scale
 (d=128, <4h) validation protocols + pre-registered kill rules, none a
 vertical loop: (1) Place-Value Gating - significance-conditioned PGLR
 biases for length transfer (work-mode first: column markers proven in #21;
-direct-mode length-predictor is the weak half); (2) Write-Gated Delta Slot -
+direct-mode length-predictor is the weak half; S1-tiny also carries a
+loop-for-DEPTH arm (T=2 vs T=1 on 4-digit add) since #17/#19 killed loops
+on recall only - shared control decides depth-vs-invariance); (2) Write-Gated Delta Slot -
 one aux-supervised associative matrix past the 512 edge (KH-1 de-risks our
 GPU class; no-hero-seeds rule from their measured variance); (3) Modular
 Audit - residue heads + host-executed rejection (fast-follow only after v4
