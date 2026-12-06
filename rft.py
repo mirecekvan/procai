@@ -30,6 +30,7 @@ import torch
 import torch.nn.functional as F
 
 from make_teacher_traces import check_trace as ledger_check, v3_prompt
+from eval_ledger import first_terminal  # rft labeling matches eval (FIRST #### wins)
 from procai.bpe import BPETokenizer
 from procai.torch_model import model_from_ckpt
 from procai.sample import generate_batched
@@ -80,7 +81,11 @@ def main():
                          "are paired per-prompt with teacher D+ (skips abstention/span rows)")
     ap.add_argument("--gen_n", type=int, default=None,
                     help="generation length (default 150 direct, 256 LEDGER)")
+    ap.add_argument("--seed", type=int, default=0, help="train-shuffle seed")
     args = ap.parse_args()
+    if args.rift and args.r_neg >= 0:
+        raise SystemExit(f"--r_neg must be negative (got {args.r_neg}): a positive "
+                         f"value teaches the model its failures")
     if args.device == "auto":
         args.device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -109,6 +114,9 @@ def main():
         if not kept:
             print("nothing to train on, stopping")
             return False
+        print("note: legacy RFT trains prompt tokens too (no prefix mask); "
+              "prefer --rift for answer-only loss", flush=True)
+        onp.random.seed(args.seed)
         model.train()
         opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
         ids_list = [tok.encode(t)[:512] for t in kept]
@@ -146,6 +154,7 @@ def main():
         model.train()
         model.ckpt_blocks = True  # sft.py-proven: this fits batch 8x512 on 8GB
         opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
+        onp.random.seed(args.seed)
 
         def batch_loss(rows):
             bb = [ids[:512] for ids, _ in rows]
@@ -169,9 +178,9 @@ def main():
             pi = onp.random.permutation(len(pos))
             ni = onp.random.permutation(len(neg))
             nb = max(len(pi), len(ni))
-            for i in range(0, nb, 4):
-                pb = [pos[j] for j in pi[i:i + 4]] or [pos[pi[0 % len(pi)]]]
-                qb = [neg[j] for j in ni[i:i + 4]] or [neg[ni[0 % len(ni)]]]
+            for i in range(0, nb, 4):  # minority cycles with modulo (never one-sample repeat)
+                pb = [pos[pi[(i + k) % len(pi)]] for k in range(4)]
+                qb = [neg[ni[(i + k) % len(ni)]] for k in range(4)]
                 opt.zero_grad()
                 ce, _, kp = batch_loss(pb)  # sequential backwards: peak = 1 graph
                 lp = ce.sum() / kp.sum().clamp(min=1)
@@ -220,12 +229,18 @@ def main():
 
     pos_samples = []
     if args.pos_in:  # teacher positives as D+ (RIFT needs mixed signs; yield is 3.5%)
+        n_skip = 0
         for line in open(args.pos_in):
             r = json.loads(line)
+            trace = r["text"][len(r.get("prefix", "")):]
+            if gold_answer(trace) is None:  # numeric-only: abstention/entail D+ with
+                n_skip += 1                 # numeric-only D- would teach shape, not truth
+                continue
             s = to_sample(r["text"], r.get("prefix", ""), 1.0)
             if s:
                 pos_samples.append(s)
-        print(f"loaded {len(pos_samples)} teacher positives from {args.pos_in}", flush=True)
+        print(f"loaded {len(pos_samples)} teacher positives from {args.pos_in} "
+              f"(skipped {n_skip} non-numeric)", flush=True)
 
     gen_n = args.gen_n or (256 if args.ledger else 150)
     if args.prompts_in:  # paired per-prompt D-: unique numeric prefixes+wants
@@ -268,14 +283,20 @@ def main():
             if args.rift:  # all k samples with signed rewards, no early break
                 for cont in conts:
                     body = cont[len(prompt):]
-                    good = ledger_check(body, want) if args.ledger else gold_answer(body) == want
+                    if args.ledger:  # FIRST-#### labeling, same as eval_ledger
+                        good = ledger_check(first_terminal(body), want)
+                    else:
+                        good = gold_answer(body) == want
                     s = to_sample(prompt + body, prompt, 1.0 if good else args.r_neg)
                     if s:
                         samples.append(s)
             else:
                 for cont in conts:          # first correct one wins, as before
                     body = cont[len(prompt):]
-                    good = ledger_check(body, want) if args.ledger else gold_answer(body) == want
+                    if args.ledger:
+                        good = ledger_check(first_terminal(body), want)
+                    else:
+                        good = gold_answer(body) == want
                     if good:
                         kept.append(prompt + body)
                         break

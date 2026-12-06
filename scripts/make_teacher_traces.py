@@ -202,8 +202,9 @@ def _arith_eval(expr):
 
 
 def _eq_parts(frag):
-    """A step may chain equations ('17 - 19 = -2; -2 + 12 = 10'): verify each."""
-    return [p for p in frag.split(";") if "=" in p]
+    """Split chained equations ('17-19=-2; -2+12=10', '2+2=4, 4+4=8'): every part
+    verified separately, so a wrong second half cannot hide behind a right first."""
+    return [p for p in re.split(r"[;,]", frag) if "=" in p]
 
 
 def equations_ok(trace, require_found=True):
@@ -228,6 +229,8 @@ def equations_ok(trace, require_found=True):
                 return False  # numeric: every numbered step must compute (F5 waffle)
             continue  # non-numeric: prose steps are the judge's job, not this gate's
         for part in parts:
+            if part.count("=") != 1:  # malformed: one equation per part, chains use ; or ,
+                return False
             mm = re.match(r"\s*(.+?)\s*=\s*(-?[\d.]+)", part)
             lhs = mm.group(1) if mm else part.split("=", 1)[0]
             if not re.search(r"\d", lhs):
@@ -433,7 +436,8 @@ def correct_v4(trace, want, kind):
         return False
     if want.startswith("CANNOT TELL:"):
         return True
-    need_eq = kind not in ("entail", "explain_mc", "qa_abs")
+    need_eq = bool(re.fullmatch(r"-?\d+(\.\d+)?", want))  # numeric gold (gsm8k/math3/
+    # synth/twin) must show equations; YES/NO/A/B/CANNOT-TELL prose is judge-scored
     return equations_ok(trace, require_found=need_eq)
 
 
@@ -626,6 +630,8 @@ def main():
     ap.add_argument("--prompt_version", choices=["v1", "v2", "v3", "v4"], default="v3")
     ap.add_argument("--jobs", type=int, default=2,
                     help="parallel generation workers (API/ollama backends; HF forced to 1)")
+    ap.add_argument("--resume", action="store_true",
+                    help="skip prompts already present in --out (append mode for killed runs)")
     args = ap.parse_args()
     if args.backend == "hf" and args.jobs != 1:
         print("note: --backend hf forces --jobs 1 (transformers generate is not thread-safe)")
@@ -709,8 +715,18 @@ def main():
 
     is_v4 = args.prompt_version == "v4"
     gen = gen_one_v4 if is_v4 else gen_one
+    if args.resume and os.path.exists(args.out):
+        done = set()
+        with open(args.out) as rf:
+            for line in rf:
+                try:
+                    done.add(json.loads(line)["prefix"])
+                except (json.JSONDecodeError, KeyError):
+                    continue
+        recs = [r for r in recs if r[0] not in done]
+        print(f"resume: {len(done)} prompts already done, {len(recs)} to go", flush=True)
     kept, tot_c, tot_k, rat, strict_n = 0, 0, 0, 0, 0
-    with open(args.out, "w") as f:
+    with open(args.out, "a" if args.resume else "w") as f:
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             for i, res in enumerate(pool.map(gen, recs)):
                 rows, nc, nk, n_rat = res[0], res[1], res[2], res[3]

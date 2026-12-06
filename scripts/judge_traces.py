@@ -52,7 +52,7 @@ def parse_scores(reply):
     for line in reply.strip().splitlines():
         m = _SCORE_RE.search(line)
         if m:
-            out[m.group(1)] = (int(m.group(2)), int(m.group(3)), int(m.group(4)))
+            out[m.group(1).rstrip(":")] = (int(m.group(2)), int(m.group(3)), int(m.group(4)))
     return out
 
 
@@ -90,6 +90,9 @@ def main():
         rng.shuffle(rs)
         sample.extend(rs[: min(args.per_family, max(1, args.n // max(1, len(by_fam))))])
     sample = sample[: args.n]
+    if len(sample) < min(args.n, len(rows)):
+        print(f"note: per_family cap shrank the sample to {len(sample)} "
+              f"(asked {args.n}; raise --per_family)", flush=True)
     print(f"scoring {len(sample)} traces from {args.inp} ({len(rows)} rows, "
           f"{len(by_fam)} families)", flush=True)
 
@@ -131,6 +134,7 @@ def main():
                     got += 1
                 else:
                     unscored += 1
+            f.flush()
             print(f"judged {got}/{len(pending)} (cache hits {hits})", flush=True)
 
     agg = {}
