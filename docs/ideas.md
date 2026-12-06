@@ -354,3 +354,15 @@ capability unlock) and with the ρ:ɡeon vertical/horizontal framing in the
 Dec-2026 notes. GPU time goes to the SFT pilots (#18). Harness + modes kept
 (`scripts/loop_tiny.py`, `torch_model.py` loop_mode) - reusable in one
 command if a new mechanism arrives.
+
+## 20. Gapped-recall continuation (RUNNING 2026-12-06)
+
+Attacks the recall floor, not the window: `longctx_check.py` s6 says the
+model copies a 5-digit code 6/10 with empty context and 10/10 at 250 tok
+back, 0/10 past the 512 edge; 53-task recall is 7/8 with slips. Treatment:
+16k recall-profile rows (61% `gen_recall_gap` distance curriculum + recall /
+fact / common / seq keepers) + 4k replay (80/20), prefix-masked SFT 1500
+steps from v3.1 (`checkpoints/recall_pilot.pt`). WITH replay, so K5 applies
+properly this time. Pre-registered KILL: FIRST < 32 OR digit-free > +0.02 OR
+53-recall < 6/8. The bet (signal, not gate): floor 6/10 up and/or 250-tok
+10/10 held with fewer slips. Result goes here.
