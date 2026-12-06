@@ -417,6 +417,15 @@ honesty + memory; a second trace dialect would split the signal). It is the
 documented hedge: if the v4 arm disappoints on GSM8K-ledger, column (proven
 +35 pp work-mode) becomes the fallback work story for v3.3.
 
+**CORRECTION 2026-12-06 (pipeline audit P1, then refuted):** the audit found
+tsub2/3 eval draws unfiltered (39-49/100 train overlap) and flagged tsub2
+39/100 as memorisation-confounded. Correct response, wrong inference: the
+held-only re-run scores tsub2 **38**/100, tsub3 7/100 (tadd unchanged 34/7;
+tadd4/tsub4 2/3 = stream-shift noise around zero). Same score on
+train-disjoint items = genuine generalisation, not memorisation. #21 stands
+corrected (tsub2 39->38, tsub3 9->7); eval_scratch now routes tsub through
+the held path permanently.
+
 ## 22. Post-launch lineage bets (FILED 2026-12-06, not started)
 
 Tuesday ships post-training on frozen v3.1; architecture is the next

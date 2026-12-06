@@ -1,0 +1,71 @@
+===== base =====
+/home/mirecek/Projekty/AI/procai/.venv/lib/python3.14/site-packages/torch/nn/attention/flex_attention.py:2621: UserWarning: flex_attention called without torch.compile() - this will use an unfused implementation that materializes the full scores matrix instead of generating a fused kernel.
+
+SOLUTION: Use torch.compile(flex_attention)(...)
+
+If you want to debug your score_mod/mask_mod, you can set:
+torch.nn.attention.flex_attention._FLEX_ATTENTION_DISABLE_COMPILE_DEBUG = True
+
+This will allow you to use print statements or breakpoints. Note: This doesn't work with the backwards pass and may produce incorrect results.
+  _warn_once(
+note: loop adapter starts fresh (ckpt predates LoopCore-2)
+ckpt release/procai_v3_1_fp32.pt step=134500 tokenizer checkpoints/bpe_v3_12000_digits.json
+    tadd2: '53 + 93' -> '53 + 93 = 139 + 93 = 139 + 93 = 139 + 93 = 139 + 93 = 139 + ' (want 146)
+    tadd2: '41 + 3' -> '41 + 3 = 41 + 3 = 49. 42. What is 41 + 3? Work: 41 + 3 = 41 ' (want 44)
+tadd2      3/100
+    tadd3: '978 + 209' -> '978 + 209 = 2078 + 209 = 2078 + 209 = 2078 + 209 = 2078 + 20' (want 1187)
+    tadd3: '997 + 628' -> '997 + 628? 997 + 628? 997 + 628? 997 + 628? 997 + 628? 997 +' (want 1625)
+tadd3      0/100
+    tsub2: '80 - 17' -> '80 - 17 = 170 - 17 = 170 - 17 = 170 - 17 = 170 - 17 = 170 - ' (want 63)
+    tsub2: '99 - 48' -> '99 - 48 = 24. Work: 99 - 48 = 24. Work: 99 - 48 = 24. Work: ' (want 51)
+tsub2      3/100
+    tsub3: '485 - 69' -> '485 - 69 = 155 - 19 = 155 - 19 = 155 - 19 = 155 - 19 = 155 -' (want 416)
+    tsub3: '435 - 188' -> '435 - 188 = 135 - 188 = 135 - 188 = 135 - 188 = 135 - 188 = ' (want 247)
+tsub3      0/100
+    tadd4: '4887 + 2287' -> '4887 + 2287 = 2287 + 2287 = 2287 + 2287 = 2287 + 2287 = 2287' (want 7174)
+    tadd4: '7709 + 6361' -> '7709 + 6361 = 10439 + 6361 = 10439 + 6361 = 10439 + 6361 = 1' (want 14070)
+tadd4      0/100
+    tadd5: '34630 + 26023' -> '34630 + 26023 = 34630 + 26023 = 34630 + 26023 = 34630 + 2602' (want 60653)
+    tadd5: '19867 + 18348' -> '19867 + 18348 = 19867 + 19867 = 19867 + 19867 = 19867 + 1986' (want 38215)
+tadd5      0/100
+    tadd6: '411631 + 774385' -> '411631 = 411631 + 774385 = 411631 + 774385 = 411631 + 774385' (want 1186016)
+    tadd6: '155013 + 184411' -> '155013 = 155013 + 184411 = 155013 + 184411 = 155013 + 184411' (want 339424)
+tadd6      0/100
+    tsub4: '3004 - 2941' -> '3004 - 2941 = 3004 - 2941 = 3004 - 2941 = 3004 - 2941 = 3004' (want 63)
+    tsub4: '7966 - 2600' -> '7966 - 2600 = 7966 - 2600 = 7966 - 2600 = 7966 - 2600 = 7966' (want 5366)
+tsub4      0/100
+===== trace =====
+/home/mirecek/Projekty/AI/procai/.venv/lib/python3.14/site-packages/torch/nn/attention/flex_attention.py:2621: UserWarning: flex_attention called without torch.compile() - this will use an unfused implementation that materializes the full scores matrix instead of generating a fused kernel.
+
+SOLUTION: Use torch.compile(flex_attention)(...)
+
+If you want to debug your score_mod/mask_mod, you can set:
+torch.nn.attention.flex_attention._FLEX_ATTENTION_DISABLE_COMPILE_DEBUG = True
+
+This will allow you to use print statements or breakpoints. Note: This doesn't work with the backwards pass and may produce incorrect results.
+  _warn_once(
+ckpt checkpoints/trace_pilot.pt step=134500 tokenizer checkpoints/bpe_v3_12000_digits.json
+    tadd2: '53 + 93' -> '3+3+0=6 5+9+0=12 Answer: 1267 \n\n What is 12 times 10? Answer' (want 146)
+    tadd2: '41 + 3' -> '1+3+0=4 4+3+0=7 Answer: 76 \n\n What is 12 times 10? Answer: 1' (want 44)
+tadd2     34/100
+    tadd3: '997 + 628' -> '7+8+0=16 9+2+1=12 9+6+1=15 Answer: 1525 \n\n What is 12 times ' (want 1625)
+    tadd3: '337 + 614' -> '7+4+0=13 3+1+1=6 3+6+0=9 Answer: 9511 Answer: 9701 Answer: 9' (want 951)
+tadd3      7/100
+    tsub2: '80 - 17' -> '0-7-0=4 8-1-1=3 Answer: 33 \n\n What is 12 times 10? Answer: 1' (want 63)
+    tsub2: '63 - 53' -> '3-3-0=0 6-5-1=2 Answer: 20 \n\n What is 12 times 10? Answer: 1' (want 10)
+tsub2     38/100
+    tsub3: '485 - 69' -> '5-9-0=5 8-6-1=3 4-6-1=1 Answer: 196 \n\n What is 12 times 10? ' (want 416)
+    tsub3: '435 - 188' -> '5-8-0=9 3-1-1=2 4-1-0=4 Answer: 457 \n\n What is 10 times 11? ' (want 247)
+tsub3      7/100
+    tadd4: '4887 + 2287' -> '8+8+0=12 8+2+1=10 4+2+1=6 Answer: 61557 \n\n The problem prese' (want 7174)
+    tadd4: '7709 + 6361' -> '0+7+0=7 7+3+0=8 7+6+0=11 7+3+1=11 Answer: 11179 + 6361 Answe' (want 14070)
+tadd4      2/100
+    tadd5: '34630 + 26023' -> '6+0+0=6 4+6+0=10 3+6+1=9 Answer: 909933333333333333333333333' (want 60653)
+    tadd5: '19867 + 18348' -> '6+8+0=10 9+9+1=14 1+8+1=11 Answer: 1122484444444444444444444' (want 38215)
+tadd5      0/100
+    tadd6: '411631 + 774385' -> '1+7+0=7 1+7+0=8 4+7+0=9 Answer: 9899999999999999999999999999' (want 1186016)
+    tadd6: '155013 + 184411' -> '5+4+0=9 5+8+0=13 1+1+1=2 Answer: 235113333333333333333333333' (want 339424)
+tadd6      0/100
+    tsub4: '3004 - 2941' -> '0-4-0=4 0-9-1=4 3-2-1=1 Answer: 1195 \n\n The problem presente' (want 63)
+    tsub4: '9966 - 5337' -> '6-7-0=7 9-3-0=2 9-5-0=1 Answer: 17397 \n\n What is 12 times 10' (want 4629)
+tsub4      3/100
