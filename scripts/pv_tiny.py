@@ -163,6 +163,22 @@ def exact_after_A(comp_ids, ans):
     return txt.split("A")[-1] == ans if "A" in txt else False
 
 
+def partial_after_A(comp_ids, ans, gold_ids):
+    """Diagnostic (not gated): fraction of answer digits right + fraction of
+    emitted columns exactly matching gold columns. Exact-match needs CE<<0.1
+    (0.8^35 traces); partials show separation while exact is still at floor."""
+    def txt(ids):
+        return "".join(str(t - 1) if is_digit(t) else ("A" if t == A else "?") for t in ids)
+    got = txt(comp_ids).split("A")[-1] if "A" in txt(comp_ids) else ""
+    gotd = "".join(c for c in got if c.isdigit())
+    n = max(len(ans), 1)
+    df = sum(1 for a, b in zip(gotd.rjust(len(ans), "?"), ans) if a == b) / n
+    gcol = txt(gold_ids).split("A")[0].split(",")
+    ecol = txt(comp_ids).split("A")[0].split(",")
+    cf = sum(1 for a, b in zip(ecol, gcol) if a == b) / max(1, len(gcol))
+    return df, cf
+
+
 def exact_direct(comp_ids, ans, maxlen=8):
     got = "".join(str(t - 1) for t in comp_ids[:maxlen] if is_digit(t))
     return got == ans
@@ -172,13 +188,14 @@ def exact_direct(comp_ids, ans, maxlen=8):
 def evaluate(model, n, lo, hi, dev, tag=""):
     """(col, direct-L, direct-oracle, Lacc, col-shuffled) exact-match + sub splits."""
     rng = random.Random(999 if tag == "ood" else 777)
-    res = {"col": [], "dirL": [], "dirO": [], "L": [], "colsh": []}
+    res = {"col": [], "dirL": [], "dirO": [], "L": [], "colsh": [], "part": []}
     for _ in range(n):
         for column in (True, False):
             prompt, comp, ans, sub = gen_row(rng, lo, hi, column)
             if column:
                 out = generate(model, prompt, lambda ot: sum(1 for t in ot if t == EQ), dev, 80)
                 res["col"].append((exact_after_A(out, ans), sub))
+                res["part"].append(partial_after_A(out, ans, comp) + (sub,))
                 sout = generate(model, prompt,
                                 lambda ot: (sum(1 for t in ot if t == EQ) + 3) % 8, dev, 80)
                 res["colsh"].append((exact_after_A(sout, ans), sub))
@@ -278,12 +295,17 @@ def main():
                    "col_ood": mean(ev_ood["col"]), "dirL_ood": mean(ev_ood["dirL"]),
                    "dirO_ood": mean(ev_ood["dirO"]), "L_ood": mean(ev_ood["L"]),
                    "colsh_ood": mean(ev_ood["colsh"]),
-                   "sub_col_ood": submean(ev_ood["col"])}
+                   "sub_col_ood": submean(ev_ood["col"]),
+                   "part_d_ood": sum(d for d, _, _ in ev_ood["part"]) / max(1, len(ev_ood["part"])),
+                   "part_c_ood": sum(c for _, c, _ in ev_ood["part"]) / max(1, len(ev_ood["part"])),
+                   "part_d_in": sum(d for d, _, _ in ev_in["part"]) / max(1, len(ev_in["part"])),
+                   "part_c_in": sum(c for _, c, _ in ev_in["part"]) / max(1, len(ev_in["part"]))}
             results[arm].append((seed, row))
             print(f"[{arm} seed={seed}] in_col={row['col_in']:.3f} ood_col={row['col_ood']:.3f} "
                   f"(sub {row['sub_col_ood']:.3f}) ood_dirL={row['dirL_ood']:.3f} "
                   f"ood_dirO={row['dirO_ood']:.3f} L={row['L_ood']:.2f} "
-                  f"shuf={row['colsh_ood']:.3f} ({time.time()-t0:.0f}s)", flush=True)
+                  f"shuf={row['colsh_ood']:.3f} partD={row['part_d_ood']:.2f}/{row['part_d_in']:.2f} "
+                  f"partC={row['part_c_ood']:.2f}/{row['part_c_in']:.2f} ({time.time()-t0:.0f}s)", flush=True)
     v, g, d, k, l = verdict(results)
     print(f"=== verdict: {v} (gain={g:+.3f} drop={d:+.3f} shuffled-keep={k:.0%} L={l:.2f}) ===")
     os.makedirs("logs", exist_ok=True)
