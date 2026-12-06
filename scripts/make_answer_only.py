@@ -19,6 +19,7 @@ def main():
     with open(args.out, "w") as f:
         for line in open(args.inp):
             r = json.loads(line)
+            assert r["text"].startswith(r.get("prefix", "")), "prefix must head text"
             trace = r["text"][len(r.get("prefix", "")):]
             lines = [l for l in trace.strip().splitlines() if l.strip()]
             if not lines or not lines[-1].startswith("#### "):

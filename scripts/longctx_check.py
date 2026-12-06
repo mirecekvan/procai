@@ -432,9 +432,9 @@ def sec_needle(dev, ckpt="checkpoints/procai_v3.pt", lengths=None, back_list=Non
         return (sum(h for h, _, _ in res), len(res),
                 sum(t for _, t, _ in res) / len(res), res[0][2])
 
-    sub("floor: needle and question only, no filler at all (can it copy anything?)")
+    sub("floor: needle and question in a 64-token window (short-context copy, not filler-free)")
     h, n, _, _ = rate(64, 0)
-    print(f"  ctx=     64  no filler, 0 tok back   {h}/{n}  {'#' * h}{'.' * (n - h)}")
+    print(f"  ctx=     64  short ctx, 0 tok back   {h}/{n}  {'#' * h}{'.' * (n - h)}")
 
     L = 8192
     sub(f"recall vs distance, fixed context L={L}, {n} codes per point "
