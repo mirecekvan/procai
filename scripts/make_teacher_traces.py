@@ -731,6 +731,7 @@ def main():
                     f.write(json.dumps(rec) + "\n")
                     kept += 1
                 if (i + 1) % 25 == 0:
+                    f.flush()  # visible progress for long API runs (tail the .jsonl)
                     print(f"gen {i+1}/{len(recs)} kept={kept} pass@1={tot_c/max(1,tot_k):.2f}", flush=True)
     extra = f", strict {strict_n}/{kept}" if is_v4 else ""
     print(f"kept {kept} traces from {len(recs)} prompts -> {args.out} "
