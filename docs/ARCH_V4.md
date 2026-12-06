@@ -47,6 +47,21 @@ ablation keeps >50% of gain (gain must COME from significance); (iv) L^ accuracy
 Top risk: L2R emission cannot observe significance without lookahead -- if L^ misfires, ALL columns
 mislabeled and direct mode goes BELOW baseline; work-mode path bets col markers survive pretraining.
 
+Loop-for-depth companion arm (same control decides depth-vs-invariance; external review
+contributed two load-bearing design rules, recorded here so v4 builds them right):
+(R1) VERTICAL/HORIZONTAL SEPARATION: the inner loop iterates ONLY over h_t while reading a
+FROZEN S_{t-1}; the horizontal S_{t-1}->S_t transition fires exactly ONCE per token. Rationale:
+per-iteration S writes let heavy tokens erase old context faster than light ones (rate-coupled
+forgetting). VIOLATION = instant redesign, not a tuning knob.
+(R2) INPUT INJECTION: re-add h_t^{(0)} every iteration. Without it the shared-weight loop
+collapses to a point or drifts off-distribution within a few iters (fixed-point/atractor failure).
+(R3) COMPUTE DIRECTION: L2R-without-scratch forces full carry propagation BEFORE the first output
+digit (4-digit chains span the input); the loop must do it all pre-first-token. That is WHY S1 is
+scoped work-mode-first: col markers + emitted columns ARE the scratch that offloads direction;
+the loop arm answers "can latent iteration substitute for emitted scratch?" if NO (predicted by
+our 3 NULLs + gate-decay), depth is dead and invariance (PVG) is the only remaining lever.
+Decision record: loop-vs-stash is TESTED, not debated -- both arms share the S1-tiny control.
+
 ## S2. Modular Audit (residue-checksum head) — honesty/verification [RANK 3]
 Attacks (2): CHECK-matches imitation (shape without verification); product/division digit slips.
 Mechanism: two aux heads on final hidden state at answer tokens: m^=softmax(W_m h) over mod-9,
