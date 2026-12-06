@@ -441,3 +441,16 @@ GPU class; no-hero-seeds rule from their measured variance); (3) Modular
 Audit - residue heads + host-executed rejection (fast-follow only after v4
 data shows what honesty remains unlearned). Survey spot-verified (Olmicro,
 KH-1 real). First GPU goes to S1-tiny after the launch dust settles.
+
+## 23. State-forked best-of-N (NULL on v3 arm 2026-12-06, parked for v4 arm)
+
+The external suggestion: 4MB ProcAI state forks into N cheap branches
+(verified: 4.11 MB/fork, 8 branches = 33 MB, 1 shared prefill) + gold-free
+selection (one-#### + re-executed equations, virtue-ranked). 60 GSM8K-ledger
+items, v3 arm, N=8: greedy 0/60, select 0/60, vote 1/60, oracle 6/60.
+Pre-registered bars (+15pp oracle, +5pp select) missed: NULL. Correct reading:
+8x of ~nothing is nothing - per-sample success is ~1.25% (6/480), so no
+selector can manufacture correctness (same yield lesson as #10). The mechanism
+is UNPROVEN, not disproven: re-run the identical script on the v4 arm, where
+10-20% sample quality would give oracle ~50%+ and selection something to rank.
+`scripts/branch_select.py` committed, one command.
