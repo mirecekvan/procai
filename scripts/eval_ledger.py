@@ -1,0 +1,102 @@
+"""LEDGER work-mode eval: can the student solve problems by writing LEDGER traces?
+
+Prompt = the v3/v4 teacher shape (GIVEN/WANT/steps/CHECK/####); scored by the
+#### number (check_trace: last-marker-wins + numeric norm). Items the student
+never trained on: GSM8K-test (strict: teacher used GSM8K-train) + fresh-seed
+synth instances. Greedy, 256 tokens.
+
+  .venv/bin/python scripts/eval_ledger.py --ckpt checkpoints/sft_pilot_v3.pt --tok_path checkpoints/bpe_v3_12000_digits.json --device cuda
+"""
+import argparse
+import os
+import random
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import torch
+
+import make_synth as ms
+from make_teacher_traces import check_trace, gold_answer, v3_prompt, v4_prompt
+from procai.bpe import resolve_tokenizer
+from procai.torch_model import model_from_ckpt
+
+
+@torch.no_grad()
+def ledger_answer(model, tok, prompt, dev, n=256):
+    ids = tok.encode(prompt)
+    new = []
+    for _ in range(n):
+        x = torch.tensor([(ids + new)[-1024:]], device=dev)
+        new.append(int(model(x)[0, -1].argmax()))
+    return tok.decode(new)
+
+
+def first_terminal(raw):
+    """Truncate after the first #### line (inclusive): deployment uses a stop
+    string, so the FIRST marker is the answer. Last-wins would score the
+    post-answer ramble (####-spam, new 'Problem:') instead of the solution."""
+    out = []
+    for line in raw.splitlines():
+        out.append(line)
+        if line.strip().startswith("#### "):
+            break
+    return "\n".join(out)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt", default="checkpoints/procai_v3.pt")
+    ap.add_argument("--tok_path", default=None)
+    ap.add_argument("--device", default="auto")
+    ap.add_argument("--prompt_version", choices=["v3", "v4"], default="v3")
+    ap.add_argument("--n_gsm", type=int, default=100)
+    ap.add_argument("--n_synth", type=int, default=100)
+    ap.add_argument("--seed", type=int, default=777)
+    ap.add_argument("--show", type=int, default=2)
+    ap.add_argument("--save_raw", default=None, help="jsonl path for raw generations")
+    args = ap.parse_args()
+    if args.device == "auto":
+        args.device = "cuda" if torch.cuda.is_available() else "cpu"
+    model, ck = model_from_ckpt(args.ckpt, map_location=args.device)
+    tok = resolve_tokenizer(model, args.tok_path)
+    fmt = v4_prompt if args.prompt_version == "v4" else v3_prompt
+    print(f"ckpt {args.ckpt} step={ck.get('step')} prompt={args.prompt_version}")
+    rng = random.Random(args.seed)
+    ms.MODE = "train"  # fresh-seed instances (unseen); templates intentionally shared
+    items = []
+    for _ in range(args.n_synth):
+        p, a = (ms.gen_multi if rng.random() < 0.5 else ms.gen_arith2)(rng)
+        items.append((p, a, "synth"))
+    from datasets import load_dataset
+    ds = load_dataset("openai/gsm8k", "main", split="test")
+    for i in random.Random(args.seed + 1).sample(range(len(ds)), args.n_gsm):
+        want = gold_answer(ds[i]["answer"])
+        if want is not None:
+            items.append((ds[i]["question"].strip(), want, "gsm8k"))
+    ok, tot = {}, {}
+    shown = 0
+    raws = []
+    for p, want, kind in items:
+        raw = ledger_answer(model, tok, fmt(p), args.device)
+        ans = first_terminal(raw)
+        hit = check_trace(ans, want)
+        ok[kind] = ok.get(kind, 0) + hit
+        tot[kind] = tot.get(kind, 0) + 1
+        raws.append({"q": p, "want": want, "kind": kind, "hit": hit, "raw": ans})
+        if not hit and shown < args.show:
+            print(f"    miss[{kind}] want={want} got={ans[-150:].strip()!r}")
+            shown += 1
+    if args.save_raw:
+        import json
+        with open(args.save_raw, "w") as f:
+            for r in raws:
+                f.write(json.dumps(r) + "\n")
+    for kind in sorted(tot):
+        print(f"ledger-{kind:6s} {ok[kind]:3d}/{tot[kind]}")
+    print(f"LEDGER-TOTAL {sum(ok.values())}/{sum(tot.values())}")
+
+
+if __name__ == "__main__":
+    main()

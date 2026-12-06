@@ -278,8 +278,31 @@ but only 19 are GSM8K (vs v1's balanced 78/165) - strict gates collapse
 hard-problem coverage, and the v3 full run additionally ate unretried 429s (it
 launched before the retry commit). v1 is balanced but teaches LaTeX/`$`/comma
 slop (no format gate). So neither set is the answer yet: v3's cleanliness with
-v1's hardness mix is the target. SFT pilot (v1 vs v3 data, 400 steps) queued
-behind the GPU run of #19; per-gate GSM8K diagnosis running.
+v1's hardness mix is the target.
+
+**RESULT 2026-12-06 (SFT pilot, 400 steps from v3.1, no replay, `logs/pilot_*`):**
+
+| arm (122-165 rows) | 53 / FIRST | held-out arith | LEDGER work | digit-free |
+|---|---|---|---|---|
+| base v3.1 | 36 / 34 | 252 | ~0 % | 2.2828 |
+| v1 loose traces | 31 / **29** | 217 | ~0 % | 2.3352 |
+| v3 LEDGER traces | 35 / 33 | **262** | shape yes, arith no | 2.3320 |
+| no-CoT control | 33 / 31 | 229 | ~0 % | 2.3268 |
+
+v1 FIRES K1 (FIRST 29 < 32): loose LaTeX-slop traces actively hurt
+(arith -35, `####`-spam degeneration) - v1 as a data strategy is dead, and
+"is v3 really better" is settled downstream: yes, decisively. The no-CoT
+control memorizes (loss 0.045) and regresses (arith -23): K0 is inverted,
+traces beat answer-only, no reasoning cliff here. v3 holds the 53 (33, -1
+noise) and gains +10 arith; inspection shows it learned the LEDGER shape
+(GIVEN/WANT/steps/CHECK/####) but fails 2-digit arithmetic inside traces -
+even on a training item (23-15=10, CHECK "matches" imitated, not computed).
+That last line is the honesty problem in miniature and the reason v4 exists.
+Forgetting (+0.05 all arms) is the no-replay protocol gap (the spec pilot
+includes replay), not a kill. eval_scratch (column format) stays ~0 for all
+arms including base - wrong instrument for LEDGER; `eval_ledger.py` (LEDGER
+prompt, FIRST-#### scoring = deployment stop-string behavior, raws saved
+for the K6 judge) is the right one. Full run = pilot winner + replay.
 
 ## 19. Asymmetric loops: T-Ladder / Cross-Pass Forcing at tiny scale (RUNNING 2026-12-06)
 
