@@ -294,6 +294,21 @@ task, 8 seeds, pre-registered kill rules (T-Ladder: beyond-window gain
 < +10pp or beta_sep < 0.5 or in-window drop > 3pp; CPF: gain < +5pp or
 carry -> 0 or drop > 2pp). From-scratch training cannot serve as control
 (n=1: 2-pass reset stalls at chance from scratch while both mechanisms
-learn - trainability, not a bug; the overfit test passes). Status: running
-on GPU (~3.5 h); verdict goes here when the 8-seed means land. No
-interpretation of partial seeds - the kill rules apply to means only.
+learn - trainability, not a bug; the overfit test passes).
+
+**RESULT 2026-12-06 (8 seeds, 12909 s GPU, `logs/loop_tiny.json`): KILL both.**
+Seed means (beyond-window recall): base 0.734 -> reset 0.866 -> tlader 0.864
+-> cpf 0.888. T-Ladder delta -0.001 (95 % CI [-0.008, +0.005]) < +0.10: the
+mechanism trains (beta_sep 3.87, no in-drop) and buys nothing. CPF delta
++0.023 (95 % CI [-0.014, +0.059]) < +0.05: the +2.3 pp is one seed (+0.152 on
+seed 1001, a low-reset outlier); the other seven average +0.004. Carry 0.51,
+no in-drop, no collapse anywhere - just no signal over junction-only reset.
+Caveats: reset itself gains +13 pp over base (4000 more steps on the full
+task - compute, not a mechanism win); 3/8 seeds hit ceiling (reset >= 0.99),
+but the seeds with headroom are null too. No 93M run. Junction-only (#17)
+AND asymmetric loops are now dead at this scale for recall - consistent with
+the literature (vertical looping is a small efficiency at best, never a
+capability unlock) and with the ρ:ɡeon vertical/horizontal framing in the
+Dec-2026 notes. GPU time goes to the SFT pilots (#18). Harness + modes kept
+(`scripts/loop_tiny.py`, `torch_model.py` loop_mode) - reusable in one
+command if a new mechanism arrives.
