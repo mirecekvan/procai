@@ -62,6 +62,15 @@ the loop arm answers "can latent iteration substitute for emitted scratch?" if N
 our 3 NULLs + gate-decay), depth is dead and invariance (PVG) is the only remaining lever.
 Decision record: loop-vs-stash is TESTED, not debated -- both arms share the S1-tiny control.
 
+Position coupling (data/attic/poscoupling.md, 2026-12-07): COMPETE FIRST, stack
+only if both pass. Coupling rewrites attention addressing (2/16 blocks, strong
+external evidence: 6x transfer at 4-63M); PVG rewrites recurrence gating (14/16
+blocks, zero external evidence). Same s_t, same work-mode scope, 4 arms x 8
+seeds. Order: fix measurement (12k probe) -> A1 additive (zero-init, recall-safe
+by construction) -> B1 forget-reset -> A2 (true coupling) gated on recall floor
+-> A1+B1 vs shared base. RFS excluded (context OOD, not digit transfer). Note:
+NeurIPS-2024 paper is arXiv:2405.20671 (not 2410.15787, the ICLR-2025 follow-up).
+
 ## Amendments from external review (2026-12-06, all accepted)
 
 S1: (a) DIRECTION: work-mode already emits columns ones-first (R2L: `7+6+0=13
