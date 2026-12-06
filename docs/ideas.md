@@ -442,6 +442,14 @@ Audit - residue heads + host-executed rejection (fast-follow only after v4
 data shows what honesty remains unlearned). Survey spot-verified (Olmicro,
 KH-1 real). First GPU goes to S1-tiny after the launch dust settles.
 
+**S1-tiny RESULT 2026-12-07: INVALID** (in-range col 0.00 both arms after 4000
+steps from scratch - task not learned, verdict void per protocol, not a KILL).
+Diagnosis running: CE descends 2.9->1.2 by step 300 (learning happens), L^ hits
+0.88 in-range then reads 0.01 on OOD (length predictor cannot length-generalize
+- predicted: direct heads inconclusive, column verdict stands). Suspect: exact
+full-trace match needs 10k+ steps or a digit curriculum at d=128. Fix = longer
+run with loss curve + in-eval (this run logged none), then re-read the kills.
+
 ## 23. State-forked best-of-N (NULL on v3 arm 2026-12-06, parked for v4 arm)
 
 The external suggestion: 4MB ProcAI state forks into N cheap branches
