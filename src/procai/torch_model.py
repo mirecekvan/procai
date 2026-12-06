@@ -420,6 +420,53 @@ class SlidingWindowAttn(nn.Module):
         return self.Wo(y.transpose(1, 2).reshape(B, T, D)), new
 
 
+class DeltaSlot(nn.Module):
+    """S3 Write-Gated Delta Slot: one delta-rule associative matrix S [v,v].
+
+    Per token: k=Wk h, q=RMS(Wq h), u=Wv h; read r=S q; write
+    S <- S + g (u - S k) k^T/(||k||^2+eps); out = h + Wo r with Wo zero-init
+    (invisible-at-init). g=sig(wg h + b) is aux-supervised (1 on fact tokens,
+    ~0 elsewhere). Batch S starts zero per sequence. v=64 full, v=32 tiny.
+    """
+
+    def __init__(self, d, v=64):
+        super().__init__()
+        self.v = v
+        self.Wk = nn.Linear(d, v, bias=False)
+        self.Wq = nn.Linear(d, v, bias=False)
+        self.Wv = nn.Linear(d, v, bias=False)
+        self.Wo = nn.Linear(v, d, bias=False)
+        self.wg = nn.Linear(d, 1, bias=True)
+        for lin in (self.Wk, self.Wq, self.Wv):
+            nn.init.normal_(lin.weight, std=0.02)
+        nn.init.zeros_(self.Wo.weight)
+        nn.init.zeros_(self.wg.weight)
+        nn.init.constant_(self.wg.bias, -2.0)  # sparse-write prior: g~=0.12 at init
+
+    def forward_seq(self, H):
+        B, T, D = H.shape
+        v, dev, dt = self.v, H.device, H.dtype
+        S = torch.zeros(B, v, v, device=dev, dtype=dt)
+        outs, gates, qs, ks = [], [], [], []
+        for t in range(T):
+            h = H[:, t]
+            k = self.Wk(h)
+            q = F.rms_norm(self.Wq(h), (v,))  # mirror the k denominator (review fix)
+            u = self.Wv(h)
+            g = torch.sigmoid(self.wg(h))  # [B,1]
+            r = torch.bmm(S, q.unsqueeze(-1)).squeeze(-1)
+            denom = (k.pow(2).sum(-1, keepdim=True).unsqueeze(-1) + 1e-6)
+            S = S + g.unsqueeze(-1) * torch.bmm(
+                (u - torch.bmm(S, k.unsqueeze(-1)).squeeze(-1)).unsqueeze(-1),
+                k.unsqueeze(1)) / denom
+            outs.append(h + self.Wo(r))
+            gates.append(g.squeeze(-1))
+            qs.append(q)
+            ks.append(k)
+        return (torch.stack(outs, dim=1), torch.stack(gates, dim=1),
+                torch.stack(qs, dim=1), torch.stack(ks, dim=1))
+
+
 class HybridBlock(ProcBlock):
     """PGLR block with the recurrence swapped for sliding-window attention."""
 
@@ -685,6 +732,11 @@ class ProcLMv2(ProcLM):
         self.pv_lenhead = nn.Linear(d, 8, bias=True)
         nn.init.normal_(self.pv_lenhead.weight, std=0.02)
         nn.init.zeros_(self.pv_lenhead.bias)
+        # --- S3 Write-Gated Delta Slot (post-launch lineage; tiny-validated first) ---
+        # Created by init_mem (None until then); forward_mem threads it after the
+        # deep attention block. Invisible at init (Wo zero); pre-mem ckpts load.
+        self.mem = None
+        self.mem_after = None
         self.loop_enabled = False
         self.loop_mode = "reset"
         self.loop_passes = 2
@@ -764,6 +816,35 @@ class ProcLMv2(ProcLM):
             x = b.forward(x, pvg=pvg)  # HybridBlock inherits forward, ignores pvg in mixer
         h = self.nout(x)
         return self.unembed(h), self.pv_lenhead(h[:, -1])
+
+    def init_mem(self, v=64, after_block=None):
+        """Create the S3 slot (call BEFORE building optimizers).
+
+        v: slot width (64 full, 32 tiny). after_block: block index AFTER which
+        the slot reads/writes (default: the deepest attention block - exact
+        local evidence written just before it leaves the window).
+        """
+        if after_block is None:
+            attn_pos = [i for i, b in enumerate(self.blocks) if isinstance(b, HybridBlock)]
+            after_block = max(attn_pos) if attn_pos else len(self.blocks) - 1
+        d = self.E.weight.shape[1]
+        self.mem = DeltaSlot(d, v)
+        self.mem_after = after_block
+        return self
+
+    def forward_mem(self, ids):
+        """Forward with the S3 slot: blocks[:k+1] in parallel, slot loops over T
+        (the only cross-token recurrence besides the scans), blocks[k+1:] in
+        parallel. Returns (logits, gates [B,T], qs [B,T,v], ks [B,T,v]).
+        Eager (tiny models; ckpt_blocks not honored here)."""
+        assert self.mem is not None, "forward_mem needs init_mem() first"
+        x = self.E(ids)
+        for b in self.blocks[:self.mem_after + 1]:
+            x = b(x)
+        x, gates, qs, ks = self.mem.forward_seq(x)
+        for b in self.blocks[self.mem_after + 1:]:
+            x = b(x)
+        return self.unembed(self.nout(x)), gates, qs, ks
 
     def forward_loop(self, ids, passes=None):
         """Looped forward: prelude once, core `passes`x (shared), coda once.
@@ -938,6 +1019,7 @@ def model_from_ckpt(ckpt_path, map_location="cpu"):
     allowed = {k for k in missing if k.endswith((".Wf.bias", ".Wi.bias"))}
     allowed |= {k for k in missing if "loop_" in k}  # pre-loop ckpts: fresh adapter
     allowed |= {k for k in missing if ".pvg_" in k or "pv_" in k}  # pre-PVG ckpts: fresh zeros
+    allowed |= {k for k in missing if k.startswith("mem.")}  # pre-mem ckpts: slot stays None
     if (missing - allowed) or unexpected:
         raise RuntimeError(
             f"ckpt/model mismatch: missing={sorted(missing - allowed)[:5]} "
