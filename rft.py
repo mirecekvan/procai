@@ -144,6 +144,7 @@ def main():
             print(f"RIFT needs both signs (pos={len(pos)} neg={len(neg)}), stopping")
             return False
         model.train()
+        model.ckpt_blocks = True  # sft.py-proven: this fits batch 8x512 on 8GB
         opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
 
         def batch_loss(rows):
@@ -172,13 +173,16 @@ def main():
                 pb = [pos[j] for j in pi[i:i + 4]] or [pos[pi[0 % len(pi)]]]
                 qb = [neg[j] for j in ni[i:i + 4]] or [neg[ni[0 % len(ni)]]]
                 opt.zero_grad()
-                ce, _, kp = batch_loss(pb)
+                ce, _, kp = batch_loss(pb)  # sequential backwards: peak = 1 graph
+                lp = ce.sum() / kp.sum().clamp(min=1)
+                lp.backward()
+                del ce
                 _, pr, kq = batch_loss(qb)
-                loss = (ce.sum() / kp.sum().clamp(min=1)
-                        - args.r_neg * pr.sum() / kq.sum().clamp(min=1))
-                loss.backward()
+                ln = -args.r_neg * pr.sum() / kq.sum().clamp(min=1)
+                ln.backward()
+                del pr
                 opt.step()
-                tot += loss.item()
+                tot += float(lp) + float(ln)
                 n += 1
             print(f"round {rnd} ep {ep}: rift_loss={tot/max(1,n):.4f} "
                   f"(pos={len(pos)} neg={len(neg)})", flush=True)
