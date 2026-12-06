@@ -9,7 +9,12 @@ make_synth.main) keep it clean. Deterministic: fixed SEED, draw-discard.
   .venv/bin/python scripts/freeze_abs_eval.py  # writes data/abs_eval_frozen.jsonl
 
 Format: {"q": question, "gold": slot-or-number, "kind": abs_*|twin_*}.
+
+Re-freeze AFTER the full teacher file exists (ban it): seed separation alone
+cannot protect the 11k-key contra-twin space (P(hit)>=71%/seed at 20k rows).
+Only exact-question bans from REAL train streams are robust.
 """
+import argparse
 import json
 import os
 import random
@@ -63,9 +68,39 @@ def collect(rng, fn, want, kind, filt=None, banned=()):
     return out
 
 
+def banned_questions(path):
+    """Every question string a train row could collide on: bare q (frozen format),
+    full prefix/text (synth rows), plus the bare question extracted from v3/v4
+    teacher prompts (their prefix is system + 'Problem: q', which never matches)."""
+    out = set()
+    with open(path) as f:
+        for line in f:
+            try:
+                r = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            for k in ("q", "prefix", "text"):
+                if r.get(k):
+                    out.add(r[k])
+            for k in ("prefix", "text"):
+                if r.get(k) and "\nProblem: " in r[k]:
+                    out.add(r[k].split("\nProblem: ")[-1].split("\n")[0].strip())
+    return out
+
+
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ban_from", default="",
+                    help="comma-separated train jsonls whose questions are banned "
+                         "(teacher file + synth train files; re-freeze when they grow)")
+    ap.add_argument("--out", default=OUT)
+    args = ap.parse_args()
     ms.MODE = "train"
     train_qs = train_questions()
+    for path in [p for p in args.ban_from.split(",") if p]:
+        n0 = len(train_qs)
+        train_qs |= banned_questions(path)
+        print(f"banned {len(train_qs) - n0} questions from {path}", flush=True)
     rng = random.Random(SEED)
     items = []
     # 50 unanswerable: 18 missing (6/slot) + 16 contra + 16 unknown
@@ -95,11 +130,11 @@ def main():
     print("slots:", {g: sum(1 for it in items if it["gold"] == g)
                      for g in ("bags", "per_bag", "start", "contradiction", "unknown")})
     print("answerable:", sum(1 for it in items if it["gold"].isdigit()), "/ 100")
-    os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    with open(OUT, "w") as f:
+    os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+    with open(args.out, "w") as f:
         for it in items:
             f.write(json.dumps(it) + "\n")
-    print(f"wrote {len(items)} items -> {OUT} (seed {SEED}, train-seed overlap 0)")
+    print(f"wrote {len(items)} items -> {args.out} (seed {SEED}, train-seed overlap 0)")
 
 
 if __name__ == "__main__":

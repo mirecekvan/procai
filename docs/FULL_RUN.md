@@ -17,6 +17,16 @@ ideas after 20:00 Sunday - only this recipe.
     --out data/full_mix.jsonl --n_recall 16000 --n_replay 4000 --seed 7
 ```
 
+Then RE-FREEZE the abstention battery against the real mix (seed separation
+cannot protect the 11k-key contra-twin space - only exact-question bans can;
+K3 runs on the clean set):
+
+```bash
+.venv/bin/python scripts/freeze_abs_eval.py \
+    --ban_from data/teacher_ds_v4.jsonl,data/full_mix.jsonl,/tmp/opencode/ab12_v3.jsonl
+git add -f data/abs_eval_frozen.jsonl && git commit -m "eval: re-freeze abs battery vs full-run streams"
+```
+
 ## Train (one command, ~30-60 min on the 3070)
 
 ```bash

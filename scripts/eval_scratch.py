@@ -27,7 +27,10 @@ import make_synth as ms
 from procai.bpe import resolve_tokenizer
 from procai.torch_model import model_from_ckpt
 
-TIERS = {"tadd2": lambda r: ms._trace_add(r, 99), "tadd3": lambda r: ms._trace_add(r, 999)}
+TIERS = {"tadd2": lambda r: ms._trace_add(r, 99), "tadd3": lambda r: ms._trace_add(r, 999),
+         # tsub2/3 MUST go through _until like tadd: unfiltered draws overlap the
+         # 16k-row training set 39-49/100 (P1: pilot tsub2 39/100 was memorisation)
+         "tsub2": lambda r: ms._trace_sub(r, 99), "tsub3": lambda r: ms._trace_sub(r, 999)}
 
 
 def _tadd(rng, lo, hi):
@@ -42,8 +45,8 @@ def _tsub(rng, lo, hi):
 
 
 OOD = {"tadd4": lambda r: _tadd(r, 1000, 9999), "tadd5": lambda r: _tadd(r, 10000, 99999),
-       "tadd6": lambda r: _tadd(r, 100000, 999999), "tsub2": lambda r: _tsub(r, 0, 99),
-       "tsub3": lambda r: _tsub(r, 0, 999), "tsub4": lambda r: _tsub(r, 1000, 9999)}
+       "tadd6": lambda r: _tadd(r, 100000, 999999),
+       "tsub4": lambda r: _tsub(r, 1000, 9999)}  # 4-digit never trains: unfiltered is clean
 
 
 def score_work(raw):
