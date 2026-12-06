@@ -86,7 +86,7 @@ def evaluate(model, batches, dev, use_mem):
                 # only permutes WHICH pair sits where, not the distance schedule)
                 qi = (p - (T - 24)) // 3
                 tier_in = DIST[qi % 4] <= WIN
-                hit = pred[bi][p] == g
+                hit = pred[bi][p - 1] == g  # causal: logits[p-1] predict token p
                 if tier_in:
                     in_hit += hit
                     in_n += 1
@@ -96,17 +96,29 @@ def evaluate(model, batches, dev, use_mem):
     return in_hit / max(1, in_n), by_hit / max(1, by_n)
 
 
+def masked_tgt(ids, ans, dev):
+    """Answer-only targets: -100 everywhere except answer positions (causal
+    index p-1 predicts token p). Full-sequence CE would drown the 8 answers
+    per 320 tokens in filler noise (40:1)."""
+    b = torch.tensor(ids, device=dev)
+    tgt = torch.full_like(b[:, :-1], -100)
+    for bi, gold in enumerate(ans):
+        for p, g in gold.items():
+            tgt[bi, p - 1] = g
+    return b, tgt
+
+
 def run_base(model, opt, steps, batch, seed, dev):
     rng = random.Random(seed)
     model.train()
     for _ in range(steps):
-        ids, _, _ = gen_batch(batch, rng)
-        b = torch.tensor(ids, device=dev)
-        tgt = b[:, 1:].clone()
-        # loss on answer tokens only (query answers are the task)
+        ids, ans, _ = gen_batch(batch, rng)
+        b, tgt = masked_tgt(ids, ans, dev)
         opt.zero_grad()
-        loss = F.cross_entropy(model(b[:, :-1]).reshape(-1, VOCAB), tgt.reshape(-1))
+        loss = F.cross_entropy(model(b[:, :-1]).reshape(-1, VOCAB), tgt.reshape(-1),
+                               ignore_index=-100)
         loss.backward()
+        torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
         opt.step()
     return model
 
@@ -119,15 +131,15 @@ def run_mem_finetune(model, opt, steps, batch, seed, dev, lam=1.0):
     for p in model.mem.parameters():
         p.requires_grad = True
     for _ in range(steps):
-        ids, _, facts = gen_batch(batch, rng)
-        b = torch.tensor(ids, device=dev)
-        tgt = b[:, 1:].clone()
+        ids, ans, facts = gen_batch(batch, rng)
+        b, tgt = masked_tgt(ids, ans, dev)
         lab = torch.tensor(facts, device=dev).float() * 0.98 + 0.02  # 1 on facts, else .02
         opt.zero_grad()
         logits, gates, _, _ = model.forward_mem(b[:, :-1])
-        ce = F.cross_entropy(logits.reshape(-1, VOCAB), tgt.reshape(-1))
+        ce = F.cross_entropy(logits.reshape(-1, VOCAB), tgt.reshape(-1), ignore_index=-100)
         aux = F.binary_cross_entropy(gates, lab[:, :-1])  # gates align with INPUT positions
         (ce + lam * aux).backward()
+        torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
         opt.step()
     for p in model.parameters():
         p.requires_grad = True
@@ -138,12 +150,13 @@ def run_ctl_finetune(model, opt, steps, batch, seed, dev):
     rng = random.Random(seed)  # SAME draws as the mem arm: only the slot differs
     model.train()
     for _ in range(steps):
-        ids, _, _ = gen_batch(batch, rng)
-        b = torch.tensor(ids, device=dev)
-        tgt = b[:, 1:].clone()
+        ids, ans, _ = gen_batch(batch, rng)
+        b, tgt = masked_tgt(ids, ans, dev)
         opt.zero_grad()
-        loss = F.cross_entropy(model(b[:, :-1]).reshape(-1, VOCAB), tgt.reshape(-1))
+        loss = F.cross_entropy(model(b[:, :-1]).reshape(-1, VOCAB), tgt.reshape(-1),
+                               ignore_index=-100)
         loss.backward()
+        torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
         opt.step()
     return model
 
