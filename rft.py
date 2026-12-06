@@ -140,7 +140,7 @@ def main():
             print(f"round {rnd} ep {ep}: loss={tot/max(1,n):.3f}", flush=True)
         torch.save({"sd": {k: v.cpu() for k, v in model.state_dict().items()},
                     "cfg": ck["cfg"], "step": ck.get("step"),
-                    "rft_round": rnd}, args.out)
+                    "rft_round": rnd, "tok": os.path.basename(args.tok_path)}, args.out)
         print(f"saved {args.out}", flush=True)
         return True
 
@@ -197,7 +197,7 @@ def main():
                   f"(pos={len(pos)} neg={len(neg)})", flush=True)
         torch.save({"sd": {k: v.cpu() for k, v in model.state_dict().items()},
                     "cfg": ck["cfg"], "step": ck.get("step"),
-                    "rft_round": rnd, "rift": True}, args.out)
+                    "rft_round": rnd, "rift": True, "tok": os.path.basename(args.tok_path)}, args.out)
         print(f"saved {args.out}", flush=True)
         return True
 

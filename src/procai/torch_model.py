@@ -13,6 +13,7 @@ Three ways to run the same weights, all numerically the same state math
                           the prompt feeder, ~22k tok/s fp32 on one GPU
 """
 import math
+import os
 
 import torch
 import torch.nn as nn
@@ -903,6 +904,8 @@ def model_from_ckpt(ckpt_path, map_location="cpu"):
         print("note: loop adapter starts fresh (ckpt predates LoopCore-2)")
     model.load_state_dict(ck["sd"], strict=False)
     model.tokenizer_json = ck.get("tokenizer_json")  # release files embed their tokenizer
+    _tok_rec = ck.get("tok") or (ck.get("sched") or {}).get("tok")  # sft/rft vs train_torch
+    model.ckpt_tok = os.path.basename(_tok_rec) if _tok_rec else None  # P0 lineage guard
     if isinstance(map_location, (str, torch.device)):
         model.to(map_location)   # see the docstring: map_location is the real target
     return model.eval(), ck
