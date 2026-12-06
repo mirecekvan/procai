@@ -92,6 +92,12 @@ class ProcBlock(nn.Module):
             nn.init.zeros_(self.Wf.bias)
             nn.init.zeros_(self.Wi.bias)
             self.Wf.bias.data.fill_(self.FORGET_BIAS)
+            # PVG (S1): significance-conditioned gate biases. Zero-init = invisible
+            # until trained; inactive unless pvg=(ids, table) is passed to mixer.
+            self.pvg_Uf = nn.Linear(32, d, bias=False)
+            self.pvg_Ui = nn.Linear(32, d, bias=False)
+            nn.init.zeros_(self.pvg_Uf.weight)
+            nn.init.zeros_(self.pvg_Ui.weight)
         self.Wv = nn.Linear(d, d, bias=False)
         self.W1 = nn.Linear(d, mlp, bias=False)
         self.W2 = nn.Linear(mlp, d, bias=False)
@@ -100,7 +106,7 @@ class ProcBlock(nn.Module):
         nn.init.normal_(self.conv.weight, std=0.05)
         nn.init.zeros_(self.conv.bias)
 
-    def mixer(self, hn, st=None, gate_bias=None, forcing=None, return_H=False):
+    def mixer(self, hn, st=None, gate_bias=None, forcing=None, return_H=False, pvg=None):
         """Sequence mixer -> (y [B,T,D], h [B,D] last). Override in HybridBlock.
 
         st: incoming streaming state; only the recurrence state h is read, so a
@@ -112,14 +118,23 @@ class ProcBlock(nn.Module):
         sigmoid(carry)*F (CPF: previous pass's H trajectory). None is base.
         return_H: also return the full H trajectory [B,T,D] (CPF needs the
         pass-0 trajectories to force pass 1).
+        pvg: optional (ids [...], table [16,32]); significance-conditioned gate
+        biases Uf/Ui(table[ids]) added to Wf/Wi pre-activations (S1 Place-Value
+        Gating). ids=16 (EMPTY) masks to zero. None is the base path.
         """
         assert self.pglr, "ProcBlock(pglr=False) must override mixer (see HybridBlock)"
         if gate_bias is None:
-            f = torch.sigmoid(self.Wf(hn))
-            i = torch.sigmoid(self.Wi(hn))
+            pf, pi = self.Wf(hn), self.Wi(hn)
         else:
-            f = torch.sigmoid(self.Wf(hn) + gate_bias[0])
-            i = torch.sigmoid(self.Wi(hn) + gate_bias[1])
+            pf = self.Wf(hn) + gate_bias[0]
+            pi = self.Wi(hn) + gate_bias[1]
+        if pvg is not None:
+            ids, table = pvg
+            e = table[ids.clamp(0, 15)]
+            m = (ids != 16).to(dtype=hn.dtype).unsqueeze(-1)
+            pf = pf + self.pvg_Uf(e) * m
+            pi = pi + self.pvg_Ui(e) * m
+        f, i = torch.sigmoid(pf), torch.sigmoid(pi)
         z = torch.tanh(self.Wz(hn))
         o = self.Wo(hn)
         h0 = None if st is None else st.get("h")
@@ -132,13 +147,13 @@ class ProcBlock(nn.Module):
         y = torch.sigmoid(o) * self.n3(H)
         return (y, H[:, -1], H) if return_H else (y, H[:, -1])
 
-    def forward(self, x, gate_bias=None, forcing=None, return_H=False):
+    def forward(self, x, gate_bias=None, forcing=None, return_H=False, pvg=None):
         B, T, D = x.shape
         h = x + self.conv(self.n1(x).transpose(1, 2))[:, :, :T].transpose(1, 2) * 0.5
         if return_H:
-            y, _, H = self.mixer(self.n2(h), None, gate_bias, forcing, return_H=True)
+            y, _, H = self.mixer(self.n2(h), None, gate_bias, forcing, return_H=True, pvg=pvg)
         else:
-            y, _ = self.mixer(self.n2(h), None, gate_bias, forcing)
+            y, _ = self.mixer(self.n2(h), None, gate_bias, forcing, pvg=pvg)
             H = None
         x = h + self.Wv(y)
         m = self.n4(x)
@@ -183,12 +198,13 @@ class ProcBlock(nn.Module):
         new = {"conv": keep.detach(), "h": hh.detach()}
         return out, new
 
-    def forward_step(self, x, st, gate_bias=None):
+    def forward_step(self, x, st, gate_bias=None, pvg=None):
         """One token [B,D] + state -> (out [B,D], new state). Exact match of forward().
 
         gate_bias threads the T-Ladder pass bias through streaming. CPF forcing
         has no single-token form yet (TODO: needs the previous pass's H_t kept
         alongside the state); model-level looped streaming is still TODO as well.
+        pvg: optional (ids [B], table) - S1 significance bias for this token.
         """
         if st is None:
             st = self.init_state(x.shape[0], device=x.device, dtype=x.dtype)
@@ -200,11 +216,17 @@ class ProcBlock(nn.Module):
         h = x + c.squeeze(-1) * 0.5
         hn = self.n2(h)
         if gate_bias is None:
-            f = torch.sigmoid(self.Wf(hn))
-            i = torch.sigmoid(self.Wi(hn))
+            pf, pi = self.Wf(hn), self.Wi(hn)
         else:
-            f = torch.sigmoid(self.Wf(hn) + gate_bias[0])
-            i = torch.sigmoid(self.Wi(hn) + gate_bias[1])
+            pf = self.Wf(hn) + gate_bias[0]
+            pi = self.Wi(hn) + gate_bias[1]
+        if pvg is not None:
+            ids, table = pvg
+            e = table[ids.clamp(0, 15)]
+            m = (ids != 16).to(dtype=hn.dtype).unsqueeze(-1)
+            pf = pf + self.pvg_Uf(e) * m
+            pi = pi + self.pvg_Ui(e) * m
+        f, i = torch.sigmoid(pf), torch.sigmoid(pi)
         z = torch.tanh(self.Wz(hn))
         o = self.Wo(hn)
         hh = f * st["h"].to(dtype=x.dtype, device=x.device) + i * z
@@ -412,19 +434,19 @@ class HybridBlock(ProcBlock):
                                     dtype=dtype or self.n1.w.dtype, **kw),
                 "kv": None}
 
-    def mixer(self, hn, st=None, gate_bias=None, forcing=None, return_H=False):
+    def mixer(self, hn, st=None, gate_bias=None, forcing=None, return_H=False, pvg=None):
         """Attention mixer. st=None is the training path (whole sequence, no
         cache); with a state the chunk runs parallel on top of the KV cache.
         gate_bias/forcing are PGLR-only and ignored here (attention has no
         gates/scan); return_H yields None for the trajectory slot so loop
-        drivers can treat both block types uniformly."""
+        drivers can treat both block types uniformly. pvg likewise ignored."""
         if st is None:
             y = self.attn(hn)
         else:
             y, _ = self.attn.forward_chunk(hn, st.get("kv"))
         return (y, None, None) if return_H else (y, None)
 
-    def forward_step(self, x, st):
+    def forward_step(self, x, st, pvg=None):
         if st is None:
             st = self.init_state(x.shape[0], device=x.device, dtype=x.dtype)
         xn = self.n1(x)
@@ -654,6 +676,15 @@ class ProcLMv2(ProcLM):
         self.loop_beta_f.data[0].fill_(-1.0)  # pass 0 FAST: sigmoid(2-1)=0.73, tau~4
         self.loop_beta_f.data[1].fill_(+3.0)  # pass 1 SLOW: sigmoid(2+3)=0.993, tau~150
         self.loop_carry = nn.Parameter(torch.zeros(d))  # CPF: sigmoid(0)=0.5 forcing
+        # --- S1 Place-Value Gating (post-launch lineage; tiny-validated first) ---
+        # pv_table: shared 16x32 significance embeddings (s=0..15, R2L digit index;
+        # s=16 EMPTY masks to zero bias). Per-PGLR-block Uf/Ui project to gate
+        # biases. pv_lenhead: direct-mode answer-length predictor (L^ 1..7+other).
+        # Zero-visibility at init (U zero) and inactive unless forward_pvg is used.
+        self.pv_table = nn.Parameter(torch.randn(16, 32) * 0.02)
+        self.pv_lenhead = nn.Linear(d, 8, bias=True)
+        nn.init.normal_(self.pv_lenhead.weight, std=0.02)
+        nn.init.zeros_(self.pv_lenhead.bias)
         self.loop_enabled = False
         self.loop_mode = "reset"
         self.loop_passes = 2
@@ -720,6 +751,18 @@ class ProcLMv2(ProcLM):
             else:
                 x = b.forward(x, gate_bias=gate_bias, forcing=farg)
         return x, (Hs if collect_H else None)
+
+    def forward_pvg(self, ids, s):
+        """Forward with S1 significance biases: s [B,T] long (0..15 R2L digit
+        index, 16 EMPTY). Eager full-sequence path (tiny models; ckpt_blocks not
+        honored here). Returns (logits [B,T,V], len_logits [B,8]) with L^ read
+        from mean-pooled block-0 input (prompt evidence, pre-computation)."""
+        x = self.E(ids)
+        pvg = (s, self.pv_table)
+        pooled = x.mean(dim=1)
+        for b in self.blocks:
+            x = b.forward(x, pvg=pvg)  # HybridBlock inherits forward, ignores pvg in mixer
+        return self.unembed(self.nout(x)), self.pv_lenhead(pooled)
 
     def forward_loop(self, ids, passes=None):
         """Looped forward: prelude once, core `passes`x (shared), coda once.
@@ -893,6 +936,7 @@ def model_from_ckpt(ckpt_path, map_location="cpu"):
     missing, unexpected = own - have, have - own
     allowed = {k for k in missing if k.endswith((".Wf.bias", ".Wi.bias"))}
     allowed |= {k for k in missing if "loop_" in k}  # pre-loop ckpts: fresh adapter
+    allowed |= {k for k in missing if ".pvg_" in k or "pv_" in k}  # pre-PVG ckpts: fresh zeros
     if (missing - allowed) or unexpected:
         raise RuntimeError(
             f"ckpt/model mismatch: missing={sorted(missing - allowed)[:5]} "
