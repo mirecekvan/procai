@@ -229,6 +229,11 @@ def equations_ok(trace, require_found=True):
             continue  # non-numeric: prose steps are the judge's job, not this gate's
         for part in parts:
             mm = re.match(r"\s*(.+?)\s*=\s*(-?[\d.]+)", part)
+            lhs = mm.group(1) if mm else part.split("=", 1)[0]
+            if not re.search(r"\d", lhs):
+                if require_found:
+                    return False  # numeric: '=' without numbers is waffle, not math
+                continue  # non-numeric: prose with '=' (jack = taller than...), skip
             if not mm or not re.fullmatch(r"[\d\s+\-*/.()]+", mm.group(1)):
                 return False
             try:
@@ -528,7 +533,10 @@ class OpenCodeTeacher(Teacher):  # frontier API teacher; needs OPENCODE_API_KEY 
                     break
                 except urllib.error.HTTPError as e:
                     if e.code in (429, 529) and attempt < 5:
-                        time.sleep(10 * (2 ** attempt))  # 10s, 20s, 40s, ...
+                        wait = 10 * (2 ** attempt)
+                        print(f"  [api] {self.model} HTTP {e.code}, "
+                              f"retry {attempt + 1}/6 in {wait}s", flush=True)
+                        time.sleep(wait)
                         continue
                     raise RuntimeError(f"opencode API {self.model} failed: HTTP {e.code}")
                 except Exception as e:
