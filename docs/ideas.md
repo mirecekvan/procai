@@ -103,6 +103,21 @@ Three things are true at once and they define the next move:
    streams per step now (exact, ~4x on the 3070: ~54 min -> ~13 min for
    400x4x150), so a "raise k to 16" probe is cheap on wall clock. The open
    question is still the 3.5% yield. (Still open - v3.1 never ran RFT.)
+
+    **RESULT 2026-12-06 (RIFT pilot, Liu et al. 2601.09253 Eq.5, verified against
+    the paper):** first attempt (direct-mode self-samples as D-, teacher LEDGER
+    as D+) was TWO confounds at once - 0/1600 yield (the #### checker mismatches
+    v3.1's direct format) and a format mismatch that would teach shape preference
+    (file deleted, `rft.py --ledger/--prompts_in` added instead). Correct design:
+    D+ = 208 v3-teacher LEDGER traces + D- = 801 self LEDGER attempts (v3 arm,
+    k=8, same 104 prompts, ~4% self-yield) + 31 self-pos, 2 epochs from the v3
+    arm, lr 5e-6. Delta: 53 35->36, FIRST 33->34, arith 262->252 (gave back the
+    SFT +10 or noise - indistinguishable without a second seed), LEDGER 5->9
+    (synth only, GSM8K still 0), digit-free +0.004. Verdict: NULL as a stage -
+    no clear gain for the complexity + GPU at ~4% self-yield (the paper's gains
+    came at 66-85% pos rates with mixed problems). Not promoted; RIFT stays in
+    the toolbox for LATER (higher k, v4 D+, more epochs). See #18 for the pilot
+    it staged on.
 11. **The corpus is the unspent lever (PILOTED 2026-11-02, NEGATIVE)** - the reasoning mix
    `data/reasoning_bpe_v3_12000` (731M train / 15.0M val tokens over 1.59M
    docs, frozen split 2026-09-21, of which 7,459 are GSM8K solutions) is
