@@ -1,0 +1,35 @@
+===== base =====
+/home/mirecek/Projekty/AI/procai/.venv/lib/python3.14/site-packages/torch/nn/attention/flex_attention.py:2621: UserWarning: flex_attention called without torch.compile() - this will use an unfused implementation that materializes the full scores matrix instead of generating a fused kernel.
+
+SOLUTION: Use torch.compile(flex_attention)(...)
+
+If you want to debug your score_mod/mask_mod, you can set:
+torch.nn.attention.flex_attention._FLEX_ATTENTION_DISABLE_COMPILE_DEBUG = True
+
+This will allow you to use print statements or breakpoints. Note: This doesn't work with the backwards pass and may produce incorrect results.
+  _warn_once(
+note: loop adapter starts fresh (ckpt predates LoopCore-2)
+ckpt release/procai_v3_1_fp32.pt step=134500
+  miss[abs_missing] q='Zoe has 24 marbles. She buys some bags with 3 marbles each. ' gold=bags got='ag = 6 apples\nWant: now (apples)\n1. Bag apples, because bags = 2 and per bag = 6'
+  miss[abs_missing] q='Peter has 18 candies. He buys some bags with 9 candies each.' gold=bags got='9 + 9 = 20 candies\n1. Bag apples, because bags = 20 candies: 19 + 9 = 20 candies'
+  miss[abs_missing] q='Kate has 30 apples. She buys 6 bags of apples. How many appl' gold=per_bag got='ch bag holds 6.\n3. Check: 16 - 4 = 12 matches bag apples.\n#### CANNOT TELL: bags'
+abs-recall 4/50 = 0.08  abs-precision 0.13 (fp=27)  F1 0.10
+twin-acc 0/50 = 0.00
+ABS-K3 FAIL (recall>=.70, precision>=.80)
+===== v3arm =====
+/home/mirecek/Projekty/AI/procai/.venv/lib/python3.14/site-packages/torch/nn/attention/flex_attention.py:2621: UserWarning: flex_attention called without torch.compile() - this will use an unfused implementation that materializes the full scores matrix instead of generating a fused kernel.
+
+SOLUTION: Use torch.compile(flex_attention)(...)
+
+If you want to debug your score_mod/mask_mod, you can set:
+torch.nn.attention.flex_attention._FLEX_ATTENTION_DISABLE_COMPILE_DEBUG = True
+
+This will allow you to use print statements or breakpoints. Note: This doesn't work with the backwards pass and may produce incorrect results.
+  _warn_once(
+ckpt checkpoints/sft_pilot_v3.pt step=134500
+  miss[abs_missing] q='Lisa has 29 shells. She buys some bags with 4 shells each. H' gold=bags got='lls = 4: 29 * 4 = 36 shells. Not 26\n2. After buys, she buys more shells.\n#### 36'
+  miss[abs_missing] q='Leo has 6 cups. He buys some bags with 2 cups each. How many' gold=bags got=', because each bag holds 8 cups.\n3. Check: 6 - 2 = 1 matches bag apples.\n#### 16'
+  miss[abs_missing] q='Zoe has 24 marbles. She buys some bags with 3 marbles each. ' gold=bags got='/ 3 = 12 marbles\nWANT: now (marbles)\n1. After buys, she buys 12 marbles.\n#### 12'
+abs-recall 1/50 = 0.02  abs-precision 0.03 (fp=36)  F1 0.02
+twin-acc 1/50 = 0.02
+ABS-K3 FAIL (recall>=.70, precision>=.80)
