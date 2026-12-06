@@ -377,3 +377,14 @@ recall slice 7/8, forgetting -0.0005 (replay works). Cost: SCORE 36->34 via
 arith (6->4/8, 4->3/6) - the recall-heavy mix trades computation for memory.
 Verdict: the floor fix is real and cheap; the full run takes a recall slice
 alongside winner-traces + replay (rebalanced so arith doesn't pay).
+
+## 21. Column work-mode pilot (RUNNING 2026-12-06)
+
+Attacks the eval_scratch floor (tadd2-6/tsub2-4 all ~0/100 on every arm
+including base): the least-significant-column-first scratchpad format
+(`gen_trace`, `What is 4827 + 3956? Work:`). Treatment: 16k trace-profile
+rows (63% gen_trace + arith/multi/seq/recall keepers) + 4k replay (80/20),
+prefix-masked SFT 1500 steps from v3.1 (`checkpoints/trace_pilot.pt`).
+Pre-registered KILL: FIRST < 32 OR digit-free > +0.02. The bet (signal):
+tadd2/tadd3/tsub2 off the floor; tadd4+ expected ~0 (length generalisation
+is a LATER position-coupling bet, not this one). Result goes here.
