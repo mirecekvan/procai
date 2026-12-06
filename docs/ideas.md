@@ -396,4 +396,15 @@ rows (63% gen_trace + arith/multi/seq/recall keepers) + 4k replay (80/20),
 prefix-masked SFT 1500 steps from v3.1 (`checkpoints/trace_pilot.pt`).
 Pre-registered KILL: FIRST < 32 OR digit-free > +0.02. The bet (signal):
 tadd2/tadd3/tsub2 off the floor; tadd4+ expected ~0 (length generalisation
-is a LATER position-coupling bet, not this one). Result goes here.
+is a LATER position-coupling bet, not this one).
+
+**RESULT 2026-12-06: PASS, no kill fires.** tadd2 3->**34**/100, tadd3 0->7,
+tsub2 3->**39**/100, tsub3 0->9, tadd4-6/tsub4 ~0 exactly as predicted (no
+length generalisation - the position-coupling bet stands untouched). FIRST
+34->35, SCORE 36->37 (best ever - column training helps direct mode a
+touch, or +1 noise in the right direction), digit-free -0.002 (replay
+works again). Verdict: column work-mode is LEARNABLE and free of damage -
+but it stays OUT of the v3.2 full run (Tuesday scope is LEDGER reasoning +
+honesty + memory; a second trace dialect would split the signal). It is the
+documented hedge: if the v4 arm disappoints on GSM8K-ledger, column (proven
++35 pp work-mode) becomes the fallback work story for v3.3.
