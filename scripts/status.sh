@@ -7,7 +7,7 @@ pgrep -af "sft.py|rft.py|loop_tiny|make_teacher|judge_traces|eval_|diag_gates|v4
 echo "=== gpu ==="
 nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader
 echo "=== active logs ==="
-for f in logs/loop_tiny_run.log logs/ab12_v3.log logs/ab12_v4.log logs/v4_diag.log logs/teacher_v3.log; do
+for f in logs/loop_tiny_run.log logs/ab12_*.log logs/v4_diag.log logs/teacher_v3.log; do
   if [ -f "$f" ]; then echo "--- $f"; tail -2 "$f"; fi
 done
 echo "=== data (rows) ==="
