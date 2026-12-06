@@ -449,6 +449,12 @@ Diagnosis running: CE descends 2.9->1.2 by step 300 (learning happens), L^ hits
 - predicted: direct heads inconclusive, column verdict stands). Suspect: exact
 full-trace match needs 10k+ steps or a digit curriculum at d=128. Fix = longer
 run with loss curve + in-eval (this run logged none), then re-read the kills.
+DIAG RESULT: CE 2.87->0.285 by step 1500 (still falling), aux->0, but exact
+in_col 0/30 throughout: per-token ~80% cannot assemble 35-token perfect traces
+(0.8^35~0). Partial-credit diagnostics added (digit/col fracs, ungated).
+Next: 1-seed x 12k-step probe (both arms) to find where exact lifts; full
+8-seed re-run gated on exact ONLY if the probe lifts, else pre-register on
+partials (new protocol, honest) or go d=256/curriculum.
 
 ## 23. State-forked best-of-N (NULL on v3 arm 2026-12-06, parked for v4 arm)
 
