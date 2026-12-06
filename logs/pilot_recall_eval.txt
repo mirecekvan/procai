@@ -1,0 +1,97 @@
+=== reason ===
+/home/mirecek/Projekty/AI/procai/.venv/lib/python3.14/site-packages/torch/nn/attention/flex_attention.py:2621: UserWarning: flex_attention called without torch.compile() - this will use an unfused implementation that materializes the full scores matrix instead of generating a fused kernel.
+
+SOLUTION: Use torch.compile(flex_attention)(...)
+
+If you want to debug your score_mod/mask_mod, you can set:
+torch.nn.attention.flex_attention._FLEX_ATTENTION_DISABLE_COMPILE_DEBUG = True
+
+This will allow you to use print statements or breakpoints. Note: This doesn't work with the backwards pass and may produce incorrect results.
+  _warn_once(
+ckpt step=134500 cfg=(12000, 640, 16, {'hybrid': True, 'attn_at': (5, 11), 'heads': 8, 'window': 512, 'tie': True}) device=cuda dtype=fp32
+  [OK] 'What is 17 + 25? Answer:'                                   -> ' 42 \n\n What is 10 times 11?'
+  [OK] 'What is 100 - 37? Answer:'                                  -> ' 63 \n\n What is 10 times 12?'
+  [--] 'What is 12 times 8? Answer:'                                -> ' 88 \n\n What is 12 times 10?'
+  [--] 'What is 144 divided by 12? Answer:'                         -> ' 14 \n\n What is 11 times 10?'
+  [OK] 'What is 15 + 27 + 8? Answer:'                               -> ' 50 \n\n What is 11 times 10?'
+  [--] 'What is 9 times 7? Answer:'                                 -> ' 71 \n\n What is 10 times 11?'
+  [OK] 'What is 50 divided by 5? Answer:'                           -> ' 10 \n\n What is 10 times 11?'
+  [--] 'What is 200 - 75? Answer:'                                  -> ' 145 \n\n What is 10 times 11'
+  [OK] 'Anna has 3 apples. She buys 4 more. How many apples? Answer:' -> ' 7 \n\n What is 10 times 11? Answer'
+  [OK] 'A box has 5 red and 3 blue balls. Total? Answer:'           -> ' 8 \n\n What is 10 times 11? Answer'
+  [OK] 'Tom read 10 pages on Monday and 15 on Tuesday. Total? Answer:' -> ' 25 \n\n What is 10 times 11?'
+  [--] 'What is 7 + 8 + 5? Answer:'                                 -> ' 30 \n\n What is 10 times 11?'
+  [--] 'Two dozen eggs is how many? Answer:'                        -> ' 18 \n\n What is 11 times 10?'
+  [--] 'A spider has 8 legs. Two spiders have how many? Answer:'    -> ' 12 \n\n What is 10 times 11?'
+  [OK] 'The capital of France is'                                   -> ' Paris. \n\n What is 10 times 11'
+  [OK] 'The capital of Germany is'                                  -> ' Berlin. \n\n The password is red blue '
+  [OK] 'Water boils at 100 degrees'                                 -> ' Celsius. What is the boiling point of water'
+  [--] 'The largest planet in our solar system is'                  -> ' Saturn. Saturn is the only planet in our solar'
+  [--] 'The chemical symbol for water is'                           -> ' W. The chemical symbol for water is H. The chemical'
+  [--] 'The chemical symbol for gold is'                            -> ' G. \n\n The problem presented involves finding the number of'
+  [OK] 'Shakespeare wrote Romeo and'                                -> ' Juliet, and the play was written by a man who'
+  [OK] 'The opposite of hot is'                                     -> ' cold. ### What is the temperature of the hot cup?'
+  [OK] 'The opposite of day is'                                     -> ' night. \n\n What is 10 times 11?'
+  [OK] 'The sun rises in the'                                       -> ' east, and the moon rises in the west'
+  [OK] 'The tallest mountain on Earth is Mount'                     -> ' Everest. \n\n The problem presented involves finding the'
+  [--] 'The planet closest to the Sun is'                           -> ' Saturn. Saturn is the only planet in the solar'
+  [--] 'Humans need to breathe in'                                  -> ' and out of our bodies to keep us healthy. This is'
+  [--] 'A year has how many months? Answer:'                        -> ' 24 \n\n What is 10 times 11?'
+  [OK] '2, 4, 6, 8, 10,'                                            -> ' 12 \n\n What is 10 times 11?'
+  [OK] '1, 1, 2, 3, 5, 8,'                                          -> ' 13 \n\n What is 10 times 11?'
+  [OK] '10, 20, 30, 40,'                                            -> ' 50 \n\n What is 10 times 11?'
+  [OK] '5, 4, 3, 2,'                                                -> ' 1 \n\n What is 10 times 11? Answer'
+  [OK] '3, 6, 9, 12,'                                               -> ' 15 \n\n What is 10 times 11?'
+  [--] '100, 90, 80,'                                               -> ' 95, 100, 105, 1'
+  [OK] 'Monday, Tuesday, Wednesday,'                                -> ' Thursday, Friday \n\n What is 1'
+  [OK] 'January, February, March,'                                  -> ' April \n\n What is 10 times 11? Answer'
+  [OK] 'one, two, three,'                                           -> ' four, five, six \n\n What is 10 times'
+  [--] 'Red, orange, yellow, green, blue,'                          -> ' purple, purple. The purple box contains a'
+  [--] 'Fire is'                                                    -> ' a term used to describe a type of fire that is used'
+  [--] 'Ice is'                                                     -> ' a very important factor in the climate of the Arctic'
+  [OK] 'The sky is'                                                 -> ' blue. \n\n What is 10 times 11?'
+  [OK] 'Sugar tastes'                                               -> " sweet.\n\nNow, let's talk about"
+  [--] 'A bird can'                                                 -> ' swim. \n\n The problem presented involves finding the number'
+  [OK] 'A place where books are kept is a'                          -> ' library. \n\n The problem presented involves finding the numb'
+  [OK] 'Birds build their homes called'                             -> ' nests. They build nests for their families'
+  [OK] 'Meeting notes: apples, chairs, rivers, drums, lanterns. The third item was' -> ' rivers. \n\n What is 10 times 11'
+  [--] 'Meeting notes: apples, chairs, rivers, drums, lanterns. The last item was' -> ' lantern. \n\n What is 10 times 1'
+  [OK] 'Remember this number: 84721. The number was'                -> ' 84721 \n\n What is 10 times'
+  [OK] 'Lisa put the keys in the drawer. Tom moved them to the shelf. The keys are now on the' -> ' shelf. \n\n What is 10 times 1'
+  [OK] 'The red box contains a marble. The blue box contains a button. The red box contains a' -> ' marble. \n\n What is 10 times 11'
+  [OK] 'Anna is taller than Ben. Ben is taller than Carl. The shortest is' -> ' Carl. \n\n What is 10 times 11'
+  [OK] 'On Monday it rained. On Tuesday it snowed. On Wednesday it was sunny. Tuesday was' -> ' snowy. \n\n What is 10 times 11'
+  [OK] 'The password is blue tiger seven. The password is blue tiger' -> ' seven. \n\n What is 10 times 11?'
+SCORE 34/53 (10s) arith=4/8 arith2=3/6 fact=8/14 seq=8/10 common=4/7 recall=7/8
+STRICT 34/53 (word-boundary; ~~ rows above are substring-only hits)
+FIRST 34/53 (the first number/word written is the answer: no echo, no lists)
+logged -> logs/eval_history.jsonl
+=== longctx s6 ===
+torch 2.15.0+cu132 device=cuda threads=14
+
+==============================================================================
+6. needle in context: feedable vs usable
+==============================================================================
+loaded checkpoints/recall_pilot.pt: step=134500 cfg=(12000, 640, 16, {'hybrid': True, 'attn_at': (5, 11), 'heads': 8, 'window': 512, 'tie': True}) params=93.0M
+  filler: FILLER_TEXT tiled (558 tokens per copy), 10 codes per point, greedy, 10 new tokens scored
+
+--- floor: needle and question only, no filler at all (can it copy anything?)
+  ctx=     64  no filler, 0 tok back   10/10  ##########
+
+--- recall vs distance, fixed context L=8192, 10 codes per point (window 512, training seqlen 1024)
+  needle     0 tok back   10/10  ##########
+  needle   250 tok back   10/10  ##########
+  needle   500 tok back   10/10  ##########
+  needle  1000 tok back    0/10  ..........
+  needle  2000 tok back    0/10  ..........
+  needle  4000 tok back    0/10  ..........
+
+--- does the total length itself break anything? (needle in the middle, 3 codes)
+  ctx=   1024  needle    512 tok back   0/3   prefill 1024 tok in 0.04s (23,662 tok/s)
+  ctx=   4096  needle   2048 tok back   0/3   prefill 4096 tok in 0.21s (19,829 tok/s)
+  ctx=  16384  needle   8192 tok back   0/3   prefill 16384 tok in 0.85s (19,278 tok/s)
+  ctx=  65536  needle  32768 tok back   0/3   prefill 65536 tok in 3.45s (19,022 tok/s)
+  ctx= 131072  needle  65536 tok back   0/3   prefill 131072 tok in 6.91s (18,974 tok/s)
+  ctx= 262144  needle 131072 tok back   0/3   prefill 262144 tok in 13.84s (18,939 tok/s)
+
+done.

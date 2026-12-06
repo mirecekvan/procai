@@ -365,4 +365,15 @@ fact / common / seq keepers) + 4k replay (80/20), prefix-masked SFT 1500
 steps from v3.1 (`checkpoints/recall_pilot.pt`). WITH replay, so K5 applies
 properly this time. Pre-registered KILL: FIRST < 32 OR digit-free > +0.02 OR
 53-recall < 6/8. The bet (signal, not gate): floor 6/10 up and/or 250-tok
-10/10 held with fewer slips. Result goes here.
+10/10 held with fewer slips.
+
+**RESULT 2026-12-06: PASS, no kill fires.** First the missing baseline -
+v3.1 s6 was never measured and it matters: floor 0/10 (v3's 6/10 REGRESSED
+away in stages 1-4!), 0-tok 0/10, 250-tok 8/10, 500-tok 7/10 (v3's 0/10
+improved by stage synth), 1000+ 0/10. Pilot deltas: floor 0->**10/10**,
+0-tok 0->**10/10**, 250-tok 8->10/10, 500-tok 7->**10/10**, 1000+ still 0
+(the 512 window edge holds - architectural, as predicted). FIRST holds 34,
+recall slice 7/8, forgetting -0.0005 (replay works). Cost: SCORE 36->34 via
+arith (6->4/8, 4->3/6) - the recall-heavy mix trades computation for memory.
+Verdict: the floor fix is real and cheap; the full run takes a recall slice
+alongside winner-traces + replay (rebalanced so arith doesn't pay).

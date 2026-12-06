@@ -1,0 +1,29 @@
+torch 2.15.0+cu132 device=cuda threads=14
+
+==============================================================================
+6. needle in context: feedable vs usable
+==============================================================================
+note: loop adapter starts fresh (ckpt predates LoopCore-2)
+loaded release/procai_v3_1_fp32.pt: step=134500 cfg=(12000, 640, 16, {'hybrid': True, 'attn_at': (5, 11), 'heads': 8, 'window': 512, 'tie': True}) params=93.0M
+  filler: FILLER_TEXT tiled (558 tokens per copy), 10 codes per point, greedy, 10 new tokens scored
+
+--- floor: needle and question only, no filler at all (can it copy anything?)
+  ctx=     64  no filler, 0 tok back   0/10  ..........
+
+--- recall vs distance, fixed context L=8192, 10 codes per point (window 512, training seqlen 1024)
+  needle     0 tok back    0/10  ..........
+  needle   250 tok back    8/10  ########..
+  needle   500 tok back    7/10  #######...
+  needle  1000 tok back    0/10  ..........
+  needle  2000 tok back    0/10  ..........
+  needle  4000 tok back    0/10  ..........
+
+--- does the total length itself break anything? (needle in the middle, 3 codes)
+  ctx=   1024  needle    512 tok back   0/3   prefill 1024 tok in 0.04s (23,883 tok/s)
+  ctx=   4096  needle   2048 tok back   0/3   prefill 4096 tok in 0.21s (19,783 tok/s)
+  ctx=  16384  needle   8192 tok back   0/3   prefill 16384 tok in 0.85s (19,289 tok/s)
+  ctx=  65536  needle  32768 tok back   0/3   prefill 65536 tok in 3.68s (17,811 tok/s)
+  ctx= 131072  needle  65536 tok back   0/3   prefill 131072 tok in 7.02s (18,676 tok/s)
+  ctx= 262144  needle 131072 tok back   0/3   prefill 262144 tok in 13.85s (18,930 tok/s)
+
+done.
