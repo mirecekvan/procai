@@ -82,6 +82,9 @@ def main():
     ap.add_argument("--warmup", type=int, default=40)
     ap.add_argument("--device", default="auto")
     ap.add_argument("--log_every", type=int, default=50)
+    ap.add_argument("--save_every", type=int, default=0,
+                    help="snapshot to OUT.s<step> every N steps (0 = final only; "
+                         "no optimizer state, resume warm-starts)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--weight_hard", dest="weight_hard", action="store_true", default=True,
                     help="oversample 2x teacher traces with pass_rate in (0, 0.5] (default: on)")
@@ -147,6 +150,11 @@ def main():
         if step % args.log_every == 0:
             print(f"sft {step}/{args.steps} loss={run/n:.3f} ({time.time()-t0:.0f}s)", flush=True)
             run, n = 0.0, 0
+        if args.save_every and (step + 1) % args.save_every == 0:
+            snap = f"{args.out}.s{step + 1}"
+            torch.save({"sd": {k: v.cpu() for k, v in model.state_dict().items()},
+                        "cfg": ck["cfg"], "step": ck.get("step"), "sft_steps": step + 1}, snap)
+            print(f"sft snapshot -> {snap}", flush=True)
 
     tmp = args.out + ".tmp"
     torch.save({"sd": {k: v.cpu() for k, v in model.state_dict().items()},

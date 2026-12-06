@@ -25,7 +25,7 @@ def main():
                 skipped += 1  # kept rows always end in ####; anything else is corrupt input
                 continue
             f.write(json.dumps({"text": r["prefix"] + lines[-1] + "\n", "prefix": r["prefix"],
-                                "pass_rate": 1.0, "source": r.get("source", "?")}) + "\n")
+                                "pass_rate": r.get("pass_rate", 1.0), "source": r.get("source", "?")}) + "\n")
             n += 1
     print(f"wrote {n} answer-only rows -> {args.out} (skipped {skipped})")
 
