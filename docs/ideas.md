@@ -416,3 +416,17 @@ but it stays OUT of the v3.2 full run (Tuesday scope is LEDGER reasoning +
 honesty + memory; a second trace dialect would split the signal). It is the
 documented hedge: if the v4 arm disappoints on GSM8K-ledger, column (proven
 +35 pp work-mode) becomes the fallback work story for v3.3.
+
+## 22. Post-launch lineage bets (FILED 2026-12-06, not started)
+
+Tuesday ships post-training on frozen v3.1; architecture is the next
+lineage (fresh pretrain). Filed in `docs/ARCH_V4.md`, all with tiny-scale
+(d=128, <4h) validation protocols + pre-registered kill rules, none a
+vertical loop: (1) Place-Value Gating - significance-conditioned PGLR
+biases for length transfer (work-mode first: column markers proven in #21;
+direct-mode length-predictor is the weak half); (2) Write-Gated Delta Slot -
+one aux-supervised associative matrix past the 512 edge (KH-1 de-risks our
+GPU class; no-hero-seeds rule from their measured variance); (3) Modular
+Audit - residue heads + host-executed rejection (fast-follow only after v4
+data shows what honesty remains unlearned). Survey spot-verified (Olmicro,
+KH-1 real). First GPU goes to S1-tiny after the launch dust settles.
