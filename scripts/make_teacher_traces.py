@@ -6,7 +6,7 @@ Why: ProcAI RFT starved (GSM8K pass@4 3.5%) - the student cannot generate its
 own training signal. A teacher (Qwen3-4B) can; the verifier keeps it honest.
 
   .venv/bin/python scripts/make_teacher_traces.py --n 150 --out data/teacher_v1.jsonl --backend ollama
-  OPENCODE_API_KEY=oc_sk_... .venv/bin/python scripts/make_teacher_traces.py --n 150 --out data/teacher_v1.jsonl --backend api  # frontier teacher, ~$0.0001/prompt
+  OPENCODE_API_KEY=$OPENCODE_API_KEY .venv/bin/python scripts/make_teacher_traces.py --n 150 --out data/teacher_v1.jsonl --backend api  # frontier teacher, ~$0.0001/prompt
   .venv/bin/python scripts/make_teacher_traces.py --n 50 --out /tmp/t.jsonl --backend mock --gsm_frac 0  # tests: no model, no network
 
 Output: jsonl of {"text": prompt+trace, "prefix": prompt, "pass_rate": c/k}.

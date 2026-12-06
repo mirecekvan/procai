@@ -23,7 +23,7 @@ K3 runs on the clean set):
 
 ```bash
 .venv/bin/python scripts/freeze_abs_eval.py \
-    --ban_from data/teacher_ds_v4.jsonl,data/full_mix.jsonl,/tmp/opencode/ab12_v3.jsonl
+    --ban_from data/teacher_ds_v4.jsonl,data/full_mix.jsonl,data/attic/ab12_v3c.jsonl
 git add -f data/abs_eval_frozen.jsonl && git commit -m "eval: re-freeze abs battery vs full-run streams"
 ```
 

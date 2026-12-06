@@ -16,6 +16,8 @@ data/*.txt
 data/*.npy
 data/*.sha1set
 data/*.jsonl
+data/attic/*
+!data/attic/.gitkeep
 checkpoints/*.pt
 !checkpoints/.gitkeep
 logs/*.log
