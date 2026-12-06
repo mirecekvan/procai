@@ -302,7 +302,11 @@ Forgetting (+0.05 all arms) is the no-replay protocol gap (the spec pilot
 includes replay), not a kill. eval_scratch (column format) stays ~0 for all
 arms including base - wrong instrument for LEDGER; `eval_ledger.py` (LEDGER
 prompt, FIRST-#### scoring = deployment stop-string behavior, raws saved
-for the K6 judge) is the right one. Full run = pilot winner + replay.
+for the K6 judge) is the right one. First-#### ledger totals: base/v1/v3
+5/120 each, ctrl 22/120 - the ctrl cell is a direct-blurt shortcut on
+train-slice easy synth (same prefixes it memorized), not work-mode; GSM8K
+ledger is floor (0-4/60) for ALL arms, so lifting it is the pre-registered
+v4 bet. Full run = pilot winner + replay.
 
 ## 19. Asymmetric loops: T-Ladder / Cross-Pass Forcing at tiny scale (RUNNING 2026-12-06)
 

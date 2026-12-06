@@ -1,0 +1,69 @@
+===== base =====
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+/home/mirecek/Projekty/AI/procai/.venv/lib/python3.14/site-packages/torch/nn/attention/flex_attention.py:2621: UserWarning: flex_attention called without torch.compile() - this will use an unfused implementation that materializes the full scores matrix instead of generating a fused kernel.
+
+SOLUTION: Use torch.compile(flex_attention)(...)
+
+If you want to debug your score_mod/mask_mod, you can set:
+torch.nn.attention.flex_attention._FLEX_ATTENTION_DISABLE_COMPILE_DEBUG = True
+
+This will allow you to use print statements or breakpoints. Note: This doesn't work with the backwards pass and may produce incorrect results.
+  _warn_once(
+note: loop adapter starts fresh (ckpt predates LoopCore-2)
+ckpt release/procai_v3_1_fp32.pt step=134500 prompt=v3
+    miss[synth] want=73 got='now (apples)\nFIRST: times before plus\n1. Bag apples: 2 * 6 = 12 apples.\n2. Total: 4 + 12 = 16 apples.\n3. Check: 6 + 6 + 4 = 16 matches total.\n#### 17'
+    miss[synth] want=33 got='g = 6; per bag = 6 apples\nWANT: now (apples)\nFIRST: times before plus\n1. Bag apples: 2 * 6 = 13 flowers.\n2. Total: 13 + 13 = 16 matches total.\n#### 17'
+ledger-gsm8k    1/60
+ledger-synth    4/60
+LEDGER-TOTAL 5/120
+===== v1 =====
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+/home/mirecek/Projekty/AI/procai/.venv/lib/python3.14/site-packages/torch/nn/attention/flex_attention.py:2621: UserWarning: flex_attention called without torch.compile() - this will use an unfused implementation that materializes the full scores matrix instead of generating a fused kernel.
+
+SOLUTION: Use torch.compile(flex_attention)(...)
+
+If you want to debug your score_mod/mask_mod, you can set:
+torch.nn.attention.flex_attention._FLEX_ATTENTION_DISABLE_COMPILE_DEBUG = True
+
+This will allow you to use print statements or breakpoints. Note: This doesn't work with the backwards pass and may produce incorrect results.
+  _warn_once(
+ckpt checkpoints/sft_pilot_v1.pt step=134500 prompt=v3
+    miss[synth] want=73 got='GIVEN: 11 times 6 + 7 = 18 apples.\n2. Total: 18 + 7 = 24 apples.\n\n#### 24'
+    miss[synth] want=33 got='GIVEN: 13 + 20 = 15 flowers.\n20 + 20 = 4 flowers.\n#### 4'
+ledger-gsm8k    4/60
+ledger-synth    1/60
+LEDGER-TOTAL 5/120
+===== v3 =====
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+/home/mirecek/Projekty/AI/procai/.venv/lib/python3.14/site-packages/torch/nn/attention/flex_attention.py:2621: UserWarning: flex_attention called without torch.compile() - this will use an unfused implementation that materializes the full scores matrix instead of generating a fused kernel.
+
+SOLUTION: Use torch.compile(flex_attention)(...)
+
+If you want to debug your score_mod/mask_mod, you can set:
+torch.nn.attention.flex_attention._FLEX_ATTENTION_DISABLE_COMPILE_DEBUG = True
+
+This will allow you to use print statements or breakpoints. Note: This doesn't work with the backwards pass and may produce incorrect results.
+  _warn_once(
+ckpt checkpoints/sft_pilot_v3.pt step=134500 prompt=v3
+    miss[synth] want=73 got='s; brackets = 7; per bag = 6 apples\nWANT: total (brackets)\nFIRST: addition\n1. Total: 11 + 7 = 36 apples.\n2. Check: 7 + 1 + 1 = 8 matches total.\n#### 8'
+    miss[synth] want=33 got='owers; bought = 20 flowers\nWANT: total (flowers)\nFIRST: story order\n1. Total: 13 + 20 = 24 flowers.\n2. Check: 20 + 13 + 20 = 24 matches total.\n#### 24'
+ledger-gsm8k    0/60
+ledger-synth    5/60
+LEDGER-TOTAL 5/120
+===== ctrl =====
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+/home/mirecek/Projekty/AI/procai/.venv/lib/python3.14/site-packages/torch/nn/attention/flex_attention.py:2621: UserWarning: flex_attention called without torch.compile() - this will use an unfused implementation that materializes the full scores matrix instead of generating a fused kernel.
+
+SOLUTION: Use torch.compile(flex_attention)(...)
+
+If you want to debug your score_mod/mask_mod, you can set:
+torch.nn.attention.flex_attention._FLEX_ATTENTION_DISABLE_COMPILE_DEBUG = True
+
+This will allow you to use print statements or breakpoints. Note: This doesn't work with the backwards pass and may produce incorrect results.
+  _warn_once(
+ckpt checkpoints/sft_pilot_ctrl.pt step=134500 prompt=v3
+    miss[synth] want=73 got='#### 13'
+    miss[synth] want=34 got='#### 24'
+ledger-gsm8k    1/60
+ledger-synth   21/60
+LEDGER-TOTAL 22/120
