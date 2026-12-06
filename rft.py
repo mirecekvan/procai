@@ -23,11 +23,13 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts"))
 
 import numpy as onp
 import torch
 import torch.nn.functional as F
 
+from make_teacher_traces import check_trace as ledger_check, v3_prompt
 from procai.bpe import BPETokenizer
 from procai.torch_model import model_from_ckpt
 from procai.sample import generate_batched
@@ -69,6 +71,15 @@ def main():
     ap.add_argument("--pos_in", default=None,
                     help="RIFT only: teacher traces jsonl as D+ ({text,prefix} rows); "
                          "self-samples become D- (fixes the 3.5%%-yield all-negative collapse)")
+    ap.add_argument("--ledger", action="store_true",
+                    help="LEDGER-mode generation (v3 prompt shape, #### checker, n=256). "
+                         "Required when D+ are LEDGER traces: D- must share the format, "
+                         "else RIFT learns shape preference, not correctness.")
+    ap.add_argument("--prompts_in", default=None,
+                    help="teacher jsonl: reuse its unique numeric prefixes+wants, so D- "
+                         "are paired per-prompt with teacher D+ (skips abstention/span rows)")
+    ap.add_argument("--gen_n", type=int, default=None,
+                    help="generation length (default 150 direct, 256 LEDGER)")
     args = ap.parse_args()
     if args.device == "auto":
         args.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -212,15 +223,35 @@ def main():
                 pos_samples.append(s)
         print(f"loaded {len(pos_samples)} teacher positives from {args.pos_in}", flush=True)
 
+    gen_n = args.gen_n or (256 if args.ledger else 150)
+    if args.prompts_in:  # paired per-prompt D-: unique numeric prefixes+wants
+        tasks, seen = [], set()
+        for line in open(args.prompts_in):
+            r = json.loads(line)
+            p = r["prefix"]
+            if p in seen:
+                continue
+            seen.add(p)
+            w = gold_answer(r["text"][len(p):])
+            if w is None:  # abstention/span rows: not RIFT-math material
+                continue
+            tasks.append((p, w))
+        print(f"loaded {len(tasks)} unique numeric prompts from {args.prompts_in}", flush=True)
+    else:
+        tasks = []
+        for d in pool:
+            want = gold_answer(d["answer"])
+            if want is None:
+                continue
+            q = d["question"].strip()
+            prompt = v3_prompt(q) if args.ledger else q + "\nAnswer: "
+            tasks.append((prompt, want))
+
     for rnd in range(args.rounds):
         kept, samples = [], list(pos_samples)
         t0 = time.time()
         model.eval()
-        for di, d in enumerate(pool):
-            want = gold_answer(d["answer"])
-            if want is None:
-                continue
-            prompt = d["question"].strip() + "\nAnswer: "
+        for di, (prompt, want) in enumerate(tasks):
             # k samples of ONE prompt in one batched decode. The streaming
             # state is [B,...] at every layer, so k streams cost a single read
             # of the weights per step instead of k - exact, no quality change.
@@ -228,31 +259,32 @@ def main():
             # this is a straight ~k x on the loop's dominant cost.
             torch.manual_seed(rnd * 100000 + di * 100)
             with torch.no_grad():
-                conts = generate_batched(model, tok, prompt, k=args.k, n=150,
+                conts = generate_batched(model, tok, prompt, k=args.k, n=gen_n,
                                          temp=0.8, top_k=40)
             if args.rift:  # all k samples with signed rewards, no early break
                 for cont in conts:
                     body = cont[len(prompt):]
-                    r = 1.0 if gold_answer(body) == want else args.r_neg
-                    s = to_sample(prompt + body, prompt, r)
+                    good = ledger_check(body, want) if args.ledger else gold_answer(body) == want
+                    s = to_sample(prompt + body, prompt, 1.0 if good else args.r_neg)
                     if s:
                         samples.append(s)
             else:
                 for cont in conts:          # first correct one wins, as before
                     body = cont[len(prompt):]
-                    if gold_answer(body) == want:
+                    good = ledger_check(body, want) if args.ledger else gold_answer(body) == want
+                    if good:
                         kept.append(prompt + body)
                         break
             if (di + 1) % 50 == 0:
                 n = len(samples) if args.rift else len(kept)
-                print(f"round {rnd}: gen {di+1}/{len(pool)} kept={n} "
+                print(f"round {rnd}: gen {di+1}/{len(tasks)} kept={n} "
                       f"({time.time()-t0:.0f}s)", flush=True)
         if args.rift:
             np = sum(1 for _, _, r in samples if r > 0)
             print(f"round {rnd}: {len(samples)} samples ({np} pos, {len(samples)-np} neg)",
                   flush=True)
         else:
-            print(f"round {rnd}: kept {len(kept)}/{len(pool)} correct traces", flush=True)
+            print(f"round {rnd}: kept {len(kept)}/{len(tasks)} correct traces", flush=True)
         if args.traces_out:
             with open(args.traces_out, "a") as f:
                 if args.rift:
