@@ -1,0 +1,16 @@
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+/home/mirecek/Projekty/AI/procai/.venv/lib/python3.14/site-packages/torch/nn/attention/flex_attention.py:2621: UserWarning: flex_attention called without torch.compile() - this will use an unfused implementation that materializes the full scores matrix instead of generating a fused kernel.
+
+SOLUTION: Use torch.compile(flex_attention)(...)
+
+If you want to debug your score_mod/mask_mod, you can set:
+torch.nn.attention.flex_attention._FLEX_ATTENTION_DISABLE_COMPILE_DEBUG = True
+
+This will allow you to use print statements or breakpoints. Note: This doesn't work with the backwards pass and may produce incorrect results.
+  _warn_once(
+ckpt checkpoints/rift_pilot_v3b.pt step=134500 prompt=v3
+    miss[synth] want=73 got='brackets = 7; per bag = 6 apples\nWANT: total (brackets)\nFIRST: addition\n1. Total: 11 + 7 = 32 apples.\n2. Check: 7 + 1 + 1 = 32 matches total.\n#### 32'
+    miss[synth] want=33 got='owers; bought = 20 flowers\nWANT: total (flowers)\nFIRST: story order\n1. Total: 13 + 20 = 30 flowers.\n2. Check: 10 + 13 + 20 = 30 matches total.\n#### 30'
+ledger-gsm8k    0/60
+ledger-synth    7/60
+LEDGER-TOTAL 7/120
