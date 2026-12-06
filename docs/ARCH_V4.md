@@ -62,6 +62,31 @@ the loop arm answers "can latent iteration substitute for emitted scratch?" if N
 our 3 NULLs + gate-decay), depth is dead and invariance (PVG) is the only remaining lever.
 Decision record: loop-vs-stash is TESTED, not debated -- both arms share the S1-tiny control.
 
+## Amendments from external review (2026-12-06, all accepted)
+
+S1: (a) DIRECTION: work-mode already emits columns ones-first (R2L: `7+6+0=13
+2+5+1=8...`, proven learnable in #21), so s_t needs NO marker tokens and NO
+lookahead: s_t = count of equations emitted so far (causal counter, free).
+Col markers are the BACKUP if the counter proves brittle in pretraining.
+Direct L2R keeps L^, but trained with tolerance and scored split (length-error
+vs compute-error) so a `99999+1` off-by-one cannot kill working PVG.
+(b) OPERAND ORDER: same-column same-s_t is the wanted alignment signal, but
+PGLR must split operands on the operator -- tiny protocol LEADS with
+subtraction (non-commutative: `274-358` exposes superposition instantly),
+addition second. (c) First tiny to run: S1 (sharpest failure 1/40 + #21
+composition + loop-arm control included).
+S3: (a) CAPACITY: tiny keeps facts/v ratio equal to planned v=64 (v=32 with
+full distractor load would fail on dimension, not architecture). (b) STABILITY:
+RMSNorm on q_t (mirror the k_t denominator) + log q/k cosine drift 100-vs-2000
+(a PGLR-background rotation kills S q contrast silently). (c) REAL CORPUS: aux
+BCE (1/0.02) ONLY on synthetic spans with free labels; on unlabelled web/code
+MASK the BCE and keep a weak L1 write penalty, else the gate unlearns storing
+real definitions. Two-phase: supervised-synthetic -> L1-real.
+S2: EARLY HEADS as primary: attach m^/n^ at block 8/10 output (problem encoded,
+digits not yet emitted) so residue errors are independent of digit errors BY
+CONSTRUCTION TIMING; final-layer heads become the ablation. Kill rule (iv)
+(independence measurement) decides between them.
+
 ## S2. Modular Audit (residue-checksum head) — honesty/verification [RANK 3]
 Attacks (2): CHECK-matches imitation (shape without verification); product/division digit slips.
 Mechanism: two aux heads on final hidden state at answer tokens: m^=softmax(W_m h) over mod-9,
