@@ -66,7 +66,7 @@ It writes fluent, confidently wrong English. Do not use it where correctness mat
 | | |
 |---|---|
 | base data | `mix_v2`: 1,911,923 documents, 9.6 GB of text; 81 % hash-sampled to 2.03B training tokens, 42M held out |
-| base run | 120,000 x 16,384 = 1.97B tokens (~0.97 epoch), Muon + AdamW, WSD schedule, bf16 mixed precision, ~70 h of step time on an 80 W RTX 3070 Laptop |
+| base run | 120,000 x 16,384 = 1.97B tokens (~0.97 epoch), Muon + AdamW, WSD schedule, bf16 mixed precision, ~68 h of step time (2.05 s/step) on an 80 W RTX 3070 Laptop |
 | continuation | 14,500 steps: synthetic tasks (arithmetic, order of operations, word problems, sequences, short facts, recall; `scripts/make_synth.py`) with a ~127M-token digit-split replay sample of `mix_v2`, ending with 5,000 answer-only steps |
 | code | `train_torch.py`; continuation commands in `scripts/overnight.sh`, `scripts/stage2.sh`, `scripts/stage3.sh` (base-train + eval commands in `docs/TRAINING.md`) |
 
