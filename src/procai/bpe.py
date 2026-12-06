@@ -58,9 +58,24 @@ def ensure_bpe(corpus_path, save_path="checkpoints/bpe_v3_12000.json", vocab_siz
 
 
 def resolve_tokenizer(model, tok_path, default="checkpoints/bpe_v3_12000.json"):
-    """--tok_path wins; else the tokenizer embedded in a release checkpoint; else the default."""
+    """--tok_path wins; else the tokenizer embedded in a release checkpoint; else the default.
+
+    P0 guard: both BPEs are vocab 12000, so size checks can't catch a mismatch -
+    a digits ckpt evaluated with old BPE lies silently. New training ckpts record
+    their tokenizer (model.ckpt_tok); mismatches and blind defaults warn loudly.
+    """
     if tok_path is None and getattr(model, "tokenizer_json", None):
         return BPETokenizer.from_json(model.tokenizer_json)
+    rec = getattr(model, "ckpt_tok", None)
+    if tok_path is None:
+        import sys
+        print(f"WARN: no --tok_path given, using default {default}" +
+              (f" (ckpt was trained with {rec})" if rec else " (ckpt has no tokenizer record)"),
+              file=sys.stderr, flush=True)
+    elif rec and os.path.basename(tok_path) != rec:
+        import sys
+        print(f"WARN: --tok_path {os.path.basename(tok_path)} differs from "
+              f"ckpt record {rec} - scores may lie!", file=sys.stderr, flush=True)
     path = tok_path or default
     if not os.path.exists(path):
         raise SystemExit(f"tokenizer not found: {path} (pass --tok_path)")

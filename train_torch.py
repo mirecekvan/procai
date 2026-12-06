@@ -559,8 +559,8 @@ def main():
                 return None
             return st
 
-        payload = {"sd": {k: v.detach().to("cpu")
-                          for k, v in raw_model.state_dict().items()},
+        payload = {"sd": {k: v.detach().to("cpu").clone()  # clone: CPU .to() aliases,
+                          for k, v in raw_model.state_dict().items()},  # async writer would race training
                    "opt": _snapshot(lambda: _cpu_copy(opts[-1][1].state_dict())),
                    # second optimizer of a split setup (muon / muonclip);
                    # None for single-optimizer runs

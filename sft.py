@@ -153,12 +153,14 @@ def main():
         if args.save_every and (step + 1) % args.save_every == 0:
             snap = f"{args.out}.s{step + 1}"
             torch.save({"sd": {k: v.cpu() for k, v in model.state_dict().items()},
-                        "cfg": ck["cfg"], "step": ck.get("step"), "sft_steps": step + 1}, snap)
+                        "cfg": ck["cfg"], "step": ck.get("step"), "sft_steps": step + 1,
+                        "tok": os.path.basename(args.tok_path)}, snap)
             print(f"sft snapshot -> {snap}", flush=True)
 
     tmp = args.out + ".tmp"
     torch.save({"sd": {k: v.cpu() for k, v in model.state_dict().items()},
-                "cfg": ck["cfg"], "step": ck.get("step"), "sft_steps": args.steps}, tmp)
+                "cfg": ck["cfg"], "step": ck.get("step"), "sft_steps": args.steps,
+                "tok": os.path.basename(args.tok_path)}, tmp)
     os.replace(tmp, args.out)
     print(f"SFT DONE -> {args.out}", flush=True)
 
