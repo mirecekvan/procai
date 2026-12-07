@@ -205,6 +205,47 @@ class ProcBlock(nn.Module):
                 "h": torch.zeros(B, self.n1.w.shape[0],
                                  dtype=dtype or self.n1.w.dtype, **kw)}
 
+    def init_static_state(self, B, device=None, dtype=None):
+        """Fixed-address state for the compiled/graph decode path (built ONCE).
+
+        Same tensors as init_state; the difference is the contract, not the
+        content: forward_step_static mutates these buffers in place and never
+        reallocates, so every address the graph touches stays valid across
+        replay. See ProcLM.forward_step_static."""
+        kw = {} if device is None else {"device": device}
+        dt = dtype or self.n1.w.dtype
+        return {"conv": torch.zeros(B, self.conv.kernel_size[0] - 1,
+                                    self.n1.w.shape[0], dtype=dt, **kw),
+                "h": torch.zeros(B, self.n1.w.shape[0], dtype=dt, **kw)}
+
+    def forward_step_static(self, x, st):
+        """One token [B,D] on fixed-address state. Compiled-region body.
+
+        Base architecture only (no gate_bias/pvg/b1 experiment hooks). Same
+        math as forward_step: the manual k-tap dot is the same one the eager
+        step uses, and st["h"]/st["conv"] are updated in place instead of
+        reallocated. No `st is None` branch, no .to() casts (caller guarantees
+        matching dtype/placement), no Python-int positions."""
+        xn = self.n1(x)
+        w = torch.cat([st["conv"], xn.unsqueeze(1)], dim=1)  # fixed [B,k,D], ephemeral
+        Wt = self.conv.weight.squeeze(1).transpose(0, 1)     # [k,D]
+        c = (w * Wt).sum(1)
+        if self.conv.bias is not None:
+            c = c + self.conv.bias
+        h = x + c * 0.5
+        hn = self.n2(h)
+        f, i = torch.sigmoid(self.Wf(hn)), torch.sigmoid(self.Wi(hn))
+        z = torch.tanh(self.Wz(hn))
+        o = self.Wo(hn)
+        hh = f * st["h"] + i * z
+        st["h"].copy_(hh)  # in place: address fixed
+        y = torch.sigmoid(o) * self.n3(st["h"])
+        out = h + self.Wv(y)
+        m = self.n4(out)
+        out = out + self.W2(F.silu(self.W1(m)))
+        st["conv"].copy_(w[:, 1:, :])  # in place: address fixed
+        return out
+
     def forward_chunk(self, x, st=None, gate_bias=None, forcing=None):
         """Parallel prefill of T tokens [B,T,D] on top of state st -> (out [B,T,D], new state).
 
@@ -389,6 +430,11 @@ class SlidingWindowAttn(nn.Module):
             k = k + a1[1].unsqueeze(1)
         if T == 1 and not torch.is_tensor(pos0):
             cos, sin = _rope_direct(self.dh, pos0, x.device, q.dtype)
+        elif T == 1:
+            # Tensor pos used AS-IS: arange(tensor, tensor+1) would extract a
+            # Python int (aten::_local_scalar_dense, graph-hostile). Same
+            # angles as the arange path - _rope_direct already takes tensors.
+            cos, sin = _rope_direct(self.dh, pos0.reshape(1), x.device, q.dtype)
         else:
             cos, sin = _rope_direct(self.dh, torch.arange(pos0, pos0 + T, device=x.device),
                                     x.device, q.dtype)
@@ -416,6 +462,40 @@ class SlidingWindowAttn(nn.Module):
                    (i.view(1, 1, T, 1) - i.view(1, 1, 1, T) < self.window)
             y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         return self.Wo(y.transpose(1, 2).reshape(B, T, D))
+
+    def init_static_state(self, B, device=None, dtype=None):
+        """Fixed-address KV ring + 0-d tensor pos, built ONCE per stream.
+
+        k/v are the FULL window, preallocated; decode writes slot pos%window
+        in place. Same bytes as the eager cache at full window (the 5.4 MB
+        state figure is unchanged - this only fixes the addresses)."""
+        kw = {} if device is None else {"device": device}
+        dt = dtype or torch.float32
+        return {"k": torch.zeros(B, self.heads, self.window, self.dh, dtype=dt, **kw),
+                "v": torch.zeros(B, self.heads, self.window, self.dh, dtype=dt, **kw),
+                "pos": torch.zeros((), dtype=torch.long, **kw)}
+
+    def forward_step_static(self, x, st):
+        """One token on the KV ring: no cat/realloc, no Python-int pos.
+
+        The mask is rebuilt from the 0-d pos tensor inside the graph
+        (d = ring distance to newest < filled length), so every shape is
+        static and no host sync is needed. Ring slot j holds the newest
+        absolute position q with q%window == j; the mask admits exactly the
+        written slots (verified against the eager path in §staticize)."""
+        B, D = x.shape
+        pos = st["pos"]
+        q, k, v = self._qkv_rope(x.unsqueeze(1), pos)  # [B,H,1,dh], pos is a tensor
+        idx = torch.remainder(pos, self.window).reshape(1)
+        st["k"].index_copy_(2, idx, k)
+        st["v"].index_copy_(2, idx, v)
+        j = torch.arange(self.window, device=x.device)
+        d = torch.remainder(pos - j, self.window)
+        mask = d < torch.clamp(pos + 1, max=self.window)  # causal + window
+        y = F.scaled_dot_product_attention(q, st["k"], st["v"],
+                                           attn_mask=mask.view(1, 1, 1, -1))
+        st["pos"].add_(1)
+        return self.Wo(y.transpose(1, 2).reshape(B, D))
 
     def forward_step(self, x, st, a1=None):
         """One token [B,D] + KV cache (capped at window) -> (out, new cache).
@@ -630,6 +710,29 @@ class HybridBlock(ProcBlock):
             y, _ = self.attn.forward_chunk(hn, st.get("kv"))
         return (y, None, None) if return_H else (y, None)
 
+    def init_static_state(self, B, device=None, dtype=None):
+        dt = dtype or self.n1.w.dtype
+        kw = {} if device is None else {"device": device}
+        return {"conv": torch.zeros(B, self.conv.kernel_size[0] - 1,
+                                    self.n1.w.shape[0], dtype=dt, **kw),
+                "kv": self.attn.init_static_state(B, device=device, dtype=dt)}
+
+    def forward_step_static(self, x, st):
+        """One token, fixed addresses (see ProcBlock.forward_step_static)."""
+        xn = self.n1(x)
+        w = torch.cat([st["conv"], xn.unsqueeze(1)], dim=1)
+        Wt = self.conv.weight.squeeze(1).transpose(0, 1)     # [k,D]
+        c = (w * Wt).sum(1)
+        if self.conv.bias is not None:
+            c = c + self.conv.bias
+        h = x + c * 0.5
+        y = self.attn.forward_step_static(self.n2(h), st["kv"])
+        out = h + self.Wv(y)
+        m = self.n4(out)
+        out = out + self.W2(F.silu(self.W1(m)))
+        st["conv"].copy_(w[:, 1:, :])
+        return out
+
     def forward_step(self, x, st, pvg=None, a1=None, b1=None):
         if st is None:
             st = self.init_state(x.shape[0], device=x.device, dtype=x.dtype)
@@ -749,6 +852,55 @@ class ProcLM(nn.Module):
                 hk = self.mtp_adapters[k - 1](hk)
             outs.append(self.unembed(hk))
         return outs
+
+    def init_static_states(self, B, device=None, dtype=None):
+        """Fixed-address states for every block, built ONCE per stream."""
+        return [b.init_static_state(B, device=device, dtype=dtype) for b in self.blocks]
+
+    def staticize_states(self, states, device=None, dtype=None):
+        """Convert eager (prefill) states to fixed-address static states.
+
+        The decode graph can only start from static buffers, but prompts are
+        prefills (eager path). Eager KV [B,H,S,dh] holds absolute positions
+        pos-S..pos-1 (state "pos" counts tokens seen); each entry lands in
+        ring slot abs%window. conv/h copy over. Returns fresh buffers (safe
+        to capture) + the static pos equals the eager pos, so continuation
+        matches the eager path token for token (proven, not assumed)."""
+        dev = device or next(self.parameters()).device
+        dt = dtype or next(self.parameters()).dtype
+        out = []
+        for b, st in zip(self.blocks, states):
+            if "kv" in st and isinstance(st["kv"], dict) and st["kv"].get("k") is not None:
+                ek, ev, epos = st["kv"]["k"], st["kv"]["v"], int(st["kv"].get("pos", 0))
+                S = ek.shape[2]
+                k = torch.zeros(ek.shape[0], ek.shape[1], b.attn.window, ek.shape[3],
+                                dtype=dt, device=dev)
+                v = torch.zeros_like(k)
+                if S:
+                    slots = ((epos - S + torch.arange(S, device=dev)) % b.attn.window)
+                    k.index_copy_(2, slots, ek.to(dtype=dt, device=dev))
+                    v.index_copy_(2, slots, ev.to(dtype=dt, device=dev))
+                kv = {"k": k, "v": v,
+                      "pos": torch.zeros((), dtype=torch.long, device=dev).add_(epos)}
+                out.append({"conv": st["conv"].to(dtype=dt, device=dev).clone(), "kv": kv})
+            else:
+                out.append({k_: (v_.to(dtype=dt, device=dev).clone()
+                                 if torch.is_tensor(v_) else v_)
+                            for k_, v_ in st.items()})
+        return out
+
+    def forward_step_static(self, ids, states, out):
+        """Compiled-region decode body: ids [B] -> out [B,vocab] (in place).
+
+        states: static buffers (init_static_states or staticize_states).
+        No None checks, no realloc, no host sync - this is what gets compiled
+        (torch.compile) or captured (CUDA graphs). Sampling stays outside:
+        the caller reads `out`, draws, and feeds the next ids buffer."""
+        x = self.E(ids)
+        for b, st in zip(self.blocks, states):
+            x = b.forward_step_static(x, st)
+        out.copy_(self.unembed(self.nout(x)))
+        return out
 
     def forward_step(self, ids, states):
         """Streaming: ids [B] token ids, states list per block (or None).
