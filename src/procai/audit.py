@@ -220,14 +220,20 @@ class ResidueHeads(nn.Module):
     10 of the 16-block v4 config) are just two different hidden states.
     """
 
-    def __init__(self, d, bias=True):
+    def __init__(self, d, bias=True, hidden=0):
         super().__init__()
-        self.m9 = nn.Linear(d, MOD9, bias=bias)
-        self.n11 = nn.Linear(d, MOD11, bias=bias)
-        for lin in (self.m9, self.n11):
-            nn.init.normal_(lin.weight, std=0.02)
-            if bias:
-                nn.init.zeros_(lin.bias)
+        def head(n):
+            if hidden:
+                return nn.Sequential(nn.Linear(d, hidden), nn.SiLU(),
+                                     nn.Linear(hidden, n, bias=bias))
+            return nn.Linear(d, n, bias=bias)
+        self.m9 = head(MOD9)
+        self.n11 = head(MOD11)
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.normal_(m.weight, std=0.02)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
 
     def forward(self, h_m, h_n=None):
         if h_n is None:

@@ -47,6 +47,9 @@ def main():
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--mlp", type=int, default=0,
+                    help="hidden width for MLP heads (0 = linear; linear failure "
+                         "with MLP success means the feature exists nonlinearly)")
     args = ap.parse_args()
     if args.device == "auto":
         args.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -57,8 +60,8 @@ def main():
         p.requires_grad = False
     tok = BPETokenizer.load(args.tok_path)
     d = model.E.weight.shape[1]
-    heads_e = ResidueHeads(d).to(dev)
-    heads_f = ResidueHeads(d).to(dev)
+    heads_e = ResidueHeads(d, hidden=args.mlp).to(dev)
+    heads_f = ResidueHeads(d, hidden=args.mlp).to(dev)
     opt = torch.optim.AdamW(list(heads_e.parameters()) + list(heads_f.parameters()), lr=args.lr)
     train = rows(args.n_train, args.seed)
     test = rows(args.n_test, args.seed + 1)
