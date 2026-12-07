@@ -188,6 +188,111 @@ def generate(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
 
 
 @torch.no_grad()
+def lookup_drafts(context, K=4, max_ngram=4):
+    """Prompt-lookup drafts: find the trailing n-gram's last earlier occurrence
+    in context (list of ids), propose the K ids after it. No match -> []."""
+    for n in range(min(max_ngram, len(context) - 1), 0, -1):
+        needle = context[-n:]
+        for i in range(len(context) - n - K, -1, -1):
+            if context[i:i + n] == needle:
+                return list(context[i + n:i + n + K])
+    return []
+
+
+@torch.no_grad()
+def generate_lookup(model, tok, prompt, n=150, K=4, ctx=512, prefill_chunk=1024):
+    """Greedy decode with prompt-lookup speculative drafts (training-free).
+
+    Each round: propose K drafts by n-gram lookup (free), verify all K in ONE
+    parallel prefill, accept the matching prefix + 1 bonus token. Returns
+    (text, stats). Bit-exact vs greedy generate_stateful: every emitted token
+    is the target model's argmax at its position.
+
+    State rollback without per-position states: full accept continues from the
+    verify pass's final state (+1 bonus step); a partial accept discards the
+    verify and emits 1 token from a forked copy of the pre-verify state. A
+    wasted verify costs ~1 step, so net speedup needs a high full-accept rate
+    (repetitive text); on low-match text this can run < 1.0x - measure, and
+    fall back to generate_stateful when drafts rarely match.
+    """
+    from procai.torch_model import model_device
+    import copy as _copy
+
+    def _clone(x):
+        if torch.is_tensor(x):
+            return x.clone()
+        if isinstance(x, dict):
+            return {k: _clone(v) for k, v in x.items()}
+        if isinstance(x, (list, tuple)):
+            return type(x)(_clone(v) for v in x)
+        return _copy.deepcopy(x)
+
+    dev = model_device(model)
+    ids = tok.encode(prompt)
+    out = list(ids)
+    stats = {"rounds": 0, "full": 0, "tokens": 0, "wasted": 0}
+    misses, cooldown, disabled = 0, 0, False  # circuit breaker: cold streaks stop speculating
+    model.eval()
+    states, logits = None, None
+    if ids:
+        t = torch.tensor([ids], dtype=torch.long, device=dev)
+        if prefill_chunk and hasattr(model, "prefill"):
+            logits, states = model.prefill(t, None, chunk=prefill_chunk)
+        else:
+            for tid in ids:
+                logits, states = model.forward_step(
+                    torch.tensor([tid], dtype=torch.long, device=dev), states)
+    else:
+        return tok.decode(out), stats
+    def plain_step():
+        t = int(logits[0].argmax())
+        out.append(t)
+        return model.forward_step(
+            torch.tensor([t], dtype=torch.long, device=dev), states)
+
+    while len(out) - len(ids) < n:
+        if disabled or cooldown > 0:  # cold: plain reference steps, no wasted verifies
+            cooldown = max(0, cooldown - 1)
+            logits, states = plain_step()
+            continue
+        hist = out[-ctx:] if ctx > 0 else list(out)
+        drafts = lookup_drafts(hist, K) if len(hist) > 1 else []
+        if not drafts:
+            logits, states = plain_step()
+            continue
+        stats["rounds"] += 1
+        d = torch.tensor([drafts], dtype=torch.long, device=dev)
+        vlg, vst = model.prefill(d, _clone(states), chunk=1024, last_only=False)
+        vlg = vlg[0]  # [K,V]
+        m = 0
+        prev = logits[0]
+        for j, tok_id in enumerate(drafts):
+            if int(prev.argmax()) != tok_id:
+                break
+            m += 1
+            prev = vlg[j]
+        bonus = int(prev.argmax())
+        if m == len(drafts):
+            stats["full"] += 1
+            misses = 0
+            out.extend(drafts + [bonus])
+            stats["tokens"] += m + 1
+            logits, states = model.forward_step(
+                torch.tensor([bonus], dtype=torch.long, device=dev), vst)
+        else:
+            stats["wasted"] += 1
+            misses += 1
+            if misses >= 3:  # 3 cold rounds: plain steps for the next 12 tokens
+                misses, cooldown = 0, 12
+            if stats["rounds"] >= 12 and stats["full"] * 3 < stats["rounds"]:
+                disabled = True  # hopeless text: speculate no more this run
+            logits, states = plain_step()
+    out = out[:len(ids) + n]  # full accepts overshoot n: trim to exactly n new tokens
+    stats["tokens"] = len(out) - len(ids)
+    return tok.decode(out), stats
+
+
+@torch.no_grad()
 def generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
                       rep_penalty=1.0, ctx=512, prefill_chunk=1024):
     """Same math as generate(), but O(1) per token: hidden states are carried,
