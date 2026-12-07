@@ -513,6 +513,77 @@ class DeltaSlot(nn.Module):
                 torch.stack(qs, dim=1), torch.stack(ks, dim=1))
 
 
+class DeltaSlotC(nn.Module):
+    """S3c: content-addressed delta slot with supervised WRITE and READ gates.
+
+    Additive follow-up to DeltaSlot (S3 was killed: soft dense writes let ~300
+    filler tokens swamp 8 facts). Same single delta-rule store S [v,v] and the
+    same read r = S q, so capacity and state size are unchanged. What differs:
+      - SYMMETRIC ADDRESSING: k is RMS-normalized like q (write and read use
+        the same cosine-like geometry) and Wq/Wk carry a learned bias (an
+        origin shift in address space -- still content-only, no position term).
+      - READ GATE: rg = sigmoid(wr h / tau_r) scales the retrieved vector
+        before W_o, so memory is injected only where the content is a query
+        (supervised by free labels: key and answer positions). The read is by
+        content match S q; there is no recency term anywhere.
+      - WRITE TEMPERATURE: g = sigmoid(wg h / tau), tau annealed by the
+        harness (1 -> 0.25) so the gate can become near-binary. The loss
+        (class-balanced BCE + negative-write L1 curriculum) lives in the
+        harness: the model exposes gates, it does not hide a training policy.
+    forward_seq returns (outs, write_gates, qs, ks) exactly like DeltaSlot so
+    ProcLMv2.forward_mem works unchanged; read gates are stashed in
+    self.last_read [B,T].
+    """
+
+    def __init__(self, d, v=64):
+        super().__init__()
+        self.v = v
+        self.Wk = nn.Linear(d, v, bias=True)
+        self.Wq = nn.Linear(d, v, bias=True)
+        self.Wv = nn.Linear(d, v, bias=False)
+        self.Wo = nn.Linear(v, d, bias=False)
+        self.wg = nn.Linear(d, 1, bias=True)
+        self.wr = nn.Linear(d, 1, bias=True)
+        for lin in (self.Wk, self.Wq, self.Wv):
+            nn.init.normal_(lin.weight, std=0.02)
+        nn.init.zeros_(self.Wk.bias)
+        nn.init.zeros_(self.Wq.bias)
+        nn.init.zeros_(self.Wo.weight)
+        nn.init.zeros_(self.wg.weight)
+        nn.init.constant_(self.wg.bias, -2.0)  # sparse-write prior (as S3)
+        nn.init.zeros_(self.wr.weight)
+        nn.init.constant_(self.wr.bias, -2.0)  # sparse-read prior
+        self.tau = 1.0    # write-gate temperature (harness curriculum)
+        self.tau_r = 1.0  # read-gate temperature
+        self.last_read = None
+
+    def forward_seq(self, H):
+        B, T, D = H.shape
+        v, dev, dt = self.v, H.device, H.dtype
+        S = torch.zeros(B, v, v, device=dev, dtype=dt)
+        outs, gates, qs, ks, rgs = [], [], [], [], []
+        for t in range(T):
+            h = H[:, t]
+            k = F.rms_norm(self.Wk(h), (v,))
+            q = F.rms_norm(self.Wq(h), (v,))
+            u = self.Wv(h)
+            g = torch.sigmoid(self.wg(h) / self.tau)      # [B,1]
+            rg = torch.sigmoid(self.wr(h) / self.tau_r)   # [B,1]
+            r = torch.bmm(S, q.unsqueeze(-1)).squeeze(-1)
+            denom = (k.pow(2).sum(-1, keepdim=True).unsqueeze(-1) + 1e-6)
+            S = S + g.unsqueeze(-1) * torch.bmm(
+                (u - torch.bmm(S, k.unsqueeze(-1)).squeeze(-1)).unsqueeze(-1),
+                k.unsqueeze(1)) / denom
+            outs.append(h + self.Wo(r * rg))
+            gates.append(g.squeeze(-1))
+            qs.append(q)
+            ks.append(k)
+            rgs.append(rg.squeeze(-1))
+        self.last_read = torch.stack(rgs, dim=1)
+        return (torch.stack(outs, dim=1), torch.stack(gates, dim=1),
+                torch.stack(qs, dim=1), torch.stack(ks, dim=1))
+
+
 class HybridBlock(ProcBlock):
     """PGLR block with the recurrence swapped for sliding-window attention."""
 
