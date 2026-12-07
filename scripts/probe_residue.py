@@ -106,7 +106,7 @@ def main():
           f"n11 early/final {res['early'][1]:.3f}/{res['final'][1]:.3f}")
     m9e = res["early"][0]
     print("PROBE " + ("PASS: run Phase 2 (rejection gain)" if m9e >= 0.85 else
-                      "FAIL: residues not linearly readable, S2 dead at scale"))
+                      "FAIL: residues not readable, S2 dead at scale"))
 
 
 if __name__ == "__main__":

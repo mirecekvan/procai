@@ -468,6 +468,10 @@ headroom exists). (b) maxlen3/lam1.0: trunk DESTROYED (greedy add 0.90 ->
 nothing, strong aux kills the trunk). Follow-up (post-launch, cheap):
 frozen-trunk linear probes at 93M - if residues are readable in a CONVERGED
 trunk, S2 lives at scale with zero joint training.
+S2 SCALE PROBES RESULT: DEAD. Linear m9 0.17/0.32 + MLP m9 0.22/0.37 (bar
+0.85): residues not readable in frozen v3.1 at any tested placement,
+linearly or not. The trunk doesn't keep the checksum feature around;
+nothing left to select on. S2 line CLOSED (tiny + scale).
 
 **S3-tiny RESULT 2026-12-07: KILL, decisive.** Beyond gain -0.175 (mem worse
 than control on 8/8 seeds), in-window drop >3pp (3 seeds collapsed), gate
