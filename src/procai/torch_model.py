@@ -106,7 +106,8 @@ class ProcBlock(nn.Module):
         nn.init.normal_(self.conv.weight, std=0.05)
         nn.init.zeros_(self.conv.bias)
 
-    def mixer(self, hn, st=None, gate_bias=None, forcing=None, return_H=False, pvg=None):
+    def mixer(self, hn, st=None, gate_bias=None, forcing=None, return_H=False, pvg=None,
+              a1=None):
         """Sequence mixer -> (y [B,T,D], h [B,D] last). Override in HybridBlock.
 
         st: incoming streaming state; only the recurrence state h is read, so a
@@ -147,13 +148,14 @@ class ProcBlock(nn.Module):
         y = torch.sigmoid(o) * self.n3(H)
         return (y, H[:, -1], H) if return_H else (y, H[:, -1])
 
-    def forward(self, x, gate_bias=None, forcing=None, return_H=False, pvg=None):
+    def forward(self, x, gate_bias=None, forcing=None, return_H=False, pvg=None, a1=None):
         B, T, D = x.shape
         h = x + self.conv(self.n1(x).transpose(1, 2))[:, :, :T].transpose(1, 2) * 0.5
         if return_H:
-            y, _, H = self.mixer(self.n2(h), None, gate_bias, forcing, return_H=True, pvg=pvg)
+            y, _, H = self.mixer(self.n2(h), None, gate_bias, forcing, return_H=True,
+                                 pvg=pvg, a1=a1)
         else:
-            y, _ = self.mixer(self.n2(h), None, gate_bias, forcing, pvg=pvg)
+            y, _ = self.mixer(self.n2(h), None, gate_bias, forcing, pvg=pvg, a1=a1)
             H = None
         x = h + self.Wv(y)
         m = self.n4(x)
@@ -328,15 +330,20 @@ class SlidingWindowAttn(nn.Module):
         nn.init.normal_(self.Wqkv.weight, std=0.02)
         nn.init.normal_(self.Wo.weight, std=0.02)
 
-    def _qkv_rope(self, x, pos0=0):
+    def _qkv_rope(self, x, pos0=0, a1=None):
         """x [B,T,D] at absolute positions pos0..pos0+T-1 -> rotated q, k, raw v.
 
         [B,H,T,dh] each. One place computes the rotation, so the parallel
         forward, the parallel prefill and the one-token step cannot drift apart.
+        a1: optional (bq, bk) [B,T,dh] pre-rope additive biases (S1-coupling:
+        significance addressing, shared across heads).
         """
         B, T, D = x.shape
         qkv = self.Wqkv(x).view(B, T, 3, self.heads, self.dh).transpose(1, 3)
         q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
+        if a1 is not None:
+            q = q + a1[0].unsqueeze(1)
+            k = k + a1[1].unsqueeze(1)
         if T == 1 and not torch.is_tensor(pos0):
             cos, sin = _rope_direct(self.dh, pos0, x.device, q.dtype)
         else:
@@ -344,9 +351,9 @@ class SlidingWindowAttn(nn.Module):
                                     x.device, q.dtype)
         return _rope_apply(q, cos, sin), _rope_apply(k, cos, sin), v
 
-    def forward(self, x):
+    def forward(self, x, a1=None):
         B, T, D = x.shape
-        q, k, v = self._qkv_rope(x, 0)
+        q, k, v = self._qkv_rope(x, 0, a1)
         if _HAS_FLEX and x.is_cuda:
             win = self.window
             key = (win, B, self.heads, T, x.device)
@@ -367,16 +374,17 @@ class SlidingWindowAttn(nn.Module):
             y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         return self.Wo(y.transpose(1, 2).reshape(B, T, D))
 
-    def forward_step(self, x, st):
+    def forward_step(self, x, st, a1=None):
         """One token [B,D] + KV cache (capped at window) -> (out, new cache).
 
         Keys are rotated at insert with their absolute position, so the
         trimmed cache stays valid without recompute. The angle for that
         position is computed directly, so there is no ROPE_MAX ceiling and
-        decoding past position 8192 works (it used to crash)."""
+        decoding past position 8192 works (it used to crash). a1: [(bq,bk)]
+        [B,1,dh] pre-rope biases for this token (S1-coupling)."""
         B, D = x.shape
         pos = 0 if st is None or not isinstance(st, dict) else st.get("pos", 0)
-        q, k, v = self._qkv_rope(x.unsqueeze(1), pos)  # [B,H,1,Dh]
+        q, k, v = self._qkv_rope(x.unsqueeze(1), pos, a1)  # [B,H,1,Dh]
         if st is None or st.get("k") is None:
             st = {"k": k, "v": v, "pos": pos + 1}
         else:
@@ -473,6 +481,12 @@ class HybridBlock(ProcBlock):
     def __init__(self, d, mlp, k=4, heads=8, window=256):
         super().__init__(d, mlp, k, pglr=False)
         self.attn = SlidingWindowAttn(d, heads, window)
+        # A1 coupling: significance bias on q/k (zero-init = invisible until
+        # trained). Shared 16x32 table lives on the model (same s as PVG).
+        self.a1_Aq = nn.Linear(32, self.attn.dh, bias=False)
+        self.a1_Ak = nn.Linear(32, self.attn.dh, bias=False)
+        nn.init.zeros_(self.a1_Aq.weight)
+        nn.init.zeros_(self.a1_Ak.weight)
 
     def init_state(self, B, device=None, dtype=None):
         """Hybrid schema: conv buffer + KV cache (no recurrence h)."""
@@ -481,19 +495,27 @@ class HybridBlock(ProcBlock):
                                     dtype=dtype or self.n1.w.dtype, **kw),
                 "kv": None}
 
-    def mixer(self, hn, st=None, gate_bias=None, forcing=None, return_H=False, pvg=None):
+    def mixer(self, hn, st=None, gate_bias=None, forcing=None, return_H=False, pvg=None, a1=None):
         """Attention mixer. st=None is the training path (whole sequence, no
         cache); with a state the chunk runs parallel on top of the KV cache.
         gate_bias/forcing are PGLR-only and ignored here (attention has no
         gates/scan); return_H yields None for the trajectory slot so loop
-        drivers can treat both block types uniformly. pvg likewise ignored."""
+        drivers can treat both block types uniformly. pvg likewise ignored.
+        a1: optional (ids [...], table [16,32]) - significance bias on q/k
+        (S1-coupling); EMPTY(16) masks to zero. Chunk path ignores it."""
+        ab = None
+        if a1 is not None:
+            ids, table = a1
+            e = table[ids.clamp(0, 15)]
+            m = (ids != 16).to(dtype=hn.dtype).unsqueeze(-1)
+            ab = (self.a1_Aq(e) * m, self.a1_Ak(e) * m)
         if st is None:
-            y = self.attn(hn)
+            y = self.attn(hn, a1=ab)
         else:
             y, _ = self.attn.forward_chunk(hn, st.get("kv"))
         return (y, None, None) if return_H else (y, None)
 
-    def forward_step(self, x, st, pvg=None):
+    def forward_step(self, x, st, pvg=None, a1=None):
         if st is None:
             st = self.init_state(x.shape[0], device=x.device, dtype=x.dtype)
         xn = self.n1(x)
@@ -502,7 +524,14 @@ class HybridBlock(ProcBlock):
                      self.conv.bias.to(x.dtype) if self.conv.bias is not None else None,
                      groups=self.conv.groups)
         h = x + c.squeeze(-1) * 0.5
-        y, kv = self.attn.forward_step(self.n2(h), st["kv"])
+        ab = None
+        if a1 is not None:
+            ids, table = a1
+            e = table[ids.clamp(0, 15)]
+            m = (ids != 16).to(dtype=x.dtype).unsqueeze(-1)
+            ab = (self.a1_Aq(e).unsqueeze(1) * m.unsqueeze(1),
+                  self.a1_Ak(e).unsqueeze(1) * m.unsqueeze(1))
+        y, kv = self.attn.forward_step(self.n2(h), st["kv"], a1=ab)
         out = h + self.Wv(y)
         m = self.n4(out)
         out = out + self.W2(F.silu(self.W1(m)))
@@ -817,6 +846,17 @@ class ProcLMv2(ProcLM):
         h = self.nout(x)
         return self.unembed(h), self.pv_lenhead(h[:, -1])
 
+    def forward_a1(self, ids, s):
+        """Forward with S1-coupling: significance bias on attention q/k (shared
+        pv_table, same s semantics as PVG). PGLR blocks run base; hybrid blocks
+        get a1=(s, table). L^ head shared. Eager (tiny models)."""
+        x = self.E(ids)
+        a1 = (s, self.pv_table)
+        for b in self.blocks:
+            x = b.forward(x, a1=a1) if isinstance(b, HybridBlock) else b.forward(x)
+        h = self.nout(x)
+        return self.unembed(h), self.pv_lenhead(h[:, -1])
+
     def init_mem(self, v=64, after_block=None):
         """Create the S3 slot (call BEFORE building optimizers).
 
@@ -1020,6 +1060,7 @@ def model_from_ckpt(ckpt_path, map_location="cpu"):
     allowed |= {k for k in missing if "loop_" in k}  # pre-loop ckpts: fresh adapter
     allowed |= {k for k in missing if ".pvg_" in k or "pv_" in k}  # pre-PVG ckpts: fresh zeros
     allowed |= {k for k in missing if k.startswith("mem.")}  # pre-mem ckpts: slot stays None
+    allowed |= {k for k in missing if ".a1_" in k}  # pre-A1 ckpts: fresh zeros
     if (missing - allowed) or unexpected:
         raise RuntimeError(
             f"ckpt/model mismatch: missing={sorted(missing - allowed)[:5]} "

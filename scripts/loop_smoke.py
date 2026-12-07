@@ -59,6 +59,9 @@ def main():
     # HybridBlock.mixer never touches n3 (pre-existing arch quirk: dead param,
     # not a loop bug), so those two legitimately see no grad.
     must_grad = [n for n in must_grad if not n.endswith(".n3.w")]
+    # Mechanism params (PVG/A1) only see grad on their own forward paths
+    # (forward_pvg/forward_a1); the loop path leaves them dormant by design.
+    must_grad = [n for n in must_grad if ".pvg_" not in n and ".a1_" not in n]
     bad_frozen = [n for n in frozen if P[n].grad is not None]
     bad_train = [n for n in must_grad if P[n].grad is None]
     nonfinite = [n for n in must_grad
