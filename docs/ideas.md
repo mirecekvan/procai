@@ -452,9 +452,11 @@ run with loss curve + in-eval (this run logged none), then re-read the kills.
 DIAG RESULT: CE 2.87->0.285 by step 1500 (still falling), aux->0, but exact
 in_col 0/30 throughout: per-token ~80% cannot assemble 35-token perfect traces
 (0.8^35~0). Partial-credit diagnostics added (digit/col fracs, ungated).
-Next: 1-seed x 12k-step probe (both arms) to find where exact lifts; full
-8-seed re-run gated on exact ONLY if the probe lifts, else pre-register on
-partials (new protocol, honest) or go d=256/curriculum.
+PROBE RESULT (12k steps, 1 seed): exact still 0.00 both arms, BUT partials
+diverged: ctl part_c_in 1.00/part_d_in 0.85 vs pvg 0.12/0.35 -- PVG signal was
+POISONED: eq-count mislabeled column totals +1 (colliding with next column).
+Fixed to SEP-count (column index; totals sit before the next SEP); probe2
+running. L_ood=0.00 twice: L^ cannot length-generalize, as predicted.
 
 ## 23. State-forked best-of-N (NULL on v3 arm 2026-12-06, parked for v4 arm)
 
