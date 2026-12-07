@@ -253,6 +253,8 @@ def main():
     ap.add_argument("--seeds", type=int, default=8)
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--lr", type=float, default=3e-3)
+    ap.add_argument("--pvg_lrmult", type=float, default=1.0,
+                    help="LR multiplier for pv_table/pvg_U (diagnose zero-init thrash)")
     ap.add_argument("--eval_n", type=int, default=100)
     ap.add_argument("--out", default="logs/pv_tiny.json")
     ap.add_argument("--device", default="auto")
@@ -271,7 +273,14 @@ def main():
                              window=64).to(dev)
             if not use_s:  # control: same code path, s forced EMPTY in data below
                 pass
-            opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
+            if args.pvg_lrmult != 1.0:
+                pv = [p for n, p in model.named_parameters() if "pv_" in n or ".pvg_" in n]
+                rest = [p for n, p in model.named_parameters()
+                        if not ("pv_" in n or ".pvg_" in n)]
+                opt = torch.optim.AdamW([{"params": rest, "lr": args.lr},
+                                         {"params": pv, "lr": args.lr * args.pvg_lrmult}])
+            else:
+                opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
             rng = random.Random(seed)
             model.train()
             for step in range(args.steps):
