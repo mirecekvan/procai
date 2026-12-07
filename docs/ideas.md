@@ -457,6 +457,11 @@ diverged: ctl part_c_in 1.00/part_d_in 0.85 vs pvg 0.12/0.35 -- PVG signal was
 POISONED: eq-count mislabeled column totals +1 (colliding with next column).
 Fixed to SEP-count (column index; totals sit before the next SEP); probe2
 running. L_ood=0.00 twice: L^ cannot length-generalize, as predicted.
+PROBE2 RESULT: identical split (ctl 1.00/0.85, pvg 0.08/0.38) -- the SEP fix
+changed nothing, so the s-signal itself HURTS in-range learning (or lags it).
+Theories: (a) random-table gate noise slows optimization (speed gap); (b)
+gen-time s feedback loop cascades errors; (c) lr thrash on zero-init U.
+Discriminator running: 1-seed CE+partial curves to 6k steps both arms.
 
 ## 23. State-forked best-of-N (NULL on v3 arm 2026-12-06, parked for v4 arm)
 
