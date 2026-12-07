@@ -98,6 +98,10 @@ class ProcBlock(nn.Module):
             self.pvg_Ui = nn.Linear(32, d, bias=False)
             nn.init.zeros_(self.pvg_Uf.weight)
             nn.init.zeros_(self.pvg_Ui.weight)
+            # B1: significance-synchronized forget-gate reset, f *= (1-h*b).
+            # One scalar per block (sigmoid hardness, init soft ~0.12); b comes
+            # from the harness (1 on the first token of a new column/number).
+            self.b1_hard = nn.Parameter(torch.tensor(-2.0))
         self.Wv = nn.Linear(d, d, bias=False)
         self.W1 = nn.Linear(d, mlp, bias=False)
         self.W2 = nn.Linear(mlp, d, bias=False)
@@ -107,7 +111,7 @@ class ProcBlock(nn.Module):
         nn.init.zeros_(self.conv.bias)
 
     def mixer(self, hn, st=None, gate_bias=None, forcing=None, return_H=False, pvg=None,
-              a1=None):
+              a1=None, b1=None):
         """Sequence mixer -> (y [B,T,D], h [B,D] last). Override in HybridBlock.
 
         st: incoming streaming state; only the recurrence state h is read, so a
@@ -136,6 +140,9 @@ class ProcBlock(nn.Module):
             pf = pf + self.pvg_Uf(e) * m
             pi = pi + self.pvg_Ui(e) * m
         f, i = torch.sigmoid(pf), torch.sigmoid(pi)
+        if b1 is not None:  # B1: column-boundary forget reset (PGLR-only)
+            h = torch.sigmoid(self.b1_hard) * b1.to(dtype=f.dtype).unsqueeze(-1)
+            f = f * (1.0 - h)
         z = torch.tanh(self.Wz(hn))
         o = self.Wo(hn)
         h0 = None if st is None else st.get("h")
@@ -148,14 +155,15 @@ class ProcBlock(nn.Module):
         y = torch.sigmoid(o) * self.n3(H)
         return (y, H[:, -1], H) if return_H else (y, H[:, -1])
 
-    def forward(self, x, gate_bias=None, forcing=None, return_H=False, pvg=None, a1=None):
+    def forward(self, x, gate_bias=None, forcing=None, return_H=False, pvg=None, a1=None,
+              b1=None):
         B, T, D = x.shape
         h = x + self.conv(self.n1(x).transpose(1, 2))[:, :, :T].transpose(1, 2) * 0.5
         if return_H:
             y, _, H = self.mixer(self.n2(h), None, gate_bias, forcing, return_H=True,
-                                 pvg=pvg, a1=a1)
+                                 pvg=pvg, a1=a1, b1=b1)
         else:
-            y, _ = self.mixer(self.n2(h), None, gate_bias, forcing, pvg=pvg, a1=a1)
+            y, _ = self.mixer(self.n2(h), None, gate_bias, forcing, pvg=pvg, a1=a1, b1=b1)
             H = None
         x = h + self.Wv(y)
         m = self.n4(x)
@@ -200,7 +208,7 @@ class ProcBlock(nn.Module):
         new = {"conv": keep.detach(), "h": hh.detach()}
         return out, new
 
-    def forward_step(self, x, st, gate_bias=None, pvg=None):
+    def forward_step(self, x, st, gate_bias=None, pvg=None, b1=None):
         """One token [B,D] + state -> (out [B,D], new state). Exact match of forward().
 
         gate_bias threads the T-Ladder pass bias through streaming. CPF forcing
@@ -229,6 +237,9 @@ class ProcBlock(nn.Module):
             pf = pf + self.pvg_Uf(e) * m
             pi = pi + self.pvg_Ui(e) * m
         f, i = torch.sigmoid(pf), torch.sigmoid(pi)
+        if b1 is not None:  # B1: column-boundary forget reset (PGLR-only)
+            h = torch.sigmoid(self.b1_hard) * b1.to(dtype=f.dtype).unsqueeze(-1)
+            f = f * (1.0 - h)
         z = torch.tanh(self.Wz(hn))
         o = self.Wo(hn)
         hh = f * st["h"].to(dtype=x.dtype, device=x.device) + i * z
@@ -495,7 +506,8 @@ class HybridBlock(ProcBlock):
                                     dtype=dtype or self.n1.w.dtype, **kw),
                 "kv": None}
 
-    def mixer(self, hn, st=None, gate_bias=None, forcing=None, return_H=False, pvg=None, a1=None):
+    def mixer(self, hn, st=None, gate_bias=None, forcing=None, return_H=False, pvg=None, a1=None,
+              b1=None):
         """Attention mixer. st=None is the training path (whole sequence, no
         cache); with a state the chunk runs parallel on top of the KV cache.
         gate_bias/forcing are PGLR-only and ignored here (attention has no
@@ -515,7 +527,7 @@ class HybridBlock(ProcBlock):
             y, _ = self.attn.forward_chunk(hn, st.get("kv"))
         return (y, None, None) if return_H else (y, None)
 
-    def forward_step(self, x, st, pvg=None, a1=None):
+    def forward_step(self, x, st, pvg=None, a1=None, b1=None):
         if st is None:
             st = self.init_state(x.shape[0], device=x.device, dtype=x.dtype)
         xn = self.n1(x)
@@ -886,6 +898,16 @@ class ProcLMv2(ProcLM):
             x = b(x)
         return self.unembed(self.nout(x)), gates, qs, ks
 
+    def forward_b1(self, ids, b):
+        """Forward with B1 column-boundary forget reset: f *= (1-h*b), h per
+        block (sigmoid hardness, init soft). b [B,T] 0/1 from the harness (1 on
+        the first token of a new column/number). L^ head shared. Eager."""
+        x = self.E(ids)
+        for blk in self.blocks:
+            x = blk.forward(x, b1=b)
+        h = self.nout(x)
+        return self.unembed(h), self.pv_lenhead(h[:, -1])
+
     def forward_loop(self, ids, passes=None):
         """Looped forward: prelude once, core `passes`x (shared), coda once.
 
@@ -1061,6 +1083,7 @@ def model_from_ckpt(ckpt_path, map_location="cpu"):
     allowed |= {k for k in missing if ".pvg_" in k or "pv_" in k}  # pre-PVG ckpts: fresh zeros
     allowed |= {k for k in missing if k.startswith("mem.")}  # pre-mem ckpts: slot stays None
     allowed |= {k for k in missing if ".a1_" in k}  # pre-A1 ckpts: fresh zeros
+    allowed |= {k for k in missing if ".b1_hard" in k}  # pre-B1 ckpts: fresh soft
     if (missing - allowed) or unexpected:
         raise RuntimeError(
             f"ckpt/model mismatch: missing={sorted(missing - allowed)[:5]} "
