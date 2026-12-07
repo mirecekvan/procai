@@ -1,0 +1,7 @@
+note: 31 new gate biases start fresh (forget-bias upgrade)
+note: loop adapter starts fresh (ckpt predates LoopCore-2)
+ckpt release/procai_v3_1_bf16.pt step=134500 on cuda
+STATE full-window: 5.40 MB
+DECODE B=1: 172 tok/s (5.83 ms/tok)
+BRANCHED x8: 1432 tok/s total, states 43.2 MB
+PREFILL 200k: 10.6s (18,955 tok/s) peak 0.83 GB
