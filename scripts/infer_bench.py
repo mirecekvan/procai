@@ -57,20 +57,41 @@ def main():
     print(f"DECODE B=1: {args.decode_n/dt:.0f} tok/s ({dt/args.decode_n*1000:.2f} ms/tok)",
           flush=True)
 
-    # 3. branched decode: fork xN, step each (same math as branch_select, timed)
+    # 3. branched decode, TRUE batched: 8 forked states stacked into ONE B=8
+    # state, stepped with single forward_step calls (weights read once for all
+    # branches - that amortization IS the effect being measured).
     ids = torch.tensor([fill[:64]], device=dev)
     _, st0 = model.prefill(ids)
+
+    def stack(states_list):
+        out = []
+        for j in range(len(states_list[0])):
+            d0 = states_list[0][j]
+            if d0 is None:
+                out.append(None)
+                continue
+            d = {}
+            for k, v in d0.items():
+                vs = [s[j][k] for s in states_list]
+                d[k] = torch.cat(vs, dim=0) if torch.is_tensor(vs[0]) else vs[0]
+            out.append(d)
+        return out
+
+    import copy
+    forks = []
+    for _ in range(args.branches):
+        forks.append([{k: (v.clone() if torch.is_tensor(v) else copy.deepcopy(v))
+                       for k, v in s.items()} if isinstance(s, dict) else s for s in st0])
+    bst = stack(forks)
     t0 = time.time()
     toks = 0
-    for _ in range(args.branches):
-        import copy
-        stb = [{k: (v.clone() if torch.is_tensor(v) else copy.deepcopy(v))
-                for k, v in s.items()} if isinstance(s, dict) else s for s in st0]
-        lg, stb = model.forward_step(torch.tensor([fill[64]], device=dev), stb)
-        for _ in range(args.decode_n // args.branches):
-            t = int(torch.argmax(lg[0]))
-            lg, stb = model.forward_step(torch.tensor([t], device=dev), stb)
-            toks += 1
+    lg, bst = model.forward_step(
+        torch.tensor([fill[64]] * args.branches, device=dev), bst)
+    steps = args.decode_n
+    for _ in range(steps):
+        t = lg.argmax(-1)
+        lg, bst = model.forward_step(t, bst)
+        toks += args.branches
     dt = time.time() - t0
     print(f"BRANCHED x{args.branches}: {toks/dt:.0f} tok/s total, "
           f"states {sb*args.branches/1e6:.1f} MB", flush=True)
