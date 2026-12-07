@@ -117,6 +117,7 @@ class ProcBlock(nn.Module):
         self.Wv = nn.Linear(d, d, bias=False)
         self.W1 = nn.Linear(d, mlp, bias=False)
         self.W2 = nn.Linear(mlp, d, bias=False)
+        self._fused_cache = None  # (key, W[4d,d], b[4d]) for _fused_gates
         for lin in (self.Wv, self.W1, self.W2):
             nn.init.normal_(lin.weight, std=0.02)
         nn.init.normal_(self.conv.weight, std=0.05)
@@ -230,6 +231,51 @@ class ProcBlock(nn.Module):
                                     self.n1.w.shape[0], dtype=dt, **kw),
                 "h": torch.zeros(B, self.n1.w.shape[0], dtype=dt, **kw)}
 
+    def _fused_gates(self):
+        """Fused [Wf,Wi,Wz,Wo] inference GEMM: 1 launch instead of 4.
+
+        Returns (W [4d,d], b [4d]). Under dynamo/inductor returns the
+        precomputed pair (attribute reads trace as graph inputs; the lazy
+        key uses data_ptr, which dynamo cannot trace). ensure_fused()
+        refreshes it - every compile/capture warmup calls it, so traced
+        code always sees fresh weights. Inference step paths only;
+        training keeps the 4-linears autograd graph. Numerics: same row
+        dots as 4 linears (~1e-6 assoc; Triton variant in
+        data/attic/fusegate_report.md shaves another ~10-20% and stays
+        the documented next step)."""
+        if torch.compiler.is_compiling():
+            try:
+                return self._fW, self._fb
+            except AttributeError:
+                raise RuntimeError(
+                    "fused gates not warmed: call ensure_fused() on all "
+                    "PGLR blocks before compiling/capturing the static step")
+        return self.ensure_fused()
+
+    def ensure_fused(self):
+        """(Re)build the fused gate pair if any source weight changed."""
+        f, i, z, o = self.Wf, self.Wi, self.Wz, self.Wo
+        key = (f.weight.data_ptr(), i.weight.data_ptr(),
+               z.weight.data_ptr(), o.weight.data_ptr(),
+               f.weight._version + i.weight._version + z.weight._version +
+               o.weight._version, str(f.weight.dtype), str(f.weight.device))
+        hit = self._fused_cache
+        if hit is not None and hit[0] == key:
+            self._fW, self._fb = hit[1], hit[2]
+            return hit[1], hit[2]
+        with torch.no_grad():
+            W = torch.cat([f.weight.detach(), i.weight.detach(),
+                           z.weight.detach(), o.weight.detach()], dim=0)
+            d = f.weight.shape[0]
+            zb = torch.zeros(d, dtype=f.weight.dtype, device=f.weight.device)
+            b = torch.cat([(f.bias.detach() if f.bias is not None else zb),
+                           (i.bias.detach() if i.bias is not None else zb),
+                           (z.bias.detach() if getattr(z, "bias", None) is not None else zb),
+                           (o.bias.detach() if getattr(o, "bias", None) is not None else zb)])
+        self._fused_cache = (key, W, b)
+        self._fW, self._fb = W, b
+        return W, b
+
     def forward_step_static(self, x, st):
         """One token [B,D] on fixed-address state. Compiled-region body.
 
@@ -246,9 +292,11 @@ class ProcBlock(nn.Module):
             c = c + self.conv.bias
         h = x + c * 0.5
         hn = self.n2(h)
-        f, i = torch.sigmoid(self.Wf(hn)), torch.sigmoid(self.Wi(hn))
-        z = torch.tanh(self.Wz(hn))
-        o = self.Wo(hn)
+        Wfused, bfused = self._fused_gates()
+        pf, pi, pz, po = F.linear(hn, Wfused, bfused).split(hn.shape[-1], dim=-1)
+        f, i = torch.sigmoid(pf), torch.sigmoid(pi)
+        z = torch.tanh(pz)
+        o = po
         hh = f * st["h"] + i * z
         st["h"].copy_(hh)  # in place: address fixed
         y = torch.sigmoid(o) * self.n3(st["h"])
@@ -310,11 +358,11 @@ class ProcBlock(nn.Module):
             c = c + self.conv.bias.to(x.dtype)
         h = x + c * 0.5
         hn = self.n2(h)
-        if gate_bias is None:
-            pf, pi = self.Wf(hn), self.Wi(hn)
-        else:
-            pf = self.Wf(hn) + gate_bias[0]
-            pi = self.Wi(hn) + gate_bias[1]
+        Wfused, bfused = self._fused_gates()
+        pf, pi, pz, po = F.linear(hn, Wfused, bfused).split(hn.shape[-1], dim=-1)
+        if gate_bias is not None:
+            pf = pf + gate_bias[0]
+            pi = pi + gate_bias[1]
         if pvg is not None:
             ids, table = pvg
             e = table[ids.clamp(0, 15)]
@@ -325,8 +373,8 @@ class ProcBlock(nn.Module):
         if b1 is not None:  # B1: column-boundary forget reset (PGLR-only)
             hard = torch.sigmoid(self.b1_hard) * b1.to(dtype=f.dtype).unsqueeze(-1)
             f = f * (1.0 - hard)
-        z = torch.tanh(self.Wz(hn))
-        o = self.Wo(hn)
+        z = torch.tanh(pz)
+        o = po
         hh = f * st["h"].to(dtype=x.dtype, device=x.device) + i * z
         y = torch.sigmoid(o) * self.n3(hh)
         out = h + self.Wv(y)
@@ -1301,8 +1349,8 @@ def apply_dtype(model, dtype="fp32"):
 
     | dtype | CPU B=1 | CPU B=128 sampled | GPU B=1 sampled | GPU B=128 sampled | VAL (frozen v3) | 53-task |
     |---|---|---|---|---|---|---|
-    | fp32 | ~98 (compiled) | ~1,000 (eager) | ~290 (gsample) | ~10,000 (gsample) | 2.1113 (reference) | 18/53 (v3.1: 36/53) |
-    | bf16 | ~100 (eager) | - | ~380 (gsample) | ~24,000 (gsample) | 2.107 | 17/53 (v3.1: 36/53, no flip) |
+    | fp32 | ~98 (compiled) | ~1,000 (eager) | ~340 (gsample) | ~10,000 (gsample) | 2.1113 (reference) | 18/53 (v3.1: 36/53) |
+    | bf16 | ~100 (eager) | - | ~430 (gsample) | ~24,000 (gsample) | 2.107 | 17/53 (v3.1: 36/53, no flip) |
     | fp16 | 10 (CPU: no FMA) | - | ~380 (gsample, exact on probe) | - | - | GPU-only precision |
     | int8 | 113 | - | - | - | 2.2641 | dynamic: fast but unfaithful (15% greedy agree), opt-in only |
 

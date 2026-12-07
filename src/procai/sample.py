@@ -36,6 +36,8 @@ def graphed_step_for(model, B):
     states = model.init_static_states(B, device=dev, dtype=dt)
     out = torch.empty(B, model.E.weight.shape[0], device=dev, dtype=torch.float32)
     ids_buf = torch.zeros(B, dtype=torch.long, device=dev)
+    for b in [b for b in model.blocks if hasattr(b, "Wf")]:  # PGLR only
+        b.ensure_fused()
     for _ in range(5):  # warmup (caches, autotune) outside capture
         model.forward_step_static(ids_buf, states, out)
     g = torch.cuda.CUDAGraph()
@@ -138,6 +140,8 @@ def graphed_sampler_for(model, B, top_k=40, top_p=0.0, rep_penalty=1.0, ctx=512,
         tok_buf.copy_(tok)
         return tok_buf
 
+    for b in [b for b in model.blocks if hasattr(b, "Wf")]:  # PGLR only
+        b.ensure_fused()
     for _ in range(5):  # warmup outside capture
         body()
     g = torch.cuda.CUDAGraph()
@@ -185,6 +189,8 @@ def compiled_step_for(model, B):
     probe = torch.zeros(B, dtype=torch.long, device=dev)
     states = model.init_static_states(B, device=dev, dtype=dt)
     out = torch.empty(B, model.E.weight.shape[0], device=dev, dtype=torch.float32)
+    for b in [b for b in model.blocks if hasattr(b, "Wf")]:  # PGLR only
+        b.ensure_fused()
     fn = torch.compile(model.forward_step_static, dynamic=False, fullgraph=True)
     with torch.no_grad():  # warmup compile now, not mid-generation
         fn(probe, states, out)
