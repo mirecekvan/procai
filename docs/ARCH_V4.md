@@ -152,3 +152,7 @@ aux write-supervision is unproven as the fix.
   leading-run semantics in pv/a1/b1 harnesses); (3) L^ trained on padded-input
   tail, evaled on prompt-end (-> lpos prompt-end reads). S1/A1 verdicts STAND:
   they rested on teacher-forced parity, unaffected by all three.
+- B1-tiny P0-fixed run DIED to a server restart before printing seed 1
+  (2026-12-07, no harness checkpointing); GPU goes to the v3.2 chain
+  instead (launch tomorrow). Rerun post-launch with --save_every-style
+  seed logging if the tiny-harness protocol grows it.
