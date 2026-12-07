@@ -128,11 +128,22 @@ def generate(model, prompt, dev, n, shuffle_b=False, rng=None, use_b=True):
 
 def exact_after_A(comp_ids, ans):
     txt = "".join(str(t - 1) if is_digit(t) else ("A" if t == A else "?") for t in comp_ids)
-    return txt.split("A")[-1] == ans if "A" in txt else False
+    if "A" not in txt:  # leading digit run after the FIRST A (trailing chatter ignored)
+        return False
+    got = ""
+    for ch in txt.split("A", 1)[1]:
+        if not ch.isdigit():
+            break
+        got += ch
+    return got == ans and got != ""
 
 
 def exact_direct(comp_ids, ans, maxlen=8):
-    got = "".join(str(t - 1) for t in comp_ids[:maxlen] if is_digit(t))
+    got = ""
+    for t in comp_ids[:maxlen]:  # leading run: a right answer plus chatter still counts
+        if not is_digit(t):
+            break
+        got += str(t - 1)
     return got == ans
 
 

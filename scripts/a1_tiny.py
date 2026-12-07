@@ -161,7 +161,14 @@ def model_step_a1(model, tok, states, a1, dev):
 
 def exact_after_A(comp_ids, ans):
     txt = "".join(str(t - 1) if is_digit(t) else ("A" if t == A else "?") for t in comp_ids)
-    return txt.split("A")[-1] == ans if "A" in txt else False
+    if "A" not in txt:  # leading digit run after the FIRST A (trailing chatter ignored)
+        return False
+    got = ""
+    for ch in txt.split("A", 1)[1]:
+        if not ch.isdigit():
+            break
+        got += ch
+    return got == ans and got != ""
 
 
 def partial_after_A(comp_ids, ans, gold_ids):
@@ -181,7 +188,11 @@ def partial_after_A(comp_ids, ans, gold_ids):
 
 
 def exact_direct(comp_ids, ans, maxlen=8):
-    got = "".join(str(t - 1) for t in comp_ids[:maxlen] if is_digit(t))
+    got = ""
+    for t in comp_ids[:maxlen]:  # leading run: a right answer plus chatter still counts
+        if not is_digit(t):
+            break
+        got += str(t - 1)
     return got == ans
 
 
@@ -320,7 +331,8 @@ def main():
                     if r[2] > 1:
                         tgt[i, :r[2] - 1] = -100
                 opt.zero_grad()
-                logits, llen = model.forward_a1(b[:, :-1], s[:, :-1])
+                lp = torch.tensor([r[2] - 1 for r in rows], device=dev)  # prompt-end read
+                logits, llen = model.forward_a1(b[:, :-1], s[:, :-1], lp)
                 ce = F.cross_entropy(logits.reshape(-1, VOCAB), tgt.reshape(-1), ignore_index=-100)
                 L = torch.tensor([r[5] for r in rows], device=dev)
                 (ce + F.cross_entropy(llen, L)).backward()

@@ -141,8 +141,8 @@ class ProcBlock(nn.Module):
             pi = pi + self.pvg_Ui(e) * m
         f, i = torch.sigmoid(pf), torch.sigmoid(pi)
         if b1 is not None:  # B1: column-boundary forget reset (PGLR-only)
-            h = torch.sigmoid(self.b1_hard) * b1.to(dtype=f.dtype).unsqueeze(-1)
-            f = f * (1.0 - h)
+            hard = torch.sigmoid(self.b1_hard) * b1.to(dtype=f.dtype).unsqueeze(-1)
+            f = f * (1.0 - hard)
         z = torch.tanh(self.Wz(hn))
         o = self.Wo(hn)
         h0 = None if st is None else st.get("h")
@@ -238,8 +238,8 @@ class ProcBlock(nn.Module):
             pi = pi + self.pvg_Ui(e) * m
         f, i = torch.sigmoid(pf), torch.sigmoid(pi)
         if b1 is not None:  # B1: column-boundary forget reset (PGLR-only)
-            h = torch.sigmoid(self.b1_hard) * b1.to(dtype=f.dtype).unsqueeze(-1)
-            f = f * (1.0 - h)
+            hard = torch.sigmoid(self.b1_hard) * b1.to(dtype=f.dtype).unsqueeze(-1)
+            f = f * (1.0 - hard)
         z = torch.tanh(self.Wz(hn))
         o = self.Wo(hn)
         hh = f * st["h"].to(dtype=x.dtype, device=x.device) + i * z
@@ -845,29 +845,31 @@ class ProcLMv2(ProcLM):
                 x = b.forward(x, gate_bias=gate_bias, forcing=farg)
         return x, (Hs if collect_H else None)
 
-    def forward_pvg(self, ids, s):
+    def forward_pvg(self, ids, s, lpos=None):
         """Forward with S1 significance biases: s [B,T] long (0..15 R2L digit
         index, 16 EMPTY). Eager full-sequence path (tiny models; ckpt_blocks not
         honored here). Returns (logits [B,T,V], len_logits [B,8]) with L^ read
-        from the last-position final hidden (full left context incl. length;
-        mean-pooling would normalize the count signal away)."""
+        at lpos ([B] prompt-end indices; default last position, train-only on
+        unpadded inputs)."""
         x = self.E(ids)
         pvg = (s, self.pv_table)
         for b in self.blocks:
             x = b.forward(x, pvg=pvg)  # HybridBlock inherits forward, ignores pvg in mixer
         h = self.nout(x)
-        return self.unembed(h), self.pv_lenhead(h[:, -1])
+        hl = h[torch.arange(h.shape[0], device=h.device), lpos] if lpos is not None else h[:, -1]
+        return self.unembed(h), self.pv_lenhead(hl)
 
-    def forward_a1(self, ids, s):
+    def forward_a1(self, ids, s, lpos=None):
         """Forward with S1-coupling: significance bias on attention q/k (shared
         pv_table, same s semantics as PVG). PGLR blocks run base; hybrid blocks
-        get a1=(s, table). L^ head shared. Eager (tiny models)."""
+        get a1=(s, table). L^ head shared (lpos: prompt-end indices). Eager."""
         x = self.E(ids)
         a1 = (s, self.pv_table)
         for b in self.blocks:
             x = b.forward(x, a1=a1) if isinstance(b, HybridBlock) else b.forward(x)
         h = self.nout(x)
-        return self.unembed(h), self.pv_lenhead(h[:, -1])
+        hl = h[torch.arange(h.shape[0], device=h.device), lpos] if lpos is not None else h[:, -1]
+        return self.unembed(h), self.pv_lenhead(hl)
 
     def init_mem(self, v=64, after_block=None):
         """Create the S3 slot (call BEFORE building optimizers).
