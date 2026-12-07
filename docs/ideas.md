@@ -529,6 +529,9 @@ fails at BOTH sites (recurrence: TF 0.605 vs 0.633; attention: 0.620 vs
 adds optimization cost for zero transfer. External 6x evidence does NOT
 replicate in our stack/task. Length-via-position parked (A2 untested but
 deprioritized: A1 was its safe subset and shows nothing).
+B1-tiny RUNNING (mechanism: boundary forget-reset, b=0 parity exact; 8 seeds
+x 12k; last length-bet standing: forces column-local recurrence while carry
+rides in explicit text).
 
 ## 23. State-forked best-of-N (NULL on v3 arm 2026-12-06, parked for v4 arm)
 
