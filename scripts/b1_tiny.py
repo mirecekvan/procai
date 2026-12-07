@@ -250,8 +250,8 @@ def main():
                                        ignore_index=-100)
                 loss.backward()
                 opt.step()
-            ev_in = evaluate(model, args.eval_n, 0, 999, dev, tag="in", use_b=use_s, seed=seed)
-            ev_ood = evaluate(model, args.eval_n, 1000, 999999, dev, tag="ood", use_s=use_s,
+            ev_in = evaluate(model, args.eval_n, 0, 999, dev, tag="in", use_b=use_b, seed=seed)
+            ev_ood = evaluate(model, args.eval_n, 1000, 999999, dev, tag="ood", use_b=use_b,
                               seed=seed)
             mean = lambda xs: sum(h for h, _ in xs) / max(1, len(xs))
             submean = lambda xs: sum(h for h, s in xs if s) / max(1, sum(1 for _, s in xs if s))
