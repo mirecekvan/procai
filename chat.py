@@ -54,7 +54,8 @@ def tokenizer_for(model, tok_path):
 
 
 def generate_torch(model, tok, prompt, n=300, temp=0.8, top_k=40, top_p=0.0,
-                   rep_penalty=1.0, ctx=512, prefill_chunk=1024, k=1, report=True):
+                   rep_penalty=1.0, ctx=512, prefill_chunk=1024, k=1, report=True,
+                   use_compile=True):
     """k=1 is the ordinary single conversation (bit-exact generate_stateful).
     k>1 decodes k continuations of the same prompt in one batched step - same
     state math, up to ~26x the throughput. Always returns a list of k texts."""
@@ -71,11 +72,11 @@ def generate_torch(model, tok, prompt, n=300, temp=0.8, top_k=40, top_p=0.0,
     if k > 1:
         out = generate_batched(model, tok, prompt, k=k, n=n, temp=temp, top_k=top_k,
                                top_p=top_p, rep_penalty=rep_penalty, ctx=ctx,
-                               prefill_chunk=prefill_chunk)
+                               prefill_chunk=prefill_chunk, use_compile=use_compile)
     else:
         out = [generate_stateful(model, tok, prompt, n=n, temp=temp, top_k=top_k,
                                  top_p=top_p, rep_penalty=rep_penalty, ctx=ctx,
-                                 prefill_chunk=prefill_chunk)]
+                                 prefill_chunk=prefill_chunk, use_compile=use_compile)]
     dt = time.time() - t0
     if report:
         from procai.torch_model import model_device
@@ -104,8 +105,11 @@ def main():
                     help="prompt is fed in parallel chunks of this many tokens "
                          "(0 = one token at a time; same state math either way)")
     ap.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"],
-                    help="auto = cuda if present. CPU: 60 tok/s, batch to 1,500. "
-                         "GPU: ~180 tok/s, batch to ~12,000, and 2x on prefill")
+                    help="auto = cuda if present. CPU: ~60-80 tok/s, batch to ~1,000. "
+                         "GPU: ~170 tok/s (~390 compiled), batch to ~11,000")
+    ap.add_argument("--no_compile", action="store_true",
+                    help="skip the compiled decode step (default: compile on, "
+                         "with silent fallback to the identical eager loop)")
     ap.add_argument("--dtype", default="auto",
                     choices=["auto", "fp32", "bf16", "int8"],
                     help="auto = bf16 on cuda (2x prefill), fp32 on cpu. "
@@ -125,7 +129,8 @@ def main():
     out = generate_torch(model, tok, args.prompt, n=args.n, temp=args.temp,
                          top_k=args.top_k, top_p=args.top_p,
                          rep_penalty=args.rep_penalty, ctx=args.ctx,
-                         prefill_chunk=args.prefill_chunk, k=args.k)
+                         prefill_chunk=args.prefill_chunk, k=args.k,
+                         use_compile=not args.no_compile)
     for i, o in enumerate(out):
         if len(out) > 1:
             print(f"--- k={i + 1}/{len(out)} ---")

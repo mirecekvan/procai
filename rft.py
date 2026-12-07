@@ -82,6 +82,9 @@ def main():
     ap.add_argument("--gen_n", type=int, default=None,
                     help="generation length (default 150 direct, 256 LEDGER)")
     ap.add_argument("--seed", type=int, default=0, help="train-shuffle seed")
+    ap.add_argument("--compile", action="store_true",
+                    help="torch.compile the model (dynamic=True: batches vary in "
+                         "length; expect ~1.1-1.3x, one warmup cost)")
     args = ap.parse_args()
     if args.rift and args.r_neg >= 0:
         raise SystemExit(f"--r_neg must be negative (got {args.r_neg}): a positive "
@@ -98,6 +101,15 @@ def main():
     tok = BPETokenizer.load(args.tok_path)
     model, ck = model_from_ckpt(args.ckpt, map_location=args.device)
     model.to(args.device)
+    raw_model = model  # state_dict/params always via raw (compile adds _orig_mod.)
+    if args.compile:
+        print("compiling model (dynamic=True, one warmup)...", flush=True)
+        t0c = time.time()
+        model = torch.compile(raw_model, dynamic=True)
+        _d = torch.zeros(1, 64, dtype=torch.long, device=args.device)
+        with torch.no_grad():
+            model(_d)
+        print(f"  compiled in {time.time()-t0c:.0f}s", flush=True)
     vocab = model.E.num_embeddings
     print(f"base step={ck.get('step')}, params={model.n_params()/1e6:.1f}M on {args.device}")
 
@@ -118,7 +130,7 @@ def main():
               "prefer --rift for answer-only loss", flush=True)
         onp.random.seed(args.seed)
         model.train()
-        opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
+        opt = torch.optim.AdamW(raw_model.parameters(), lr=args.lr)
         ids_list = [tok.encode(t)[:512] for t in kept]
         for ep in range(args.epochs):
             tot, n = 0.0, 0
@@ -138,7 +150,7 @@ def main():
                 tot += loss.item()
                 n += 1
             print(f"round {rnd} ep {ep}: loss={tot/max(1,n):.3f}", flush=True)
-        torch.save({"sd": {k: v.cpu() for k, v in model.state_dict().items()},
+        torch.save({"sd": {k: v.cpu() for k, v in raw_model.state_dict().items()},
                     "cfg": ck["cfg"], "step": ck.get("step"),
                     "rft_round": rnd, "tok": os.path.basename(args.tok_path)}, args.out)
         print(f"saved {args.out}", flush=True)
@@ -153,7 +165,7 @@ def main():
             return False
         model.train()
         model.ckpt_blocks = True  # sft.py-proven: this fits batch 8x512 on 8GB
-        opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
+        opt = torch.optim.AdamW(raw_model.parameters(), lr=args.lr)
         onp.random.seed(args.seed)
 
         def batch_loss(rows):
@@ -195,7 +207,7 @@ def main():
                 n += 1
             print(f"round {rnd} ep {ep}: rift_loss={tot/max(1,n):.4f} "
                   f"(pos={len(pos)} neg={len(neg)})", flush=True)
-        torch.save({"sd": {k: v.cpu() for k, v in model.state_dict().items()},
+        torch.save({"sd": {k: v.cpu() for k, v in raw_model.state_dict().items()},
                     "cfg": ck["cfg"], "step": ck.get("step"),
                     "rft_round": rnd, "rift": True, "tok": os.path.basename(args.tok_path)}, args.out)
         print(f"saved {args.out}", flush=True)

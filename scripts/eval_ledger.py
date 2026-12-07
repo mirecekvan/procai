@@ -24,7 +24,7 @@ from procai.torch_model import model_from_ckpt
 
 
 @torch.no_grad()
-def ledger_answer(model, tok, prompt, dev, n=256, stop=True):
+def ledger_answer(model, tok, prompt, dev, n=256, stop=True, use_compile=True):
     """Greedy decode, stateful (prefill once + forward_step per token).
 
     Same greedy tokens as the old re-feed loop (prefill/step match the full
@@ -33,9 +33,31 @@ def ledger_answer(model, tok, prompt, dev, n=256, stop=True):
     LEDGER scoring only reads first_terminal(raw), so the truncated answer
     is byte-identical while ~61% of decode tokens are skipped. Callers whose
     score reads past the terminal (eval_abs fp: "CANNOT TELL" anywhere in the
-    256) must pass stop=False."""
+    256) must pass stop=False. use_compile decodes through the compiled
+    static step (identical tokens, ~2x GPU); any failure falls back silent
+    to the eager loop."""
     ids = tok.encode(prompt)
     logits, states = model.prefill(torch.tensor([ids], device=dev))
+    if use_compile:
+        try:
+            from procai.sample import compiled_step_for, staticize_into
+            fn, sst, sout = compiled_step_for(model, 1)
+            staticize_into(model, sst, states)
+            fbuf = torch.empty(1, dtype=torch.long, device=dev)
+            new, cur = [], logits
+            for _ in range(n):
+                t = int(cur[0].argmax())
+                new.append(t)
+                if stop:  # first complete line starting with "#### "
+                    tail = tok.decode(new)
+                    i = 0 if tail.startswith("#### ") else tail.find("\n#### ")
+                    if i >= 0 and tail.find("\n", i + 1) >= 0:
+                        break
+                fbuf.fill_(t)
+                cur = fn(fbuf, sst, sout)
+            return tok.decode(new)
+        except Exception:
+            pass
     new = []
     for _ in range(n):
         t = int(logits[0].argmax())
