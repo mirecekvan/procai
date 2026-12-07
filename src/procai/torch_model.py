@@ -19,6 +19,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from procai.w8a16_cuda import w8a16_linear  # fused W8A16 GEMM (import-safe: torch-only, kernel builds lazily)
+
 
 class RMSNorm(nn.Module):
     def __init__(self, d):
@@ -83,9 +85,37 @@ def scan_recurrence(f, i, z, h0=None, force=None, C=64):
     return H.reshape(B, n * C, D)[:, :T]
 
 
+def _fused_gates_apply(block, hn):
+    """hn [...,d] -> [...,4d] through the fused gates (fp or W8A16).
+
+    fp blocks: F.linear on the (W, b) pair (unchanged path). Quantized
+    blocks (_fused_is_q, set by ensure_fused): the fused (q, scales, bias)
+    triple through the W8A16 kernel (M<=8) or the dequant path (prefill
+    rows). Eager calls run ensure_fused() first (cheap cache hit after the
+    first build) so the very first touch discovers fp-vs-quantized; under
+    dynamo both read precomputed attrs (no data_ptr tracing).
+    """
+    if torch.compiler.is_compiling():
+        if block._fused_is_q:
+            try:
+                q, s, b = block._fWq, block._fWs, block._fbb
+            except AttributeError:
+                raise RuntimeError(
+                    "fused W8A16 gates not warmed: call ensure_fused() on all "
+                    "PGLR blocks before compiling/capturing the static step")
+            return w8a16_linear(hn, q, s, b)
+        W, b = block._fused_gates()
+        return F.linear(hn, W, b)
+    block.ensure_fused()
+    if block._fused_is_q:
+        return w8a16_linear(hn, block._fWq, block._fWs, block._fbb)
+    return F.linear(hn, block._fW, block._fb)
+
+
 class ProcBlock(nn.Module):
     FORGET_BIAS = 2.0  # sigmoid(2) ~= 0.88: fresh memory half-life ~5 tokens,
     # not ~1 (sigmoid(0) = 0.5). Same lesson as LSTM forget-bias = 1.0.
+    _fused_is_q = False  # class default; ensure_fused sets the instance flag
 
     def __init__(self, d, mlp, k=4, pglr=True):
         super().__init__()
@@ -239,7 +269,8 @@ class ProcBlock(nn.Module):
         key uses data_ptr, which dynamo cannot trace). ensure_fused()
         refreshes it - every compile/capture warmup calls it, so traced
         code always sees fresh weights. PGLR blocks only. Numerics:
-        bit-exact (0.0 unit diff)."""
+        bit-exact (0.0 unit diff). fp weights only - quantized blocks go
+        through _fused_gates_apply (this raises loudly if called on one)."""
         if torch.compiler.is_compiling():
             try:
                 return self._fW, self._fb
@@ -247,11 +278,28 @@ class ProcBlock(nn.Module):
                 raise RuntimeError(
                     "fused gates not warmed: call ensure_fused() on all "
                     "PGLR blocks before compiling/capturing the static step")
-        return self.ensure_fused()
+        out = self.ensure_fused()
+        if self._fused_is_q:
+            raise RuntimeError("_fused_gates is fp-only; quantized blocks must "
+                               "use _fused_gates_apply")
+        return out
 
     def ensure_fused(self):
-        """(Re)build the fused gate pair if any source weight changed."""
+        """(Re)build the fused gate pair if any source weight changed.
+
+        W8A16 models (see apply_dtype "w8a16") take the quantized branch:
+        builds the fused (q, scales, bias) triple instead and sets
+        _fused_is_q; _fused_gates_apply routes those through the kernel."""
         f, i, z, o = self.Wf, self.Wi, self.Wz, self.Wo
+        from procai.w8a16_cuda import W8A16Linear
+        nq = sum(isinstance(l, W8A16Linear) for l in (f, i, z, o))
+        if nq:
+            if nq != 4:
+                raise RuntimeError(
+                    f"mixed fp/quantized gate linears ({nq}/4) - refusing to "
+                    f"fuse silently; quantize all four or none")
+            return self.ensure_fused_q()
+        self._fused_is_q = False
         key = (f.weight.data_ptr(), i.weight.data_ptr(),
                z.weight.data_ptr(), o.weight.data_ptr(),
                f.weight._version + i.weight._version + z.weight._version +
@@ -273,6 +321,40 @@ class ProcBlock(nn.Module):
         self._fW, self._fb = W, b
         return W, b
 
+    def ensure_fused_q(self):
+        """(Re)build the fused W8A16 gate triple if any source changed.
+
+        Returns (q [4d,d] int8, scales [4d,d//64] bf16, bias [4d] fp32),
+        cached on the same _fused_cache slot (keyed on int8 storage, so an
+        fp cache entry never collides). Under dynamo the triple is read
+        from _fWq/_fWs/_fbb (see _fused_gates_apply) - every compile/capture
+        warmup calls ensure_fused(), which lands here for quantized blocks.
+        """
+        f, i, z, o = self.Wf, self.Wi, self.Wz, self.Wo
+        key = ("q8", f.qweight.data_ptr(), i.qweight.data_ptr(),
+               z.qweight.data_ptr(), o.qweight.data_ptr(),
+               f.scales.data_ptr(), i.scales.data_ptr(),
+               z.scales.data_ptr(), o.scales.data_ptr(),
+               str(f.qweight.device))
+        hit = self._fused_cache
+        if hit is not None and hit[0] == key:
+            self._fWq, self._fWs, self._fbb = hit[1], hit[2], hit[3]
+            self._fused_is_q = True
+            return hit[1], hit[2], hit[3]
+        with torch.no_grad():
+            q = torch.cat([f.qweight, i.qweight, z.qweight, o.qweight], dim=0)
+            s = torch.cat([f.scales, i.scales, z.scales, o.scales], dim=0)
+            d = f.out_features
+            zb = torch.zeros(d, dtype=torch.float32, device=q.device)
+            b = torch.cat([(f.bias if f.bias is not None else zb),
+                           (i.bias if i.bias is not None else zb),
+                           (z.bias if z.bias is not None else zb),
+                           (o.bias if o.bias is not None else zb)])
+        self._fused_cache = (key, q, s, b)
+        self._fWq, self._fWs, self._fbb = q, s, b
+        self._fused_is_q = True
+        return q, s, b
+
     def forward_step_static(self, x, st):
         """One token [B,D] on fixed-address state. Compiled-region body.
 
@@ -289,8 +371,7 @@ class ProcBlock(nn.Module):
             c = c + self.conv.bias
         h = x + c * 0.5
         hn = self.n2(h)
-        Wfused, bfused = self._fused_gates()
-        pf, pi, pz, po = F.linear(hn, Wfused, bfused).split(hn.shape[-1], dim=-1)
+        pf, pi, pz, po = _fused_gates_apply(self, hn).split(hn.shape[-1], dim=-1)
         f, i = torch.sigmoid(pf), torch.sigmoid(pi)
         z = torch.tanh(pz)
         o = po
@@ -348,9 +429,8 @@ class ProcBlock(nn.Module):
                      groups=self.conv.groups)
         h = x + c.transpose(1, 2) * 0.5
         hn = self.n2(h)
-        Wfused, bfused = self._fused_gates()
         Dd = hn.shape[-1]
-        pf, pi, pz, po = F.linear(hn, Wfused, bfused).split(Dd, dim=-1)
+        pf, pi, pz, po = _fused_gates_apply(self, hn).split(Dd, dim=-1)
         f, i = torch.sigmoid(pf), torch.sigmoid(pi)
         z = torch.tanh(pz)
         o = po
@@ -386,8 +466,7 @@ class ProcBlock(nn.Module):
             c = c + self.conv.bias.to(x.dtype)
         h = x + c * 0.5
         hn = self.n2(h)
-        Wfused, bfused = self._fused_gates()
-        pf, pi, pz, po = F.linear(hn, Wfused, bfused).split(hn.shape[-1], dim=-1)
+        pf, pi, pz, po = _fused_gates_apply(self, hn).split(hn.shape[-1], dim=-1)
         if gate_bias is not None:
             pf = pf + gate_bias[0]
             pi = pi + gate_bias[1]
@@ -929,6 +1008,8 @@ class HybridBlock(ProcBlock):
 
 
 class ProcLM(nn.Module):
+    _U_is_q = False  # class default; inject_w8a16 sets the instance flag
+
     def __init__(self, vocab, d=512, layers=8, mlp=None, k=4, tie=False,
                  ckpt_blocks=False):
         super().__init__()
@@ -947,6 +1028,8 @@ class ProcLM(nn.Module):
             nn.init.normal_(self.U.weight, std=0.02)
 
     def unembed(self, x):
+        if self._U_is_q:  # tied E/U quantized in place (uquant: GO)
+            return w8a16_linear(x, self._Uq, self._Us, None)
         if self.U is None:
             return F.linear(x, self.E.weight)
         return self.U(x)
@@ -1456,7 +1539,7 @@ def apply_dtype(model, dtype="fp32"):
     | dtype | CPU B=1 | CPU B=128 sampled | GPU B=1 sampled | GPU B=128 sampled | VAL (frozen v3) | 53-task |
     |---|---|---|---|---|---|---|
     | fp32 | ~98 (compiled) | ~1,000 (eager) | ~340 (gsample) | ~10,000 (gsample) | 2.1113 (reference) | 18/53 (v3.1: 36/53) |
-    | bf16 | ~100 (eager) | - | ~430 (gsample) | ~24,000 (gsample) | 2.107 | 17/53 (v3.1: 36/53, no flip) |
+    | bf16 | ~100 (eager) | - | ~400 (gsample) | ~24,000 (gsample) | 2.107 | 17/53 (v3.1: 36/53, no flip) |
     | fp16 | 10 (CPU: no FMA) | - | ~380 (gsample, exact on probe) | - | - | GPU-only precision |
     | int8 | 113 | - | - | - | 2.2641 | dynamic: fast but unfaithful (15% greedy agree), opt-in only |
 
@@ -1474,9 +1557,15 @@ def apply_dtype(model, dtype="fp32"):
     if dtype in ("int8", "qint8"):
         import torch.ao.quantization as q
         return q.quantize_dynamic(model, {torch.nn.Linear}, dtype=torch.qint8)
+    if dtype == "w8a16":
+        from procai.w8a16_cuda import inject_w8a16
+        return inject_w8a16(model)[0]
+    if getattr(model, "_w8a16", False):
+        raise ValueError("model is W8A16-quantized: recasting would silently "
+                         "corrupt the int8/bf16 storage; reload the checkpoint")
     if dtype not in INFER_DTYPES:
         raise ValueError(f"unknown dtype {dtype!r}, pick one of "
-                         f"{sorted(INFER_DTYPES) + ['int8', 'auto']}")
+                         f"{sorted(INFER_DTYPES) + ['int8', 'w8a16', 'auto']}")
     return model.to(INFER_DTYPES[dtype])
 
 

@@ -128,9 +128,11 @@ def main():
                     help="force the compiled decode step (pays ~3 s warmup; "
                          "worth it for n >= 1000 or warmed servers)")
     ap.add_argument("--dtype", default="auto",
-                    choices=["auto", "fp32", "bf16", "int8"],
+                    choices=["auto", "fp32", "bf16", "int8", "w8a16"],
                     help="auto = bf16 on cuda (2x prefill), fp32 on cpu. "
-                         "int8 is 1.3x for +0.15 VAL; see apply_dtype()")
+                         "int8 is 1.3x for +0.15 VAL; w8a16 is the fused "
+                         "int8-weight decode kernel (CUDA-only, ~half the "
+                         "model bytes); see apply_dtype()")
     ap.add_argument("--k", type=int, default=1,
                     help="k parallel continuations of the prompt, decoded as one "
                          "batch (k>1 = throughput mode, 1 = a conversation)")
