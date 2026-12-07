@@ -2,6 +2,18 @@
 
 All numbers measured on an i7-11800H (8C/16T) and an RTX 3070 Laptop 8 GB.
 
+### Measurement protocol (binding for every benchmark in this repo)
+
+- GPU runs LOCKED at maximum clocks (`nvidia-smi -pm 1`, `-lgc 2100,2100`,
+  persistence on). Effective ceiling under load is ~1830 MHz (laptop power
+  cap, not heat). Never benchmark on boost-managed clocks: idle
+  downclocks to ~1400 MHz and needs ~10-30 s to ramp, which showed up as
+  +-20 % noise across single runs (2026-12-07).
+- OS in max-performance mode (CPU governor + NVIDIA profile).
+- Every number is a TIGHT CLUSTER of 3-5 warmed runs (1 throwaway run
+  first), never a single run. Publish conservative centers, never maxima.
+- Rerun the headline cells after any change to the measured path.
+
 ### Long context: no 8192 ceiling, parallel prefill (2026-09-28)
 
 Two things used to make anything past 8k tokens impossible, and both are fixed.
