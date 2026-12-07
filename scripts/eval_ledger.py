@@ -24,7 +24,8 @@ from procai.torch_model import model_from_ckpt
 
 
 @torch.no_grad()
-def ledger_answer(model, tok, prompt, dev, n=256, stop=True, use_compile=None):
+def ledger_answer(model, tok, prompt, dev, n=256, stop=True, use_compile=None,
+                      info=None):
     """Greedy decode, stateful (prefill once + forward_step per token).
 
     Same greedy tokens as the old re-feed loop (prefill/step match the full
@@ -35,13 +36,17 @@ def ledger_answer(model, tok, prompt, dev, n=256, stop=True, use_compile=None):
     score reads past the terminal (eval_abs fp: "CANNOT TELL" anywhere in the
     256) must pass stop=False. use_compile (None = auto, see
     sample._mode_order) decodes through graphs/compiled step where faster
-    (identical tokens); any failure falls back silent to the eager loop."""
+    (identical tokens); any failure falls back LOUDLY (stderr) to the eager
+    loop. info: optional dict filled with {"mode": ..., "fallback_from":
+    [...]}."""
     ids = tok.encode(prompt)
     logits, states = model.prefill(torch.tensor([ids], device=dev))
-    from procai.sample import _mode_order
-    for mi, mode in enumerate(_mode_order(model, 1, n, use_compile)):
+    from procai.sample import _mode_order, _loud_fallback
+    modes = _mode_order(model, 1, n, use_compile)
+    failed = []
+    for mi, mode in enumerate(modes):
         try:
-            if mode == "graph":
+            if mode in ("graph", "gsample"):  # greedy: gsample == graph loop
                 from procai.sample import graphed_step_for, staticize_into
                 replay, sst, sout, ibuf = graphed_step_for(model, 1)
                 staticize_into(model, sst, states)
@@ -61,10 +66,11 @@ def ledger_answer(model, tok, prompt, dev, n=256, stop=True, use_compile=None):
                     return _f(_b, _s, _o)
             else:
                 cell = [states]
+                fbuf = torch.empty(1, dtype=torch.long, device=dev)
 
-                def step(t, _c=cell):
-                    lg, ns = model.forward_step(
-                        torch.tensor([t], device=dev), _c[0])
+                def step(t, _c=cell, _b=fbuf):
+                    _b.fill_(t)
+                    lg, ns = model.forward_step(_b, _c[0])
                     _c[0] = ns
                     return lg
             new, cur = [], logits
@@ -77,10 +83,15 @@ def ledger_answer(model, tok, prompt, dev, n=256, stop=True, use_compile=None):
                     if i >= 0 and tail.find("\n", i + 1) >= 0:
                         break
                 cur = step(t)
+            if info is not None:
+                info["mode"] = mode
+                info["fallback_from"] = failed
             return tok.decode(new)
-        except Exception:
-            if mi == len(_mode_order(model, 1, n, use_compile)) - 1:
+        except Exception as e:
+            failed.append(mode)
+            if mi == len(modes) - 1:
                 raise
+            _loud_fallback("ledger_answer", mode, modes[mi + 1], e)
             continue
 
 

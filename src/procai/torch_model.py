@@ -1299,11 +1299,11 @@ def apply_dtype(model, dtype="fp32"):
     v3.1 release (max-performance mode, i7-11800H + 3070 Laptop); scores are
     v3-base with the v3.1 numbers beside them:
 
-    | dtype | CPU B=1 | CPU B=128 sampled | GPU B=1 | GPU B=128 sampled | VAL (frozen v3) | 53-task |
+    | dtype | CPU B=1 | CPU B=128 sampled | GPU B=1 sampled | GPU B=128 sampled | VAL (frozen v3) | 53-task |
     |---|---|---|---|---|---|---|
-    | fp32 | ~98 (compiled) | ~1,000 (eager) | ~350 (compiled) | ~11,000 (eager) | 2.1113 (reference) | 18/53 (v3.1: 36/53) |
-    | bf16 | ~100 (eager) | - | ~430 (compiled) | ~19,000 (compiled) | 2.107 | 17/53 (v3.1: 36/53, no flip) |
-    | fp16 | 10 (CPU: no FMA) | - | ~430 (compiled; ~586 graphed, exact on probe) | - | - | GPU-only precision |
+    | fp32 | ~98 (compiled) | ~1,000 (eager) | ~290 (gsample) | ~10,000 (gsample) | 2.1113 (reference) | 18/53 (v3.1: 36/53) |
+    | bf16 | ~100 (eager) | - | ~380 (gsample) | ~24,000 (gsample) | 2.107 | 17/53 (v3.1: 36/53, no flip) |
+    | fp16 | 10 (CPU: no FMA) | - | ~380 (gsample, exact on probe) | - | - | GPU-only precision |
     | int8 | 113 | - | - | - | 2.2641 | dynamic: fast but unfaithful (15% greedy agree), opt-in only |
 
     dtype="auto" = bf16 on CUDA (it halves a long prefill, 22k -> 45k tok/s,

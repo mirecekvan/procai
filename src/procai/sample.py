@@ -7,11 +7,15 @@ import torch
 # held strongly so id() cannot be recycled under us. Any compile failure
 # raises to the caller, whose contract is to fall back to the eager loop.
 _COMPILED_STEPS = {}
-_FALLBACK_WARNED = False
 # Captured CUDA graphs: key _cache_key(model, B) -> (model, replay, states,
 # out, ids_buf). Capture costs ~0.1 s (a few warmup replays, no inductor),
 # so unlike torch.compile it pays from the first tokens. CUDA-only.
 _GRAPHS = {}
+# Captured step+sampler graphs: key (model, B, top_k, top_p>0, rep!=1, ctx,
+# greedy) -> (model, replay, states, sout, ids_buf, noise_buf, seen_buf,
+# slen). Sampling INSIDE the graph (Gumbel-max on explicit noise refilled
+# eagerly per step: no RNG state inside the capture, exact categorical).
+_GRAPHED_SAMPLERS = {}
 
 
 def graphed_step_for(model, B):
@@ -45,6 +49,122 @@ def graphed_step_for(model, B):
 
     _GRAPHS[key] = (model, replay, states, out, ids_buf)
     return replay, states, out, ids_buf
+
+
+def graphed_sampler_for(model, B, top_k=40, top_p=0.0, rep_penalty=1.0, ctx=512,
+                        temp=0.8, greedy=False):
+    """Captured decode-step + sampler graph. CUDA-only, fixed shapes.
+
+    Returns (run, states, ids_buf, noise_buf, seen_buf, slen, tok_buf) where
+    run(ids_B) replays one step and returns tok_buf (the next token ids on
+    GPU). Callers MUST, per step: refill noise_buf.uniform_() (sampled mode),
+    then run(), then read tok_buf (one .item per stream).
+    seen_buf/slen carry the rep-penalty window as a RING (order-free set:
+    eviction order is irrelevant to the penalty); init from the prompt via
+    sampler_seen_init. Gumbel-max = exact categorical, no RNG in the graph.
+    temp is baked into the capture (keyed); temp<=0 forces greedy.
+    top_p: nucleus within top_k (or full-V), first-over-cut kept, same as
+    sample_next. Raises on failure -> caller falls back.
+    """
+    if not next(model.parameters()).is_cuda:
+        raise RuntimeError("CUDA graphs need CUDA")
+    if temp <= 0:
+        greedy = True
+    dev = next(model.parameters()).device
+    dt = next(model.parameters()).dtype
+    V = model.E.weight.shape[0]
+    k = top_k if top_k and top_k < V else 0
+    use_rep = rep_penalty != 1.0 and ctx > 0 and not greedy
+    use_topk = k > 0
+    use_topp = bool(top_p) and 0.0 < top_p < 1.0 and not greedy
+    K = k if use_topk else V  # noise/support width (full-V when no top_k)
+    key = (id(model), B, k, bool(top_p), rep_penalty != 1.0, ctx, float(temp),
+           greedy)
+    hit = _GRAPHED_SAMPLERS.get(key)
+    if hit is not None:
+        return hit[1:]
+    states = model.init_static_states(B, device=dev, dtype=dt)
+    ids_buf = torch.zeros(B, dtype=torch.long, device=dev)
+    noise_buf = torch.empty(B, K, device=dev).uniform_()
+    seen_buf = torch.zeros(B, max(ctx, 1), dtype=torch.long, device=dev)
+    slen = torch.zeros(B, dtype=torch.long, device=dev)
+    tok_buf = torch.zeros(B, dtype=torch.long, device=dev)
+
+    def gumbel(buf):
+        return -torch.log(-torch.log(buf.clamp(1e-6, 1 - 1e-6)))
+
+    def body():
+        x = model.E(ids_buf)
+        for b, st in zip(model.blocks, states):
+            x = b.forward_step_static(x, st)
+        l = model.unembed(model.nout(x)).float()
+        if greedy:
+            tok = l.argmax(-1)
+        else:
+            l = l / max(temp, 1e-6)
+            if use_rep:  # ring-set penalty (masked scatter, no branch)
+                C = seen_buf.shape[1]
+                ar = torch.arange(C, device=dev)
+                valid = ar.unsqueeze(0) < slen.clamp(max=C).unsqueeze(1)
+                sb = torch.where(valid, seen_buf.clamp(0, V - 1),
+                                 torch.zeros((), dtype=torch.long, device=dev))
+                vals = l.gather(1, sb)
+                adj = torch.where(vals > 0, vals / rep_penalty, vals * rep_penalty)
+                l = l.scatter(1, sb, torch.where(valid, adj, vals))
+            if use_topk:
+                v, ix = torch.topk(l, k, dim=-1)
+            else:
+                v = l
+                ix = torch.arange(V, device=dev).unsqueeze(0).expand(B, V)
+            if use_topp:
+                order = torch.argsort(v, descending=True, dim=-1)
+                sv = v.gather(1, order)
+                cp = torch.softmax(sv, -1).cumsum(-1)
+                over = cp > top_p
+                sh = torch.zeros_like(over)
+                sh[:, 1:] = over[:, :-1]
+                keepm = ~(over & sh)
+                sc = torch.where(keepm, sv + gumbel(noise_buf).gather(1, order),
+                                 torch.full((), float("-inf"), device=dev))
+                win = sc.argmax(-1, keepdim=True)
+                tok = ix.gather(1, order).gather(1, win).squeeze(1)
+            else:
+                tok = ix.gather(
+                    1, (v + gumbel(noise_buf)).argmax(-1, keepdim=True)).squeeze(1)
+            if use_rep:  # ring append (order-free, no branch, no shift)
+                pos = (slen % seen_buf.shape[1]).unsqueeze(1)
+                seen_buf.scatter_(1, pos, tok.unsqueeze(1))
+                slen.add_(1)
+        tok_buf.copy_(tok)
+        return tok_buf
+
+    for _ in range(5):  # warmup outside capture
+        body()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        body()
+
+    def run(new_ids):
+        ids_buf.copy_(new_ids)
+        g.replay()
+        return tok_buf
+
+    _GRAPHED_SAMPLERS[key] = (model, run, states, ids_buf, noise_buf,
+                              seen_buf, slen, tok_buf)
+    return run, states, ids_buf, noise_buf, seen_buf, slen, tok_buf
+
+
+def sampler_seen_init(seen_buf, slen, prompt_idss):
+    """Init sampler rings from prompts (list of id-lists, one per row)."""
+    if prompt_idss and isinstance(prompt_idss[0], int):
+        prompt_idss = [prompt_idss]
+    C = seen_buf.shape[1]
+    for r, ids in enumerate(prompt_idss):
+        tail = ids[-C:]
+        if tail:
+            seen_buf[r, :len(tail)].copy_(
+                torch.tensor(tail, device=seen_buf.device))
+        slen[r] = len(ids)
 
 
 def compiled_step_for(model, B):
@@ -210,7 +330,7 @@ def _bucket_by_length(items):
 @torch.no_grad()
 def generate_batched(model, tok, prompts, k=1, n=150, temp=0.8, top_k=40, top_p=0.0,
                      rep_penalty=1.0, ctx=512, prefill_chunk=1024, greedy=False,
-                     use_compile=None):
+                     use_compile=None, info=None):
     """Decode k (or many) streams in ONE forward_step per token. Exact, no approximation.
 
     The streaming state is [B, ...] at every layer, so B streams cost ONE read
@@ -225,10 +345,11 @@ def generate_batched(model, tok, prompts, k=1, n=150, temp=0.8, top_k=40, top_p=
     prompts: a str (replicated k times) or a list. A list of different lengths
     is bucketed internally; the outputs come back in the input order.
 
-    use_compile (default: auto per bucket - compile strictly where
-    measured faster, see _mode_order): each bucket decodes through the
-    compiled static step (cached per bucket width) where it wins; any
-    failure falls back to the eager loop with identical tokens.
+    use_compile (default: auto per bucket, see _mode_order): each bucket
+    decodes through the fastest working mode; failures fall back LOUDLY
+    (stderr on every fallback) to modes with identical tokens. info:
+    optional dict, filled with {"modes": {width: mode}, "fallback_from":
+    [...]} for callers to report.
     """
     from procai.torch_model import model_device
     dev = model_device(model)
@@ -250,8 +371,44 @@ def generate_batched(model, tok, prompts, k=1, n=150, temp=0.8, top_k=40, top_p=
                 logits, states = model.forward_step(t[:, j], states)
         seen0 = t[:, -ctx:].clone() if ctx > 0 else t[:, 0:0].clone()
         modes = _mode_order(model, len(bucket), n * len(bucket), use_compile)
+        failed = []
         for mi, mode in enumerate(modes):
             try:
+                if mode == "gsample":
+                    B = len(bucket)
+                    effgreedy = greedy or temp <= 0
+                    run, sst, ibuf, nbuf, seenb, slen, tbuf = graphed_sampler_for(
+                        model, B, top_k, top_p, rep_penalty, ctx, temp,
+                        greedy=effgreedy)
+                    staticize_into(model, sst, states)
+                    brow = [[] for _ in bucket]
+                    if n == 0:
+                        if info is not None:
+                            info.setdefault("modes", {})[len(bucket)] = mode
+                            info.setdefault("fallback_from", []).extend(failed)
+                        break
+                    t1 = (logits.argmax(-1) if effgreedy
+                          else sample_next_batch(logits, temp, top_k, top_p,
+                                                 rep_penalty, seen0))
+                    t1l = t1.tolist()
+                    for r in range(B):
+                        brow[r].append(t1l[r])
+                    sampler_seen_init(seenb, slen,
+                                      [idss[i] + brow[r] for r, i in enumerate(bucket)])
+                    prev = t1
+                    for _ in range(n - 1):
+                        if not effgreedy:
+                            nbuf.uniform_()
+                        prev = run(prev)
+                        toks = prev.tolist()
+                        for r in range(B):
+                            brow[r].append(toks[r])
+                    for r, i in enumerate(bucket):
+                        outs[i].extend(brow[r])
+                    if info is not None:
+                        info.setdefault("modes", {})[len(bucket)] = mode
+                        info.setdefault("fallback_from", []).extend(failed)
+                    break
                 if mode == "graph":
                     replay, sst, sout, ibuf = graphed_step_for(model, len(bucket))
                     staticize_into(model, sst, states)
@@ -289,12 +446,16 @@ def generate_batched(model, tok, prompts, k=1, n=150, temp=0.8, top_k=40, top_p=
                         seen = torch.cat([seen, nxt[:, None]], dim=1)[:, -ctx:]
                 for r, i in enumerate(bucket):
                     outs[i].extend(brow[r])
+                if info is not None:
+                    info.setdefault("modes", {})[len(bucket)] = mode
+                    info.setdefault("fallback_from", []).extend(failed)
                 break
-            except Exception:
-                if mi == 0:
-                    _note_fallback("generate_batched")
+            except Exception as e:
+                failed.append(mode)
                 if mi == len(modes) - 1:
                     raise
+                _loud_fallback(f"generate_batched[B={len(bucket)}]", mode,
+                               modes[mi + 1], e)
                 continue
     return [tok.decode(o) for o in outs]
 
@@ -440,13 +601,11 @@ def _mode_order(model, B, tokens, use_compile):
     """Decode modes to try in order; first success wins, eager is exact.
 
     None = auto (measured 2026-12-07, re-measure before changing):
-      CUDA: graphs first (~0.1 s capture, best everywhere: B=1 fp32 391,
-        bf16 588; B=128 fp32 12.5k, bf16 33.3k), inductor when amortized
-        (cache warm or tokens >= 1000), eager last.
-      CPU fp32 B=1: inductor when amortized (79 -> 98), else eager.
+      CUDA: gsample first (step+sampler in one graph, ~0.1 s capture),
+        then graph, inductor when amortized (cache warm or tokens >= 1000),
+        eager last. CPU fp32 B=1: inductor when amortized, else eager.
       CPU everywhere else: eager (inductor is 2.5-12x slower there).
-    True = force the best non-eager mode (graph on CUDA, inductor on CPU
-    where proven - never a proven-slower mode). False = eager only.
+    True = force the best non-eager mode. False = eager only.
     """
     if use_compile is False:
         return ["eager"]
@@ -454,7 +613,7 @@ def _mode_order(model, B, tokens, use_compile):
     dt = next(model.parameters()).dtype
     forced = use_compile is True
     if dev.type == "cuda":
-        modes = ["graph"]
+        modes = ["gsample", "graph"]
         if forced or _cache_warm(model, B) or tokens >= 1000:
             modes.append("compiled")
         return modes + ["eager"]
@@ -474,19 +633,17 @@ def _sample_loop(out, n, ctx, logits, step, temp, top_k, top_p, rep_penalty):
     return out
 
 
-def _note_fallback(where):
-    global _FALLBACK_WARNED
-    if not _FALLBACK_WARNED:
-        _FALLBACK_WARNED = True
-        import sys
-        print(f"note: {where}: compiled decode unavailable, eager loop "
-              f"(identical math, slower)", file=sys.stderr)
+def _loud_fallback(where, failed, running, err):
+    import sys
+    print(f"FALLBACK {where}: {failed} failed ({type(err).__name__}: "
+          f"{str(err)[:120]}), running {running} instead (identical tokens, "
+          f"slower)", file=sys.stderr)
 
 
 @torch.no_grad()
 def generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
                       rep_penalty=1.0, ctx=512, prefill_chunk=1024,
-                      use_compile=None):
+                      use_compile=None, info=None):
     """Same math as generate(), but O(1) per token: hidden states are carried,
     nothing is re-fed. Requires model.forward_step (ProcLM/ProcLMv2).
     Bit-exact vs generate() up to float assoc (verified ~1e-7 on blocks).
@@ -497,10 +654,11 @@ def generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
     pass prefill_chunk=0 to stream the prompt one token at a time. Decoding
     after the prompt is always one token per step.
 
-    use_compile (default: auto - compile strictly where measured faster,
-    see _mode_order): decode through the compiled static step where it
-    wins; any failure falls back to the eager loop, which computes the same
-    tokens (proven 50/50 greedy agreement)."""
+    use_compile (default: auto, see _mode_order): decode through the
+    fastest working mode (graphs/compiled/eager); failures fall back LOUDLY
+    (stderr on every fallback) to modes computing the same tokens (proven
+    50/50 greedy agreement). info: optional dict, filled with
+    {"mode": <used>, "fallback_from": [...]} for callers to report."""
     from procai.torch_model import model_device
     dev = model_device(model)
     ids = tok.encode(prompt)
@@ -520,8 +678,34 @@ def generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
     else:
         return tok.decode(out)
     modes = _mode_order(model, 1, n, use_compile)
+    failed = []
     for mi, mode in enumerate(modes):
         try:
+            if mode == "gsample":
+                run, sst, ibuf, nbuf, seenb, slen, tbuf = graphed_sampler_for(
+                    model, 1, top_k, top_p, rep_penalty, ctx, temp,
+                    greedy=(temp <= 0))
+                staticize_into(model, sst, states)
+                res = list(out)
+                if n == 0:
+                    if info is not None:
+                        info["mode"] = mode
+                        info["fallback_from"] = failed
+                    return tok.decode(res)
+                res.append(sample_next(logits[0], temp, top_k, top_p,
+                                       rep_penalty,
+                                       res[-ctx:] if ctx > 0 else []))
+                sampler_seen_init(seenb, slen, [res])
+                prev = torch.tensor([res[-1]], dtype=torch.long, device=dev)
+                for _ in range(n - 1):
+                    if temp > 0:
+                        nbuf.uniform_()
+                    prev = run(prev)
+                    res.append(int(prev[0].item()))
+                if info is not None:
+                    info["mode"] = mode
+                    info["fallback_from"] = failed
+                return tok.decode(res)
             if mode == "graph":
                 replay, sst, sout, ibuf = graphed_step_for(model, 1)
                 staticize_into(model, sst, states)
@@ -540,18 +724,22 @@ def generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
                     return _f(_b, _s, _o)
             else:
                 cell = [states]
+                fbuf = torch.empty(1, dtype=torch.long, device=dev)
 
-                def step(t, _c=cell, _m=model, _dev=dev):
-                    lg, ns = _m.forward_step(
-                        torch.tensor([t], dtype=torch.long, device=_dev), _c[0])
+                def step(t, _c=cell, _m=model, _b=fbuf):
+                    _b.fill_(t)
+                    lg, ns = _m.forward_step(_b, _c[0])
                     _c[0] = ns
                     return lg
             res = _sample_loop(list(out), n, ctx, logits, step,
                                temp, top_k, top_p, rep_penalty)
+            if info is not None:
+                info["mode"] = mode
+                info["fallback_from"] = failed
             return tok.decode(res)
-        except Exception:
-            if mi == 0:
-                _note_fallback("generate_stateful")
+        except Exception as e:
+            failed.append(mode)
             if mi == len(modes) - 1:
                 raise
+            _loud_fallback("generate_stateful", mode, modes[mi + 1], e)
             continue

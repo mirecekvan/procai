@@ -70,19 +70,27 @@ def generate_torch(model, tok, prompt, n=300, temp=0.8, top_k=40, top_p=0.0,
         return [_gen(model, tok, prompt, n=n, temp=temp, top_k=top_k, top_p=top_p,
                      rep_penalty=rep_penalty, ctx=ctx)]
     if k > 1:
+        info = {}
         out = generate_batched(model, tok, prompt, k=k, n=n, temp=temp, top_k=top_k,
                                top_p=top_p, rep_penalty=rep_penalty, ctx=ctx,
-                               prefill_chunk=prefill_chunk, use_compile=use_compile)
+                               prefill_chunk=prefill_chunk, use_compile=use_compile,
+                               info=info)
+        modes = ",".join(f"B{w}:{m}" for w, m in sorted(info.get("modes", {}).items()))
     else:
+        info = {}
         out = [generate_stateful(model, tok, prompt, n=n, temp=temp, top_k=top_k,
                                  top_p=top_p, rep_penalty=rep_penalty, ctx=ctx,
-                                 prefill_chunk=prefill_chunk, use_compile=use_compile)]
+                                 prefill_chunk=prefill_chunk, use_compile=use_compile,
+                                 info=info)]
+        modes = info.get("mode", "?")
+        if info.get("fallback_from"):
+            modes += f"(fb:{','.join(info['fallback_from'])})"
     dt = time.time() - t0
     if report:
         from procai.torch_model import model_device
         dev = str(model_device(model)).replace("cuda", "GPU ").replace("cpu", "CPU")
         print(f"[{dev} | {str(next(model.parameters()).dtype).split('.')[-1]} | "
-              f"{len(out)} stream(s)] {len(tok.encode(prompt))} tok prompt + {n} tok each "
+              f"{len(out)} stream(s) | {modes}] {len(tok.encode(prompt))} tok prompt + {n} tok each "
               f"in {dt:.2f}s = {n * len(out) / dt:.0f} tok/s aggregate", file=sys.stderr)
     return out
 
