@@ -260,7 +260,7 @@ def main():
                 if use_b:
                     bb = torch.tensor([r[1] + [0] * (mx - len(r[1])) for r in rows], device=dev)
                 else:  # control: same code path, b forced 0 (bit-exact base + lenhead)
-                    bb = torch.zeros_like(b[:, :-1])
+                    bb = torch.zeros_like(b)
                 logits, llen = model.forward_b1(b[:, :-1], bb[:, :-1])
                 loss = F.cross_entropy(logits.reshape(-1, VOCAB), tgt.reshape(-1),
                                        ignore_index=-100)
