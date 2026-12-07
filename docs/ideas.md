@@ -493,12 +493,20 @@ PROBE4 RESULT: thrash CONFIRMED. U-lr x0.1 rescues PVG to control level
 (partC_in 0.95 vs 0.98, partD 0.83 vs 0.99; was 0.05-0.44). Zero-init U at full
 lr thrashed gate optimization; the mechanism was never broken. Full 8-seed
 re-run with pvg_lrmult 0.1 queued; OOD verdict finally testable.
+FULL 8-SEED + TF PROBE: exact 0.00 both arms (INVALID stands), partials match
+(PVG≈ctl in-range), teacher-forced OOD digits PVG 0.605 vs ctl 0.633 (1/4
+seeds positive) = NO mechanism effect where it must win. VERDICT: KILL S1
+AT THE RECURRENCE SITE (the scan already internalizes in-range columns; the
+explicit signal adds optimization cost for zero transfer). Length bet PIVOTS
+to A1-coupling (attention site: zero-init safe, external evidence, same s).
+Side finding: TF-OOD ~0.6 both arms = single-digit ops DO transfer given gold
+prefix; the failure is autonomous assembly/emission, not digit computation.
 FULL 8-SEED RESULT: INVALID again (exact 0.00 both arms), BUT partials now
 match (PVG partC_in 0.77-0.99 vs ctl 0.88-1.00) and OOD partials are 0.00 both:
 in-range computation learned, NOTHING transfers (columns or answers). Open
 question narrowed to: can either arm COMPUTE OOD columns given gold prefix
-(emission vs computation)? Teacher-forced OOD digit metric added; 4-seed
-probe running. PVG-vs-control on TF-OOD decides S1 at this site.
+(emission vs computation)? TF probe answered it (0.605 vs 0.633, no effect).
+A1-tiny RUNNING on GPU (same task/s, attention-site bias, 8 seeds x 12k).
 
 ## 23. State-forked best-of-N (NULL on v3 arm 2026-12-06, parked for v4 arm)
 
