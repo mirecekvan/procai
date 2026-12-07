@@ -448,6 +448,14 @@ learnable at lam=1.0 (0.85) and at max_len 2 (1.00). GPU runs BOTH configs:
 (b) max_len 3 / lam 1.0 / 6k steps (real regime: trunk headroom + learnable
 heads). Verdicts read per config; the default 2-4/lam-0.1 mix is skipped as
 known-doomed (kill (i) would fire for optimization, pre-documented).
+S2 RESULT 2026-12-07: KILL both configs. (a) maxlen2: m9 0.66 <0.85, filt
++0.022 <+0.05, fr 19% >15% (heads learn add-residues but not mul; per-op:
+mul greedy 0.15 -> filt 0.19, oracle 0.48 - a weak-but-real +4pp pulse where
+headroom exists). (b) maxlen3/lam1.0: trunk DESTROYED (greedy add 0.90 ->
+0.34), fr 96.5% - the joint-training catch-22 confirmed (weak aux learns
+nothing, strong aux kills the trunk). Follow-up (post-launch, cheap):
+frozen-trunk linear probes at 93M - if residues are readable in a CONVERGED
+trunk, S2 lives at scale with zero joint training.
 
 **S3-tiny RESULT 2026-12-07: KILL, decisive.** Beyond gain -0.175 (mem worse
 than control on 8/8 seeds), in-window drop >3pp (3 seeds collapsed), gate
