@@ -1295,15 +1295,16 @@ INFER_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.flo
 
 
 def apply_dtype(model, dtype="fp32"):
-    """Cast a model for inference. Decode speeds re-measured on the v3.1 release
-    (same arch as v3); scores are v3-base with the v3.1 numbers beside them:
+    """Cast a model for inference. Decode speeds re-measured 2026-12-07 on the
+    v3.1 release (max-performance mode, i7-11800H + 3070 Laptop); scores are
+    v3-base with the v3.1 numbers beside them:
 
-    | dtype | CPU B=1 | CPU B=128 | GPU B=1 | GPU B=128 | VAL (frozen v3) | 53-task |
+    | dtype | CPU B=1 | CPU B=128 sampled | GPU B=1 | GPU B=128 sampled | VAL (frozen v3) | 53-task |
     |---|---|---|---|---|---|---|
-    | fp32 | 60 tok/s | 1,500 | ~180 | ~12,000 | 2.1113 (reference) | 18/53 (v3.1: 36/53) |
-    | bf16 | **83** | 743 | ~180 | ~22,000 | 2.107 | 17/53 (v3.1: 36/53, no flip) |
+    | fp32 | 60-79 tok/s | ~1,000 | ~170 (~380 graphed) | ~4,000 | 2.1113 (reference) | 18/53 (v3.1: 36/53) |
+    | bf16 | **87** (step) | - | - | - | 2.107 | 17/53 (v3.1: 36/53, no flip) |
     | fp16 | 10 | - | - | - | - | no native fp16 FMA on the CPU, 6x slower |
-    | int8 | 77 | - | - | - | 2.2641 | - | +0.15 VAL, i.e. a real bill |
+    | int8 | 113 | - | - | - | 2.2641 | dynamic: fast but unfaithful (15% greedy agree), opt-in only |
 
     dtype="auto" = bf16 on CUDA (it halves a long prefill, 22k -> 45k tok/s,
     and is a wash for decode, which is kernel-launch bound at ~5.5 ms/step),
