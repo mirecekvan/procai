@@ -64,18 +64,17 @@ def main():
     _, st0 = model.prefill(ids)
 
     def stack(states_list):
-        out = []
-        for j in range(len(states_list[0])):
-            d0 = states_list[0][j]
-            if d0 is None:
-                out.append(None)
-                continue
-            d = {}
-            for k, v in d0.items():
-                vs = [s[j][k] for s in states_list]
-                d[k] = torch.cat(vs, dim=0) if torch.is_tensor(vs[0]) else vs[0]
-            out.append(d)
-        return out
+        """Batch B forked states into one (recursive: kv caches nest dicts)."""
+        v0 = states_list[0]
+        if v0 is None:
+            return None
+        if torch.is_tensor(v0):
+            return torch.cat(states_list, dim=0)
+        if isinstance(v0, dict):
+            return {k: stack([s[k] for s in states_list]) for k in v0}
+        if isinstance(v0, (list, tuple)):
+            return type(v0)(stack([s[i] for s in states_list]) for i in range(len(v0)))
+        return v0
 
     import copy
     forks = []
