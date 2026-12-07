@@ -576,3 +576,18 @@ explicit calibration - post-launch work, not a Tuesday fix.
 FIRST/arith wobble (-2/-1) is SFT churn on small categories, not a
 verdict on its own - but the bars are bars.
 Judge VOICE gate (K6) skipped as moot (ship/no-ship already decided).
+
+## v4 pivot (2026-12-07 evening, external proposal accepted for review)
+
+An external design consultation delivered a complete v4 proposal
+(GatedDelta 8x80x80 + 4-stream mHC + curriculum from step 0 + conf_head,
+~102M): transcribed 1:1 in `docs/V4_PROPOSAL.md`, with a 16-item review
+(15 findings + queue triage) in `docs/V4_REVIEW.md` (blocks
+implementation: chunk-vs-step agreement, stability >> 5 steps, tiny core
+validation, 2 code findings). Queue impact: R1 STOPPED as moot (the
+proposal buries loops; 1 seed partial, nothing lost), S3c-32 RUNS ON as
+the delta anchor (result calibrates pillar 1), S3c-16 CANCELLED (came
+from an fp32/fp16 misunderstanding; v4 uses v=80, a qualitative answer
+from v=32 suffices). B1 stays stopped. v4 implementation is post-launch
+(measurements: step time at T=1024/2048 + a tiny GatedDelta-vs-PGLR
+needle duel decide about pretraining, not enthusiasm).
