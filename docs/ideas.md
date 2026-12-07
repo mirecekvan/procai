@@ -441,6 +441,13 @@ GPU class; no-hero-seeds rule from their measured variance); (3) Modular
 Audit - residue heads + host-executed rejection (fast-follow only after v4
 data shows what honesty remains unlearned). Survey spot-verified (Olmicro,
 KH-1 real). First GPU goes to S1-tiny after the launch dust settles.
+S2 harness BUILT (reviewed, 1 reporting bug fixed pre-run).
+Measured pre-run: heads unlearnable at lam=0.1 for >=3-digit (chance),
+learnable at lam=1.0 (0.85) and at max_len 2 (1.00). GPU runs BOTH configs:
+(a) max_len 2 / lam 0.1 (heads perfect; tests selection given working heads),
+(b) max_len 3 / lam 1.0 / 6k steps (real regime: trunk headroom + learnable
+heads). Verdicts read per config; the default 2-4/lam-0.1 mix is skipped as
+known-doomed (kill (i) would fire for optimization, pre-documented).
 
 **S1-tiny RESULT 2026-12-07: INVALID** (in-range col 0.00 both arms after 4000
 steps from scratch - task not learned, verdict void per protocol, not a KILL).
