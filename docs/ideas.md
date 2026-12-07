@@ -340,6 +340,17 @@ train-slice easy synth (same prefixes it memorized), not work-mode; GSM8K
 ledger is floor (0-4/60) for ALL arms, so lifting it is the pre-registered
 v4 bet. Full run = pilot winner + replay.
 
+**A/B RESULT 2026-12-07 (120 paired prompts, seed 11, 1024 tok): v3c 222 rows
+(112 prompts, 44 GSM8K rows) vs v4b 142 rows (87 prompts, 24 GSM8K rows).
+GSM8K kept-prompts: v3 23/30, v4 14/30, paired 14, v4-only 0.** v4 loses kept
+rate 0:2 (overall 142<222, GSM8K 14<23; win bar was >=2x v3). Causes: harder
+families (math3/entail/abs vs easy synth), longer traces (395 vs 211 chars =
+more truncation), stricter shape. Quality side holds (virtue 9.5, strict 85%,
+abstention works). DECISION: A/B judge SKIPPED (kept-rate already lost 0:2;
+judge can't resurrect it, SFT pilot supersedes; judge budget goes to FULL v4
+data + student gens for K6). v4 arm runs on full data regardless: quality +
+abstention vs v3 quantity, decided downstream by K-rules, not upstream counts.
+
 ## 19. Asymmetric loops: T-Ladder / Cross-Pass Forcing at tiny scale (RUNNING 2026-12-06)
 
 Follows the #17 null: pass 2 must get what pass 1 cannot compute. Two
@@ -507,6 +518,13 @@ in-range computation learned, NOTHING transfers (columns or answers). Open
 question narrowed to: can either arm COMPUTE OOD columns given gold prefix
 (emission vs computation)? TF probe answered it (0.605 vs 0.633, no effect).
 A1-tiny RUNNING on GPU (same task/s, attention-site bias, 8 seeds x 12k).
+A1 RESULT: KILL (TF-OOD 0.620 vs 0.607, +0.013 noise; exact INVALID floor;
+in-partC 0.885 vs 0.991, slight in-range cost). Significance conditioning
+fails at BOTH sites (recurrence: TF 0.605 vs 0.633; attention: 0.620 vs
+0.607): d=128 internalizes in-range columns without help, and explicit s
+adds optimization cost for zero transfer. External 6x evidence does NOT
+replicate in our stack/task. Length-via-position parked (A2 untested but
+deprioritized: A1 was its safe subset and shows nothing).
 
 ## 23. State-forked best-of-N (NULL on v3 arm 2026-12-06, parked for v4 arm)
 
