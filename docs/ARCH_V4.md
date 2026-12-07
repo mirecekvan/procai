@@ -156,8 +156,8 @@ aux write-supervision is unproven as the fix.
   (2026-12-07, no harness checkpointing); GPU goes to the v3.2 chain
   instead (launch tomorrow). Rerun post-launch with --save_every-style
   seed logging if the tiny-harness protocol grows it.
-- B1-tiny STOPPED FOR FUTILITY at 3/8 seeds (2026-12-07, stopped early, NOT a
-  verdict): in-col pooled mean 0.158 (needs >= 0.50; remaining seeds would
+- B1-tiny STOPPED FOR FUTILITY at 3/8 seeds (2026-12-07, stopped early,
+  NOT a verdict): in-col pooled mean 0.158 (needs >= 0.50; remaining seeds would
   need to average 0.705 vs 0.158 observed), exact-OOD 0.000 on all 6 arms
   (kill bar needs +0.15 gain), TF at parity-or-worse (0.59-0.63 vs
   0.61-0.65). Completing the run could only return INVALID (floor) or

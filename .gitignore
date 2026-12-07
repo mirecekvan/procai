@@ -19,9 +19,15 @@ data/*.jsonl
 data/attic/*
 !data/attic/.gitkeep
 checkpoints/*.pt
+checkpoints/*.pt.s*
 !checkpoints/.gitkeep
 logs/*.log
+logs/*.json
+logs/*.txt
 !logs/.gitkeep
+
+# Local handoff scratch (never commit)
+procai_handoff.txt
 
 # Local scratch
 .freebuff/
