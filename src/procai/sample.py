@@ -171,7 +171,7 @@ def _bucket_by_length(items):
 @torch.no_grad()
 def generate_batched(model, tok, prompts, k=1, n=150, temp=0.8, top_k=40, top_p=0.0,
                      rep_penalty=1.0, ctx=512, prefill_chunk=1024, greedy=False,
-                     use_compile=True):
+                     use_compile=None):
     """Decode k (or many) streams in ONE forward_step per token. Exact, no approximation.
 
     The streaming state is [B, ...] at every layer, so B streams cost ONE read
@@ -186,9 +186,10 @@ def generate_batched(model, tok, prompts, k=1, n=150, temp=0.8, top_k=40, top_p=
     prompts: a str (replicated k times) or a list. A list of different lengths
     is bucketed internally; the outputs come back in the input order.
 
-    use_compile (default on): each bucket decodes through the compiled static
-    step (cached per bucket width); any failure falls back to the eager loop
-    with identical tokens.
+    use_compile (default: auto per bucket - compile strictly where
+    measured faster, see _compile_auto): each bucket decodes through the
+    compiled static step (cached per bucket width) where it wins; any
+    failure falls back to the eager loop with identical tokens.
     """
     from procai.torch_model import model_device
     dev = model_device(model)
@@ -209,7 +210,9 @@ def generate_batched(model, tok, prompts, k=1, n=150, temp=0.8, top_k=40, top_p=
             for j in range(t.shape[1]):
                 logits, states = model.forward_step(t[:, j], states)
         seen = t[:, -ctx:].clone() if ctx > 0 else t[:, 0:0].clone()
-        if use_compile:
+        want_c = (_compile_auto(model, len(bucket)) if use_compile is None
+                  else use_compile)
+        if want_c:
             try:
                 cfn, csst, csout = compiled_step_for(model, len(bucket))
                 staticize_into(model, csst, states)
@@ -366,6 +369,24 @@ def generate_lookup(model, tok, prompt, n=150, K=4, ctx=512, prefill_chunk=1024)
     return tok.decode(out), stats
 
 
+def _compile_auto(model, B):
+    """Default compile policy, measured 2026-12-07 (do not guess, re-measure).
+
+    Compile strictly where proven faster; everywhere else eager (the proven
+    baseline). Inductor heuristics misfire in both directions:
+    CUDA fp32 B=1: compile (174 -> 357). CUDA 16-bit: always compile
+      (B=1: 183 -> 430; B=128 bf16: 14.7k -> 19.1k).
+    CUDA fp32 B=128: EAGER (10.8k eager vs 8.5k compiled).
+    CPU fp32 B=1: compile (79 -> 98). CPU bf16: EAGER (100 vs 7!).
+    CPU B=128: EAGER (1071 vs 389).
+    """
+    dev = next(model.parameters()).device
+    dt = next(model.parameters()).dtype
+    if B == 1:
+        return dt == torch.float32 or dev.type == "cuda"
+    return dev.type == "cuda" and dt != torch.float32
+
+
 def _note_fallback(where):
     global _FALLBACK_WARNED
     if not _FALLBACK_WARNED:
@@ -378,7 +399,7 @@ def _note_fallback(where):
 @torch.no_grad()
 def generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
                       rep_penalty=1.0, ctx=512, prefill_chunk=1024,
-                      use_compile=True):
+                      use_compile=None):
     """Same math as generate(), but O(1) per token: hidden states are carried,
     nothing is re-fed. Requires model.forward_step (ProcLM/ProcLMv2).
     Bit-exact vs generate() up to float assoc (verified ~1e-7 on blocks).
@@ -389,9 +410,10 @@ def generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
     pass prefill_chunk=0 to stream the prompt one token at a time. Decoding
     after the prompt is always one token per step.
 
-    use_compile (default on): decode through the compiled static step
-    (~2x GPU, ~1.4x CPU); any failure falls back to the eager loop, which
-    computes the same tokens (proven 50/50 greedy agreement)."""
+    use_compile (default: auto - compile strictly where measured faster,
+    see _compile_auto): decode through the compiled static step where it
+    wins; any failure falls back to the eager loop, which computes the same
+    tokens (proven 50/50 greedy agreement)."""
     from procai.torch_model import model_device
     dev = model_device(model)
     ids = tok.encode(prompt)
@@ -410,7 +432,8 @@ def generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
                     torch.tensor([tid], dtype=torch.long, device=dev), states)
     else:
         return tok.decode(out)
-    if use_compile:
+    want_c = _compile_auto(model, 1) if use_compile is None else use_compile
+    if want_c:
         try:
             fn, sst, sout = compiled_step_for(model, 1)
             staticize_into(model, sst, states)

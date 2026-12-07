@@ -56,7 +56,7 @@ It writes fluent, confidently wrong English. Do not use it where correctness mat
 * Generation state does not grow with context: **~1.35M numbers (~5.4 MB)** for a full conversation, saved, restored
   and forked with `procai.state` (`scripts/state_demo.py`).
 * A 1,048,576-token prompt is prefilled in ~47 s on the laptop GPU, under 1 GiB (measured on v3; same architecture).
-* ~60-80 tok/s on one CPU conversation, ~1,000 tok/s batched (B=128, sampled; i7-11800H).
+* ~100 tok/s on one CPU conversation (max-perf mode), ~1,000 tok/s batched (B=128, sampled; i7-11800H).
 * The lab notebook: what did not work (multi-token prediction, surprise filtering, four optimizers, rejection-sampling
   and reasoning-mix fine-tuning) and the diagnosis of why the base failed the simple tasks:
   `docs/ideas.md`, `docs/REASONING_PLAN.md`.

@@ -1301,9 +1301,9 @@ def apply_dtype(model, dtype="fp32"):
 
     | dtype | CPU B=1 | CPU B=128 sampled | GPU B=1 | GPU B=128 sampled | VAL (frozen v3) | 53-task |
     |---|---|---|---|---|---|---|
-    | fp32 | 60-79 tok/s | ~1,000 | ~170 (~390 graphed) | ~11,000 | 2.1113 (reference) | 18/53 (v3.1: 36/53) |
-    | bf16 | **87** (step) | - | ~180 (~590 graphed) | ~15,000 | 2.107 | 17/53 (v3.1: 36/53, no flip) |
-    | fp16 | 10 | - | ~176 (~586 graphed, exact on probe) | - | - | no native fp16 FMA on the CPU, 6x slower |
+    | fp32 | ~98 (compiled) | ~1,000 (eager) | ~350 (compiled) | ~11,000 (eager) | 2.1113 (reference) | 18/53 (v3.1: 36/53) |
+    | bf16 | ~100 (eager) | - | ~430 (compiled) | ~19,000 (compiled) | 2.107 | 17/53 (v3.1: 36/53, no flip) |
+    | fp16 | 10 (CPU: no FMA) | - | ~430 (compiled; ~586 graphed, exact on probe) | - | - | GPU-only precision |
     | int8 | 113 | - | - | - | 2.2641 | dynamic: fast but unfaithful (15% greedy agree), opt-in only |
 
     dtype="auto" = bf16 on CUDA (it halves a long prefill, 22k -> 45k tok/s,

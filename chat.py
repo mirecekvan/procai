@@ -55,7 +55,7 @@ def tokenizer_for(model, tok_path):
 
 def generate_torch(model, tok, prompt, n=300, temp=0.8, top_k=40, top_p=0.0,
                    rep_penalty=1.0, ctx=512, prefill_chunk=1024, k=1, report=True,
-                   use_compile=True):
+                   use_compile=None):
     """k=1 is the ordinary single conversation (bit-exact generate_stateful).
     k>1 decodes k continuations of the same prompt in one batched step - same
     state math, up to ~26x the throughput. Always returns a list of k texts."""
@@ -108,8 +108,9 @@ def main():
                     help="auto = cuda if present. CPU: ~60-80 tok/s, batch to ~1,000. "
                          "GPU: ~170 tok/s (~390 compiled), batch to ~11,000")
     ap.add_argument("--no_compile", action="store_true",
-                    help="skip the compiled decode step (default: compile on, "
-                         "with silent fallback to the identical eager loop)")
+                    help="force the eager decode loop (default: auto - compiled "
+                         "where measured faster, eager elsewhere, silent "
+                         "fallback to identical tokens)")
     ap.add_argument("--dtype", default="auto",
                     choices=["auto", "fp32", "bf16", "int8"],
                     help="auto = bf16 on cuda (2x prefill), fp32 on cpu. "
@@ -130,7 +131,7 @@ def main():
                          top_k=args.top_k, top_p=args.top_p,
                          rep_penalty=args.rep_penalty, ctx=args.ctx,
                          prefill_chunk=args.prefill_chunk, k=args.k,
-                         use_compile=not args.no_compile)
+                         use_compile=(False if args.no_compile else None))
     for i, o in enumerate(out):
         if len(out) > 1:
             print(f"--- k={i + 1}/{len(out)} ---")

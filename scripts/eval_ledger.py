@@ -24,7 +24,7 @@ from procai.torch_model import model_from_ckpt
 
 
 @torch.no_grad()
-def ledger_answer(model, tok, prompt, dev, n=256, stop=True, use_compile=True):
+def ledger_answer(model, tok, prompt, dev, n=256, stop=True, use_compile=None):
     """Greedy decode, stateful (prefill once + forward_step per token).
 
     Same greedy tokens as the old re-feed loop (prefill/step match the full
@@ -33,12 +33,15 @@ def ledger_answer(model, tok, prompt, dev, n=256, stop=True, use_compile=True):
     LEDGER scoring only reads first_terminal(raw), so the truncated answer
     is byte-identical while ~61% of decode tokens are skipped. Callers whose
     score reads past the terminal (eval_abs fp: "CANNOT TELL" anywhere in the
-    256) must pass stop=False. use_compile decodes through the compiled
-    static step (identical tokens, ~2x GPU); any failure falls back silent
-    to the eager loop."""
+    256) must pass stop=False. use_compile (None = auto: compile strictly
+    where measured faster, see sample._compile_auto) decodes through the
+    compiled static step where it wins (identical tokens); any failure
+    falls back silent to the eager loop."""
     ids = tok.encode(prompt)
     logits, states = model.prefill(torch.tensor([ids], device=dev))
-    if use_compile:
+    from procai.sample import _compile_auto
+    want_c = _compile_auto(model, 1) if use_compile is None else use_compile
+    if want_c:
         try:
             from procai.sample import compiled_step_for, staticize_into
             fn, sst, sout = compiled_step_for(model, 1)
