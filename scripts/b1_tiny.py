@@ -89,23 +89,23 @@ def build_row(rng, lo, hi, column):
     return full, b_flags(full), len(prompt), ans, sub
 
 
-def model_step_b1(model, tok, states, b, dev):
+def model_step_b1(model, tok, states, b, dev, use_b=True):
     if states is None:
         states = [None] * len(model.blocks)
     x = model.E(tok)
     new = []
     for blk, st in zip(model.blocks, states):
-        x, st2 = blk.forward_step(x, st, b1=b)
+        x, st2 = blk.forward_step(x, st, b1=b if use_b else None)
         new.append(st2)
     return model.unembed(model.nout(x)), new
 
 
 @torch.no_grad()
-def generate(model, prompt, dev, n, shuffle_b=False, rng=None):
+def generate(model, prompt, dev, n, shuffle_b=False, rng=None, use_b=True):
     """Greedy; b tracked causally (boundary = prev emitted/prompt token)."""
     states, lg = None, None
     for t, b in zip(prompt, b_flags(prompt)):
-        bv = torch.tensor([b], device=dev)
+        bv = torch.tensor([b if use_b else 0], device=dev)
         lg, states = model_step_b1(model, torch.tensor([t], device=dev), states, bv, dev)
     out, bshuf = [], None
     for _ in range(n):
@@ -119,6 +119,8 @@ def generate(model, prompt, dev, n, shuffle_b=False, rng=None):
             if bshuf is None:
                 bshuf = [rng.random() for _ in range(n + 1)]
             b = 1 if bshuf[len(out)] < 0.3 else 0
+        if not use_b:
+            b = 0
         bv = torch.tensor([b], device=dev)
         lg, states = model_step_b1(model, torch.tensor([t], device=dev), states, bv, dev)
     return out
@@ -173,14 +175,14 @@ def evaluate(model, n, lo, hi, dev, tag="", use_b=False, seed=0):
         for column in (True, False):
             prompt, comp, ans, sub = gen_row(rng, lo, hi, column)
             if column:
-                out = generate(model, prompt, dev, 80)
+                out = generate(model, prompt, dev, 80, use_b=use_b)
                 res["col"].append((exact_after_A(out, ans), sub))
                 res["part"].append(partial_after_A(out, ans, comp) + (sub,))
-                sout = generate(model, prompt, dev, 80, shuffle_b=True, rng=srng)
+                sout = generate(model, prompt, dev, 80, shuffle_b=True, rng=srng, use_b=use_b)
                 res["colsh"].append((exact_after_A(sout, ans), sub))
                 res["tf"].append((teacher_forced_digits(model, prompt, comp, use_b, dev), sub))
             else:
-                out = generate(model, prompt, dev, 10)
+                out = generate(model, prompt, dev, 10, use_b=use_b)
                 res["dir"].append((exact_direct(out, ans), sub))
     return res
 
@@ -265,11 +267,17 @@ def main():
                    "part_c_in": sum(c for _, c, _ in ev_in["part"]) / max(1, len(ev_in["part"])),
                    "tf_in": sum(h for h, _ in ev_in["tf"]) / max(1, len(ev_in["tf"])),
                    "tf_ood": sum(h for h, _ in ev_ood["tf"]) / max(1, len(ev_ood["tf"]))}
+            if use_b:
+                hh = [float(torch.sigmoid(b.b1_hard).item()) for b in model.blocks
+                      if hasattr(b, "b1_hard")]
+                row["hard"] = sum(hh) / max(1, len(hh))
+            else:
+                row["hard"] = 0.0
             results[arm].append((seed, row))
             print(f"[{arm} seed={seed}] in_col={row['col_in']:.3f} ood_col={row['col_ood']:.3f} "
                   f"(sub {row['sub_col_ood']:.3f}) TF={row['tf_ood']:.2f}/{row['tf_in']:.2f} "
                   f"shuf={row['colsh_ood']:.3f} partC={row['part_c_ood']:.2f}/{row['part_c_in']:.2f} "
-                  f"({time.time()-t0:.0f}s)", flush=True)
+                  f"hard={row['hard']:.2f} ({time.time()-t0:.0f}s)", flush=True)
     v, g = verdict(results)
     print(f"=== verdict: {v} (gain={g:+.3f}) ===")
     os.makedirs("logs", exist_ok=True)
