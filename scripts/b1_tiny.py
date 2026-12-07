@@ -228,6 +228,7 @@ def main():
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--lr", type=float, default=3e-3)
     ap.add_argument("--eval_n", type=int, default=100)
+    ap.add_argument("--seed0", type=int, default=6000)
     ap.add_argument("--dump", type=int, default=0, help="print N sample generations per eval")
     ap.add_argument("--out", default="logs/b1_tiny.json")
     ap.add_argument("--device", default="auto")
@@ -239,7 +240,7 @@ def main():
     print(f"b1_tiny: device={args.device} steps={args.steps} seeds={args.seeds} batch={args.batch}")
     results = {"b1": [], "ctl": []}
     for si in range(args.seeds):
-        seed = 6000 + si
+        seed = args.seed0 + si
         for arm, use_b in (("b1", True), ("ctl", False)):
             torch.manual_seed(seed)
             model = ProcLMv2(VOCAB, d=128, layers=4, attn_at=(2,), heads=4,
