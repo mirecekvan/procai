@@ -545,3 +545,34 @@ selector can manufacture correctness (same yield lesson as #10). The mechanism
 is UNPROVEN, not disproven: re-run the identical script on the v4 arm, where
 10-20% sample quality would give oracle ~50%+ and selection something to rank.
 `scripts/branch_select.py` committed, one command.
+
+## v3.2 RC triage (2026-12-07, NO SHIP, Tuesday launches v3.1)
+
+Full run: 5000 SFT steps on 26,666-row mix (117 v4 teacher rows x57,
+16k recall, 4k replay), batch 8 x 512, --compile, from v3.1 fp32.
+Battery on checkpoints/procai_v3_2_rc.pt (fast harnesses, proven
+score-identical on v3.1: 5/120 + 4/50/fp27/twin0):
+
+| gate | bar | v3.2 RC | v3.1 | verdict |
+|---|---|---|---|---|
+| FIRST 53 | >= 34 | 32 | 34 | RED (-2: arith2 -1, fact -2, seq +1) |
+| held-out arith | >= 252 | 251 | 252 | RED (-1) |
+| LEDGER 60+60 | above floor | 5/120 | 5/120 | GREEN (held) |
+| ABS-K3 | rec .70 / prec .80 | rec .12 / prec .11, fp 47 | rec .08, fp 27 | RED (decisive) |
+| digit-free | <= +0.02 | +0.002 | ref | GREEN |
+| needle recall | hold | 10/10 @0/250/500 | 0/10, 8/10, 7/10 | GREEN (floor fix HELD) |
+
+Per pre-registered FULL_RUN rules (ALL gates or triage): NO SHIP.
+Tuesday launches v3.1 as prepared. v3.2 stays RC.
+
+What worked: the #20 recall floor fix survives the full mix (0->10/10
+short-context, no replay damage: digit-free +0.002). LEDGER held.
+What failed: 117 v4 teacher rows cannot teach abstention (recall
+0.08->0.12, precision WORSE: fp 27->47 - the dampener made it
+abstain-happy without discrimination; twin-acc still 0/50). The
+0.12->0.70 gap is not closable by strict_only or a few more steps;
+abstention needs scale (10x rows), RFT with abstention reward, or
+explicit calibration - post-launch work, not a Tuesday fix.
+FIRST/arith wobble (-2/-1) is SFT churn on small categories, not a
+verdict on its own - but the bars are bars.
+Judge VOICE gate (K6) skipped as moot (ship/no-ship already decided).
