@@ -4,8 +4,9 @@ Task: symbolic add/sub. Direct rows `27+35=` -> `62`; column rows `27+35W` ->
 `7+5+0=12,2+3+1=6,A62` (ones-first columns like gen_trace, `A` heads answer).
 Train operands <=999 (add+sub, 50/50 direct/column); test fresh <=999 (guard)
 + 4-6-digit OOD. s providers: prompt digits R2L-in-run (exact); emitted column
-digits = equation-count (causal, no markers); emitted direct digits = L^
-(length head) or oracle-gold (upper bound) or shuffled (ablation).
+digits = SEP-count (column index: totals sit before the next SEP, so eq-count
+would mislabel them +1); emitted direct digits = L^ (length head) or
+oracle-gold (upper bound) or shuffled (ablation).
 
 Arms (paired init, same seed): PVG (real s) vs control (s=EMPTY everywhere,
 same code path, zero bias). 8 seeds. Pre-registered kills (§ARCH_V4 S1):
@@ -99,7 +100,9 @@ def s_prompt(ids):
 
 
 def s_completion_gold(comp, answer, column):
-    """Train-time s for completions: column -> eq-count; direct -> R2L of gold."""
+    """Train-time s for completions: column -> SEP-count (column index); direct
+    -> R2L of gold. SEP-count, NOT eq-count: totals sit BEFORE the next SEP,
+    so eq-count mislabels them +1 (colliding with the next column)."""
     if not column:
         out, k = [], len(answer) - 1
         for t in comp:
@@ -107,11 +110,11 @@ def s_completion_gold(comp, answer, column):
             if is_digit(t):
                 k -= 1
         return out
-    out, eq = [], 0
+    out, col = [], 0
     for t in comp:
-        out.append(eq if is_digit(t) else EMPTY_S)
-        if t == EQ:
-            eq += 1
+        out.append(col if is_digit(t) else EMPTY_S)
+        if t == SEP:
+            col += 1
     return out
 
 
@@ -193,11 +196,11 @@ def evaluate(model, n, lo, hi, dev, tag=""):
         for column in (True, False):
             prompt, comp, ans, sub = gen_row(rng, lo, hi, column)
             if column:
-                out = generate(model, prompt, lambda ot: sum(1 for t in ot if t == EQ), dev, 80)
+                out = generate(model, prompt, lambda ot: sum(1 for t in ot if t == SEP), dev, 80)
                 res["col"].append((exact_after_A(out, ans), sub))
                 res["part"].append(partial_after_A(out, ans, comp) + (sub,))
                 sout = generate(model, prompt,
-                                lambda ot: (sum(1 for t in ot if t == EQ) + 3) % 8, dev, 80)
+                                lambda ot: (sum(1 for t in ot if t == SEP) + 3) % 8, dev, 80)
                 res["colsh"].append((exact_after_A(sout, ans), sub))
             else:
                 ids = torch.tensor([prompt], device=dev)
@@ -248,6 +251,7 @@ def main():
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--lr", type=float, default=3e-3)
     ap.add_argument("--eval_n", type=int, default=100)
+    ap.add_argument("--out", default="logs/pv_tiny.json")
     ap.add_argument("--device", default="auto")
     args = ap.parse_args()
     if args.device == "auto":
@@ -310,8 +314,8 @@ def main():
     print(f"=== verdict: {v} (gain={g:+.3f} drop={d:+.3f} shuffled-keep={k:.0%} L={l:.2f}) ===")
     os.makedirs("logs", exist_ok=True)
     json.dump({"args": vars(args), "results": results, "verdict": v,
-               "elapsed_s": time.time() - t0}, open("logs/pv_tiny.json", "w"))
-    print(f"wrote logs/pv_tiny.json ({time.time()-t0:.0f}s total)")
+               "elapsed_s": time.time() - t0}, open(args.out, "w"))
+    print(f"wrote {args.out} ({time.time()-t0:.0f}s total)")
 
 
 if __name__ == "__main__":
