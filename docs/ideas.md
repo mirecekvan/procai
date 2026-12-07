@@ -469,16 +469,17 @@ run with loss curve + in-eval (this run logged none), then re-read the kills.
 DIAG RESULT: CE 2.87->0.285 by step 1500 (still falling), aux->0, but exact
 in_col 0/30 throughout: per-token ~80% cannot assemble 35-token perfect traces
 (0.8^35~0). Partial-credit diagnostics added (digit/col fracs, ungated).
-PROBE RESULT (12k steps, 1 seed): exact still 0.00 both arms, BUT partials
-diverged: ctl part_c_in 1.00/part_d_in 0.85 vs pvg 0.12/0.35 -- PVG signal was
-POISONED: eq-count mislabeled column totals +1 (colliding with next column).
-Fixed to SEP-count (column index; totals sit before the next SEP); probe2
-running. L_ood=0.00 twice: L^ cannot length-generalize, as predicted.
 PROBE2 RESULT: identical split (ctl 1.00/0.85, pvg 0.08/0.38) -- the SEP fix
 changed nothing, so the s-signal itself HURTS in-range learning (or lags it).
 Theories: (a) random-table gate noise slows optimization (speed gap); (b)
 gen-time s feedback loop cascades errors; (c) lr thrash on zero-init U.
 Discriminator running: 1-seed CE+partial curves to 6k steps both arms.
+PROBE3 (4 seeds): PVG partials 0.05-0.44 vs ctl 1.00x4; EMPTY-at-gen 0.22 --
+cascade theory (b) REFUTED (weights harmed, not gen loop), seed noise (f)
+REFUTED (4/4 same direction). CE converges both arms identically, so not a
+speed gap either: s-signal actively impairs column learning (thrash or
+redundant-with-scan harm). Decisive: U-lr x0.1 probe (if fixed -> thrash, tune
+it; if not -> site suspect, pivot length bet to A1-coupling on attention).
 
 ## 23. State-forked best-of-N (NULL on v3 arm 2026-12-06, parked for v4 arm)
 
