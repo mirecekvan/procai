@@ -140,3 +140,15 @@ no hero seeds). v=64/128 ablation only if v=32 passes.
 Top risk: seed variance + capacity thrash (KH-1: 0.90 vs 0.58-0.68; dense-name prose competes for
 fixed slots) -- if the gate learns "write everything", S blurs into an average (delta erasure);
 aux write-supervision is unproven as the fix.
+
+## Validation log (tiny harnesses)
+
+- S1-PVG: KILL at recurrence site (TF-OOD 0.605 vs 0.633); A1-coupling: KILL
+  (TF-OOD 0.620 vs 0.607). Both INVALID on exact (floor), both dead-even on
+  teacher-forced OOD digits. Length-via-position parked.
+- ARCH REVIEW (2026-12-07, all confirmed by reading, all fixed): (1) B1 variable
+  shadowing ran generation on a mutilated net (first B1 run VOID, rerun);
+  (2) exact scorers demanded answer-then-silence (continuation failed exact ->
+  leading-run semantics in pv/a1/b1 harnesses); (3) L^ trained on padded-input
+  tail, evaled on prompt-end (-> lpos prompt-end reads). S1/A1 verdicts STAND:
+  they rested on teacher-forced parity, unaffected by all three.
