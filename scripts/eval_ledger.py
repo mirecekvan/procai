@@ -40,7 +40,8 @@ def ledger_answer(model, tok, prompt, dev, n=256, stop=True, use_compile=None):
     ids = tok.encode(prompt)
     logits, states = model.prefill(torch.tensor([ids], device=dev))
     from procai.sample import _compile_auto
-    want_c = _compile_auto(model, 1) if use_compile is None else use_compile
+    want_c = (_compile_auto(model, 1, n) if use_compile is None
+                else use_compile)
     if want_c:
         try:
             from procai.sample import compiled_step_for, staticize_into
@@ -102,6 +103,11 @@ def main():
         args.device = "cuda" if torch.cuda.is_available() else "cpu"
     model, ck = model_from_ckpt(args.ckpt, map_location=args.device)
     tok = resolve_tokenizer(model, args.tok_path)
+    try:  # one warmup for the whole run; every item reuses the cache
+        from procai.sample import compiled_step_for
+        compiled_step_for(model, 1)
+    except Exception:
+        pass
     fmt = v4_prompt if args.prompt_version == "v4" else v3_prompt
     print(f"ckpt {args.ckpt} step={ck.get('step')} prompt={args.prompt_version}")
     rng = random.Random(args.seed)

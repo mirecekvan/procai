@@ -109,8 +109,11 @@ def main():
                          "GPU: ~170 tok/s (~390 compiled), batch to ~11,000")
     ap.add_argument("--no_compile", action="store_true",
                     help="force the eager decode loop (default: auto - compiled "
-                         "where measured faster, eager elsewhere, silent "
-                         "fallback to identical tokens)")
+                         "where measured faster AND amortized, eager "
+                         "elsewhere, silent fallback to identical tokens)")
+    ap.add_argument("--compile", action="store_true",
+                    help="force the compiled decode step (pays ~3 s warmup; "
+                         "worth it for n >= 1000 or warmed servers)")
     ap.add_argument("--dtype", default="auto",
                     choices=["auto", "fp32", "bf16", "int8"],
                     help="auto = bf16 on cuda (2x prefill), fp32 on cpu. "
@@ -131,7 +134,8 @@ def main():
                          top_k=args.top_k, top_p=args.top_p,
                          rep_penalty=args.rep_penalty, ctx=args.ctx,
                          prefill_chunk=args.prefill_chunk, k=args.k,
-                         use_compile=(False if args.no_compile else None))
+                         use_compile=(False if args.no_compile else
+                                      (True if args.compile else None)))
     for i, o in enumerate(out):
         if len(out) > 1:
             print(f"--- k={i + 1}/{len(out)} ---")

@@ -18,9 +18,9 @@ def compiled_step_for(model, B):
     Raises on any failure (no static path, no inductor, fullgraph break) -
     callers MUST fall back to the eager loop, which is bit-comparable.
     """
+    key = _cache_key(model, B)
     dev = next(model.parameters()).device
     dt = next(model.parameters()).dtype
-    key = (id(model), B, str(dt), str(dev))
     hit = _COMPILED_STEPS.get(key)
     if hit is not None:
         return hit[1], hit[2], hit[3]
@@ -210,8 +210,8 @@ def generate_batched(model, tok, prompts, k=1, n=150, temp=0.8, top_k=40, top_p=
             for j in range(t.shape[1]):
                 logits, states = model.forward_step(t[:, j], states)
         seen = t[:, -ctx:].clone() if ctx > 0 else t[:, 0:0].clone()
-        want_c = (_compile_auto(model, len(bucket)) if use_compile is None
-                  else use_compile)
+        want_c = (_compile_auto(model, len(bucket), n * len(bucket))
+                  if use_compile is None else use_compile)
         if want_c:
             try:
                 cfn, csst, csout = compiled_step_for(model, len(bucket))
@@ -369,22 +369,38 @@ def generate_lookup(model, tok, prompt, n=150, K=4, ctx=512, prefill_chunk=1024)
     return tok.decode(out), stats
 
 
-def _compile_auto(model, B):
+def _cache_key(model, B):
+    dev = next(model.parameters()).device
+    dt = next(model.parameters()).dtype
+    return (id(model), B, str(dt), str(dev))
+
+
+def _cache_warm(model, B):
+    return _cache_key(model, B) in _COMPILED_STEPS
+
+
+def _compile_auto(model, B, tokens=0):
     """Default compile policy, measured 2026-12-07 (do not guess, re-measure).
 
-    Compile strictly where proven faster; everywhere else eager (the proven
-    baseline). Inductor heuristics misfire in both directions:
-    CUDA fp32 B=1: compile (174 -> 357). CUDA 16-bit: always compile
-      (B=1: 183 -> 430; B=128 bf16: 14.7k -> 19.1k).
-    CUDA fp32 B=128: EAGER (10.8k eager vs 8.5k compiled).
-    CPU fp32 B=1: compile (79 -> 98). CPU bf16: EAGER (100 vs 7!).
-    CPU B=128: EAGER (1071 vs 389).
+    Two gates, both must pass:
+    1. PROVEN FASTER here: CUDA fp32 B=1 (174 -> 357), CUDA 16-bit always
+       (B=1: 183 -> 430; B=128 bf16: 14.7k -> 19.1k), CPU fp32 B=1
+       (79 -> 98). Everywhere else eager wins (CPU bf16 100 vs 7!,
+       CPU B=128 1071 vs 389, CUDA fp32 B=128 10.8k vs 8.5k).
+    2. AMORTIZED: warmup costs ~3 s (dynamo+inductor, not effectively
+       cached across processes), so one-shot calls compile only when
+       tokens >= 1000 (~3 ms saved/token). Servers warm once at startup
+       (call compiled_step_for) and every later call reuses the cache.
     """
     dev = next(model.parameters()).device
     dt = next(model.parameters()).dtype
     if B == 1:
-        return dt == torch.float32 or dev.type == "cuda"
-    return dev.type == "cuda" and dt != torch.float32
+        proven = dt == torch.float32 or dev.type == "cuda"
+    else:
+        proven = dev.type == "cuda" and dt != torch.float32
+    if not proven:
+        return False
+    return _cache_warm(model, B) or tokens >= 1000
 
 
 def _note_fallback(where):
@@ -432,7 +448,8 @@ def generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
                     torch.tensor([tid], dtype=torch.long, device=dev), states)
     else:
         return tok.decode(out)
-    want_c = _compile_auto(model, 1) if use_compile is None else use_compile
+    want_c = (_compile_auto(model, 1, n) if use_compile is None
+                else use_compile)
     if want_c:
         try:
             fn, sst, sout = compiled_step_for(model, 1)
