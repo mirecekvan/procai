@@ -424,7 +424,8 @@ held-only re-run scores tsub2 **38**/100, tsub3 7/100 (tadd unchanged 34/7;
 tadd4/tsub4 2/3 = stream-shift noise around zero). Same score on
 train-disjoint items = genuine generalisation, not memorisation. #21 stands
 corrected (tsub2 39->38, tsub3 9->7); eval_scratch now routes tsub through
-the held path permanently.
+the held path permanently. No transfer to LEDGER: trace pilot scores 3/120
+on eval_ledger (floor) - column and LEDGER dialects don't share computation.
 
 ## 22. Post-launch lineage bets (FILED 2026-12-06, not started)
 
