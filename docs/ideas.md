@@ -449,6 +449,16 @@ learnable at lam=1.0 (0.85) and at max_len 2 (1.00). GPU runs BOTH configs:
 heads). Verdicts read per config; the default 2-4/lam-0.1 mix is skipped as
 known-doomed (kill (i) would fire for optimization, pre-documented).
 
+**S3-tiny RESULT 2026-12-07: KILL, decisive.** Beyond gain -0.175 (mem worse
+than control on 8/8 seeds), in-window drop >3pp (3 seeds collapsed), gate
+healthy (aux-AUC 0.66-0.99, no collapse). The slot LEARNS to write and then
+HURTS: filler writes (g_neg 0.03-0.12 vs 0.02 target x ~300 tokens) swamp the
+8 facts (KH-1's dense-text caveat, exact), and mem-only finetune on a frozen
+mid-training backbone loses to full-model finetuning (confound logged: KH-1
+used a CONVERGED base + threshold curriculum + text-write penalty; we had
+none of the three). Follow-up (post-launch): co-finetune backbone+mem with
+write-threshold curriculum on a converged base. The 512 edge still stands.
+
 **S1-tiny RESULT 2026-12-07: INVALID** (in-range col 0.00 both arms after 4000
 steps from scratch - task not learned, verdict void per protocol, not a KILL).
 Diagnosis running: CE descends 2.9->1.2 by step 300 (learning happens), L^ hits
