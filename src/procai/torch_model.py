@@ -170,6 +170,33 @@ class ProcBlock(nn.Module):
         out = x + self.W2(F.silu(self.W1(m)))
         return (out, H) if return_H else out
 
+    def depth_loop(self, x, H_frozen, h0=None, K=2):
+        """R1 depth loop: iterate the channel MLP K times on a FROZEN scan.
+
+        The horizontal recurrence has already run exactly ONCE for this
+        sequence: H_frozen is its full H trajectory [B,T,D] and is read-only
+        here (R1 - the loop NEVER re-scans, so heavy and light tokens cannot
+        forget at different rates). Each iteration re-applies the shared
+        position-wise channel MLP and re-adds h0 (R2 input injection: without
+        it a shared-weight loop collapses to a fixed point or drifts
+        off-distribution within a few iterations).
+
+        x: block input [B,T,D]. h0: injection anchor [B,T,D]; None -> the
+        block's post-mixer activation (the MLP sub-layer's input h_t^(0)).
+        K=1 with h0=None is bit-identical to forward() (same ops, same order;
+        asserted in scripts/r1_tiny.py). Zero new params: pure weight reuse.
+        """
+        assert K >= 1, f"depth iterations must be >= 1, got {K}"
+        T = x.shape[1]
+        h = x + self.conv(self.n1(x).transpose(1, 2))[:, :, :T].transpose(1, 2) * 0.5
+        y = torch.sigmoid(self.Wo(self.n2(h))) * self.n3(H_frozen)
+        u = h + self.Wv(y)
+        if h0 is None:
+            h0 = u
+        for _ in range(K):
+            u = h0 + self.W2(F.silu(self.W1(self.n4(u))))
+        return u
+
     def init_state(self, B, device=None, dtype=None):
         """Streaming state for O(1) per-token generation (no ctx re-feeds)."""
         kw = {} if device is None else {"device": device}
@@ -909,6 +936,32 @@ class ProcLMv2(ProcLM):
             x = blk.forward(x, b1=b)
         h = self.nout(x)
         return self.unembed(h), self.pv_lenhead(h[:, -1])
+
+    def forward_r1(self, ids, K=2):
+        """R1 loop-for-DEPTH forward: ONE horizontal scan per block, then K
+        channel-MLP iterations per position (ProcBlock.depth_loop).
+
+        R1 vertical/horizontal separation: the scan builds H once and the
+        inner loop reads it frozen; the S_{t-1}->S_t transition fires exactly
+        once per token. R2: h0 is re-added every iteration. K=1 is
+        bit-identical to forward() (asserted in scripts/r1_tiny.py); the tiny
+        harness scans K in {1,2,4}. HybridBlock (attention) blocks have no
+        horizontal scan state and run the base path unchanged. Zero new
+        params: pure weight reuse. Eager (tiny models; ckpt_blocks not
+        honored here).
+        """
+        assert K >= 1, f"depth iterations must be >= 1, got {K}"
+        x = self.E(ids)
+        for b in self.blocks:
+            if isinstance(b, HybridBlock):
+                x = b(x)  # no horizontal scan state to freeze: base path
+                continue
+            T = x.shape[1]
+            h = x + b.conv(b.n1(x).transpose(1, 2))[:, :, :T].transpose(1, 2) * 0.5
+            # the ONE scan for this sequence; H is frozen for all K iterations
+            _, _, H = b.mixer(b.n2(h), None, return_H=True)
+            x = b.depth_loop(x, H, None, K)
+        return self.unembed(self.nout(x))
 
     def forward_loop(self, ids, passes=None):
         """Looped forward: prelude once, core `passes`x (shared), coda once.
