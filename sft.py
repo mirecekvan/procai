@@ -92,6 +92,10 @@ def main():
                     help="disable hard-trace oversampling")
     ap.add_argument("--force", action="store_true",
                     help="allow --out to overwrite an existing checkpoint")
+    ap.add_argument("--compile", action="store_true",
+                    help="torch.compile the model (dynamic=True: SFT batches vary "
+                         "in length, so static shapes would recompile every step; "
+                         "expect ~1.1-1.3x, one warmup cost)")
     args = ap.parse_args()
     for p, flag in ((args.data, "--data"), (args.ckpt, "--ckpt")):
         if not os.path.exists(p):
@@ -109,12 +113,25 @@ def main():
         raise SystemExit(f"tokenizer vocab {tok.vocab_size} != ckpt vocab {vocab}")
     model.train()
     model.ckpt_blocks = True  # activation checkpointing: batch 8 x 512 fits an 8 GB card
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.0)  # reconstruction default; v3 train used fused AdamW wd 0.01
+    raw_model = model  # state_dict always via raw (compile adds _orig_mod. prefix)
+    dev_type = "cuda" if args.device.startswith("cuda") else "cpu"
+    if args.compile:
+        print("compiling model (dynamic=True, one warmup)...", flush=True)
+        t0c = time.time()
+        model = torch.compile(raw_model, dynamic=True)
+        with torch.autocast(dev_type, dtype=torch.bfloat16, enabled=dev_type == "cuda"):
+            _d = torch.zeros(1, 64, dtype=torch.long, device=args.device)
+            with torch.no_grad():
+                model(_d)
+        print(f"  compiled in {time.time()-t0c:.0f}s", flush=True)
+    try:  # fused AdamW: same math, ~2.4x faster opt step (falls back on CPU-only builds)
+        opt = torch.optim.AdamW(raw_model.parameters(), lr=args.lr, weight_decay=0.0, fused=True)
+    except Exception:
+        opt = torch.optim.AdamW(raw_model.parameters(), lr=args.lr, weight_decay=0.0)  # reconstruction default; v3 train used fused AdamW wd 0.01
     print(f"base step={ck.get('step')}, params={model.n_params()/1e6:.1f}M on {args.device}, "
           f"{args.steps} steps x {args.batch} x {args.seqlen}", flush=True)
 
     docs = doc_stream(args.data, seed=args.seed, weight_hard=args.weight_hard)
-    dev_type = "cuda" if args.device.startswith("cuda") else "cpu"
     t0, run, n = time.time(), 0.0, 0
     for step in range(args.steps):
         for g in opt.param_groups:
@@ -143,7 +160,7 @@ def main():
                                ignore_index=-100)
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
         opt.step()
         run += loss.item()
         n += 1
@@ -152,13 +169,13 @@ def main():
             run, n = 0.0, 0
         if args.save_every and (step + 1) % args.save_every == 0:
             snap = f"{args.out}.s{step + 1}"
-            torch.save({"sd": {k: v.cpu() for k, v in model.state_dict().items()},
+            torch.save({"sd": {k: v.cpu() for k, v in raw_model.state_dict().items()},
                         "cfg": ck["cfg"], "step": ck.get("step"), "sft_steps": step + 1,
                         "tok": os.path.basename(args.tok_path)}, snap)
             print(f"sft snapshot -> {snap}", flush=True)
 
     tmp = args.out + ".tmp"
-    torch.save({"sd": {k: v.cpu() for k, v in model.state_dict().items()},
+    torch.save({"sd": {k: v.cpu() for k, v in raw_model.state_dict().items()},
                 "cfg": ck["cfg"], "step": ck.get("step"), "sft_steps": args.steps,
                 "tok": os.path.basename(args.tok_path)}, tmp)
     os.replace(tmp, args.out)
