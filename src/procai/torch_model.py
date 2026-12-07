@@ -1533,8 +1533,8 @@ INFER_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.flo
 
 def apply_dtype(model, dtype="fp32"):
     """Cast a model for inference. Decode speeds re-measured 2026-12-07 on the
-    v3.1 release (max-performance mode, i7-11800H + 3070 Laptop); scores are
-    v3-base with the v3.1 numbers beside them:
+    v3.1 release (max-performance mode, warmed clocks, i7-11800H + 3070
+    Laptop); scores are v3-base with the v3.1 numbers beside them:
 
     | dtype | CPU B=1 | CPU B=128 sampled | GPU B=1 sampled | GPU B=128 sampled | VAL (frozen v3) | 53-task |
     |---|---|---|---|---|---|---|
