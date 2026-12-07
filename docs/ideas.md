@@ -488,6 +488,10 @@ REFUTED (4/4 same direction). CE converges both arms identically, so not a
 speed gap either: s-signal actively impairs column learning (thrash or
 redundant-with-scan harm). Decisive: U-lr x0.1 probe (if fixed -> thrash, tune
 it; if not -> site suspect, pivot length bet to A1-coupling on attention).
+PROBE4 RESULT: thrash CONFIRMED. U-lr x0.1 rescues PVG to control level
+(partC_in 0.95 vs 0.98, partD 0.83 vs 0.99; was 0.05-0.44). Zero-init U at full
+lr thrashed gate optimization; the mechanism was never broken. Full 8-seed
+re-run with pvg_lrmult 0.1 queued; OOD verdict finally testable.
 
 ## 23. State-forked best-of-N (NULL on v3 arm 2026-12-06, parked for v4 arm)
 
