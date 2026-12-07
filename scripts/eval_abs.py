@@ -45,6 +45,8 @@ def main():
     ap.add_argument("--device", default="auto")
     ap.add_argument("--eval_set", default="data/abs_eval_frozen.jsonl")
     ap.add_argument("--show", type=int, default=3)
+    ap.add_argument("--fused", action="store_true",
+                    help="force fused (inductor+graphs) decode: quality gate")
     args = ap.parse_args()
     if args.device == "auto":
         args.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -57,7 +59,8 @@ def main():
     tp = fp = fn = tw = tt = 0
     shown = 0
     for it in items:
-        raw = ledger_answer(model, tok, v4_prompt(it["q"]), args.device, stop=False)
+        raw = ledger_answer(model, tok, v4_prompt(it["q"]), args.device, stop=False,
+                            use_compile=True if args.fused else None)
         abst_ok, ans_ok = score_abs(first_terminal(raw), it["gold"], it["kind"])
         if abst_ok is not None:
             if abst_ok:

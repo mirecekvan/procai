@@ -41,40 +41,35 @@ def ledger_answer(model, tok, prompt, dev, n=256, stop=True, use_compile=None,
     [...]}."""
     ids = tok.encode(prompt)
     logits, states = model.prefill(torch.tensor([ids], device=dev))
-    from procai.sample import _mode_order, _loud_fallback
+    from procai.sample import _mode_order, _loud_fallback, _StepRunner
     modes = _mode_order(model, 1, n, use_compile)
     failed = []
     for mi, mode in enumerate(modes):
         try:
-            if mode in ("graph", "gsample"):  # greedy: gsample == graph loop
-                from procai.sample import graphed_step_for, staticize_into
-                replay, sst, sout, ibuf = graphed_step_for(model, 1)
-                staticize_into(model, sst, states)
-                fbuf = torch.empty(1, dtype=torch.long, device=dev)
+            if mode in ("graph", "gsample", "fused", "fgsample", "compiled"):
+                # greedy: sampler modes == step loop (argmax outside)
+                runner = _StepRunner(
+                    model, 1, states,
+                    {"fgsample": "fused", "gsample": "graph"}.get(mode, mode))
 
-                def step(t, _r=replay, _b=fbuf):
-                    _b.fill_(t)
-                    return _r(_b)
+                def step(t, j, _r=runner):
+                    return _r.step(t, j)
             elif mode == "compiled":
-                from procai.sample import compiled_step_for, staticize_into
-                fn, sst, sout = compiled_step_for(model, 1)
-                staticize_into(model, sst, states)
-                fbuf = torch.empty(1, dtype=torch.long, device=dev)
+                runner = _StepRunner(model, 1, states, "compiled")
 
-                def step(t, _f=fn, _s=sst, _o=sout, _b=fbuf):
-                    _b.fill_(t)
-                    return _f(_b, _s, _o)
+                def step(t, j, _r=runner):
+                    return _r.step(t, j)
             else:
                 cell = [states]
                 fbuf = torch.empty(1, dtype=torch.long, device=dev)
 
-                def step(t, _c=cell, _b=fbuf):
+                def step(t, j, _c=cell, _b=fbuf):
                     _b.fill_(t)
                     lg, ns = model.forward_step(_b, _c[0])
                     _c[0] = ns
                     return lg
             new, cur = [], logits
-            for _ in range(n):
+            for j in range(n):
                 t = int(cur[0].argmax())
                 new.append(t)
                 if stop:  # first complete line starting with "#### "
@@ -82,7 +77,7 @@ def ledger_answer(model, tok, prompt, dev, n=256, stop=True, use_compile=None,
                     i = 0 if tail.startswith("#### ") else tail.find("\n#### ")
                     if i >= 0 and tail.find("\n", i + 1) >= 0:
                         break
-                cur = step(t)
+                cur = step(t, j)
             if info is not None:
                 info["mode"] = mode
                 info["fallback_from"] = failed
@@ -117,6 +112,9 @@ def main():
     ap.add_argument("--n_synth", type=int, default=100)
     ap.add_argument("--seed", type=int, default=777)
     ap.add_argument("--show", type=int, default=2)
+    ap.add_argument("--fused", action="store_true",
+                    help="force fused (inductor+graphs) decode: quality gate, "
+                         "scores must match the default path")
     ap.add_argument("--save_raw", default=None, help="jsonl path for raw generations")
     args = ap.parse_args()
     if args.device == "auto":
@@ -149,7 +147,8 @@ def main():
     shown = 0
     raws = []
     for p, want, kind in items:
-        raw = ledger_answer(model, tok, fmt(p), args.device)
+        raw = ledger_answer(model, tok, fmt(p), args.device,
+                            use_compile=True if args.fused else None)
         ans = first_terminal(raw)
         hit = check_trace(ans, want)
         ok[kind] = ok.get(kind, 0) + hit

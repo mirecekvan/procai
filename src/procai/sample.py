@@ -7,10 +7,17 @@ import torch
 # held strongly so id() cannot be recycled under us. Any compile failure
 # raises to the caller, whose contract is to fall back to the eager loop.
 _COMPILED_STEPS = {}
-# Captured CUDA graphs: key _cache_key(model, B) -> (model, replay, states,
-# out, ids_buf). Capture costs ~0.1 s (a few warmup replays, no inductor),
-# so unlike torch.compile it pays from the first tokens. CUDA-only.
+# Captured CUDA graphs: key _cache_key(model, B, full) -> (model, replay,
+# states, out, ids_buf). Capture costs ~0.1-0.25 s (a few warmup replays,
+# no inductor), so unlike torch.compile it pays from the first tokens.
+# CUDA-only.
 _GRAPHS = {}
+# Inductor-compiled steps captured in manual graphs: same key shape.
+# Inductor fuses the pointwise chains; manual capture removes launches.
+# triton.cudagraphs=False while compiling: inductor must NOT manage
+# graphs itself (it fights manual capture: mark_step_begin/buffer
+# errors); it only fuses kernels, WE own the capture.
+_FUSED_GRAPHS = {}
 # Captured step+sampler graphs: key (model, B, top_k, top_p>0, rep!=1, ctx,
 # greedy) -> (model, replay, states, sout, ids_buf, noise_buf, seen_buf,
 # slen). Sampling INSIDE the graph (Gumbel-max on explicit noise refilled
@@ -18,16 +25,18 @@ _GRAPHS = {}
 _GRAPHED_SAMPLERS = {}
 
 
-def graphed_step_for(model, B):
-    """Captured CUDA-graph decode step for this (model, B).
+def graphed_step_for(model, B, full=False):
+    """Captured CUDA-graph decode step for this (model, B, full).
 
     Returns (replay, states, out, ids_buf): copy next ids into ids_buf,
-    call replay(), read logits from out. Raises on any failure (non-CUDA,
-    capture error) - callers MUST fall back (compiled, then eager).
+    call replay(), read logits from out. full selects the full-window
+    attention variant (mask skipped); callers switch by KNOWN position.
+    Raises on any failure (non-CUDA, capture error) - callers MUST fall
+    back (compiled, then eager).
     """
     if not next(model.parameters()).is_cuda:
         raise RuntimeError("CUDA graphs need CUDA")
-    key = _cache_key(model, B)
+    key = _cache_key(model, B, full)
     hit = _GRAPHS.get(key)
     if hit is not None:
         return hit[1], hit[2], hit[3], hit[4]
@@ -36,13 +45,14 @@ def graphed_step_for(model, B):
     states = model.init_static_states(B, device=dev, dtype=dt)
     out = torch.empty(B, model.E.weight.shape[0], device=dev, dtype=torch.float32)
     ids_buf = torch.zeros(B, dtype=torch.long, device=dev)
-    for b in [b for b in model.blocks if hasattr(b, "Wf")]:  # PGLR only
-        b.ensure_fused()
+    for b in model.blocks:
+        if hasattr(b, "Wf"):  # PGLR only
+            b.ensure_fused()
     for _ in range(5):  # warmup (caches, autotune) outside capture
-        model.forward_step_static(ids_buf, states, out)
+        model.forward_step_static(ids_buf, states, out, full)
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        model.forward_step_static(ids_buf, states, out)
+        model.forward_step_static(ids_buf, states, out, full)
 
     def replay(new_ids):
         ids_buf.copy_(new_ids)
@@ -53,9 +63,59 @@ def graphed_step_for(model, B):
     return replay, states, out, ids_buf
 
 
+def fused_graph_step_for(model, B, full=False):
+    """Inductor-compiled step captured in a manual CUDA graph.
+
+    Same returns as graphed_step_for. Inductor fuses the pointwise chains
+    (sigmoid/tanh/silu/mul/add, conv taps); manual capture removes the
+    ~1000 launches. triton.cudagraphs is forced False during the compile:
+    inductor must only fuse kernels, never manage graphs itself (it
+    fights manual capture). Raises on failure -> caller falls back.
+    """
+    if not next(model.parameters()).is_cuda:
+        raise RuntimeError("CUDA graphs need CUDA")
+    key = _cache_key(model, B, full)
+    hit = _FUSED_GRAPHS.get(key)
+    if hit is not None:
+        return hit[1], hit[2], hit[3], hit[4]
+    dev = next(model.parameters()).device
+    dt = next(model.parameters()).dtype
+    states = model.init_static_states(B, device=dev, dtype=dt)
+    out = torch.empty(B, model.E.weight.shape[0], device=dev, dtype=torch.float32)
+    ids_buf = torch.zeros(B, dtype=torch.long, device=dev)
+    for b in model.blocks:
+        if hasattr(b, "Wf"):  # PGLR only
+            b.ensure_fused()
+    import torch._inductor.config as _icfg
+    _prev_cg = _icfg.triton.cudagraphs
+    _icfg.triton.cudagraphs = False
+    try:
+        fn = torch.compile(model.forward_step_static, dynamic=False,
+                           fullgraph=True)
+        with torch.no_grad():
+            fn(ids_buf, states, out, full)  # inductor warmup (fuses)
+    finally:
+        _icfg.triton.cudagraphs = _prev_cg
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        fn(ids_buf, states, out, full)
+
+    def replay(new_ids):
+        ids_buf.copy_(new_ids)
+        g.replay()
+        return out
+
+    _FUSED_GRAPHS[key] = (model, replay, states, out, ids_buf)
+    return replay, states, out, ids_buf
+
+
 def graphed_sampler_for(model, B, top_k=40, top_p=0.0, rep_penalty=1.0, ctx=512,
-                        temp=0.8, greedy=False):
+                        temp=0.8, greedy=False, full=False):
     """Captured decode-step + sampler graph. CUDA-only, fixed shapes.
+
+    full selects the full-window attention variant (mask skipped); callers
+    switch by KNOWN position (see SlidingWindowAttn.forward_step_static).
+    Otherwise identical contract to graphed_step_for + in-graph sampling.
 
     Returns (run, states, ids_buf, noise_buf, seen_buf, slen, tok_buf) where
     run(ids_B) replays one step and returns tok_buf (the next token ids on
@@ -81,7 +141,7 @@ def graphed_sampler_for(model, B, top_k=40, top_p=0.0, rep_penalty=1.0, ctx=512,
     use_topp = bool(top_p) and 0.0 < top_p < 1.0 and not greedy
     K = k if use_topk else V  # noise/support width (full-V when no top_k)
     key = (id(model), B, k, bool(top_p), rep_penalty != 1.0, ctx, float(temp),
-           greedy)
+           greedy, bool(full))
     hit = _GRAPHED_SAMPLERS.get(key)
     if hit is not None:
         return hit[1:]
@@ -96,9 +156,11 @@ def graphed_sampler_for(model, B, top_k=40, top_p=0.0, rep_penalty=1.0, ctx=512,
         return -torch.log(-torch.log(buf.clamp(1e-6, 1 - 1e-6)))
 
     def body():
+        from procai.torch_model import HybridBlock
         x = model.E(ids_buf)
         for b, st in zip(model.blocks, states):
-            x = b.forward_step_static(x, st)
+            x = (b.forward_step_static(x, st, full) if isinstance(b, HybridBlock)
+                 else b.forward_step_static(x, st))
         l = model.unembed(model.nout(x)).float()
         if greedy:
             tok = l.argmax(-1)
@@ -140,8 +202,9 @@ def graphed_sampler_for(model, B, top_k=40, top_p=0.0, rep_penalty=1.0, ctx=512,
         tok_buf.copy_(tok)
         return tok_buf
 
-    for b in [b for b in model.blocks if hasattr(b, "Wf")]:  # PGLR only
-        b.ensure_fused()
+    for b in model.blocks:
+        if hasattr(b, "Wf"):  # PGLR only
+            b.ensure_fused()
     for _ in range(5):  # warmup outside capture
         body()
     g = torch.cuda.CUDAGraph()
@@ -158,6 +221,118 @@ def graphed_sampler_for(model, B, top_k=40, top_p=0.0, rep_penalty=1.0, ctx=512,
     return run, states, ids_buf, noise_buf, seen_buf, slen, tok_buf
 
 
+def fused_gsample_for(model, B, top_k=40, top_p=0.0, rep_penalty=1.0, ctx=512,
+                      temp=0.8, greedy=False, full=False):
+    """Inductor-compiled step+sampler captured in a manual CUDA graph.
+
+    Same returns/contract as graphed_sampler_for. Inductor fuses the
+    pointwise chains (gates/silu/norms/sampler head); manual capture
+    removes launches. triton.cudagraphs=False during compile (inductor
+    must not manage graphs itself). Numerics: inductor assoc, NOT
+    bit-exact vs eager (greedy 28/30 on probe) - quality-gated by
+    LEDGER/ABS identity runs, not by token match. Raises -> fallback.
+    """
+    if not next(model.parameters()).is_cuda:
+        raise RuntimeError("CUDA graphs need CUDA")
+    if temp <= 0:
+        greedy = True
+    dev = next(model.parameters()).device
+    dt = next(model.parameters()).dtype
+    V = model.E.weight.shape[0]
+    k = top_k if top_k and top_k < V else 0
+    use_rep = rep_penalty != 1.0 and ctx > 0 and not greedy
+    use_topk = k > 0
+    use_topp = bool(top_p) and 0.0 < top_p < 1.0 and not greedy
+    K = k if use_topk else V
+    key = ("fused_gsample", id(model), B, k, bool(top_p),
+           rep_penalty != 1.0, ctx, float(temp), greedy, bool(full))
+    hit = _FUSED_GRAPHS.get(key)
+    if hit is not None:
+        return hit[1:]
+    from procai.torch_model import HybridBlock
+    states = model.init_static_states(B, device=dev, dtype=dt)
+    ids_buf = torch.zeros(B, dtype=torch.long, device=dev)
+    noise_buf = torch.empty(B, K, device=dev).uniform_()
+    seen_buf = torch.zeros(B, max(ctx, 1), dtype=torch.long, device=dev)
+    slen = torch.zeros(B, dtype=torch.long, device=dev)
+    tok_buf = torch.zeros(B, dtype=torch.long, device=dev)
+
+    def gumbel(buf):
+        return -torch.log(-torch.log(buf.clamp(1e-6, 1 - 1e-6)))
+
+    def body():
+        x = model.E(ids_buf)
+        for b, st in zip(model.blocks, states):
+            x = (b.forward_step_static(x, st, full)
+                 if isinstance(b, HybridBlock)
+                 else b.forward_step_static(x, st))
+        l = model.unembed(model.nout(x)).float()
+        if greedy:
+            tok = l.argmax(-1)
+        else:
+            l = l / max(temp, 1e-6)
+            if use_rep:
+                C = seen_buf.shape[1]
+                ar = torch.arange(C, device=dev)
+                valid = ar.unsqueeze(0) < slen.clamp(max=C).unsqueeze(1)
+                sb = torch.where(valid, seen_buf.clamp(0, V - 1),
+                                 torch.zeros((), dtype=torch.long, device=dev))
+                vals = l.gather(1, sb)
+                adj = torch.where(vals > 0, vals / rep_penalty, vals * rep_penalty)
+                l = l.scatter(1, sb, torch.where(valid, adj, vals))
+            if use_topk:
+                v, ix = torch.topk(l, k, dim=-1)
+            else:
+                v = l
+                ix = torch.arange(V, device=dev).unsqueeze(0).expand(B, V)
+            if use_topp:
+                order = torch.argsort(v, descending=True, dim=-1)
+                sv = v.gather(1, order)
+                cp = torch.softmax(sv, -1).cumsum(-1)
+                over = cp > top_p
+                sh = torch.zeros_like(over)
+                sh[:, 1:] = over[:, :-1]
+                keepm = ~(over & sh)
+                sc = torch.where(keepm, sv + gumbel(noise_buf).gather(1, order),
+                                 torch.full((), float("-inf"), device=dev))
+                win = sc.argmax(-1, keepdim=True)
+                tok = ix.gather(1, order).gather(1, win).squeeze(1)
+            else:
+                tok = ix.gather(
+                    1, (v + gumbel(noise_buf)).argmax(-1, keepdim=True)).squeeze(1)
+            if use_rep:
+                pos = (slen % seen_buf.shape[1]).unsqueeze(1)
+                seen_buf.scatter_(1, pos, tok.unsqueeze(1))
+                slen.add_(1)
+        tok_buf.copy_(tok)
+        return tok_buf
+
+    for b in model.blocks:
+        if hasattr(b, "Wf"):  # PGLR only
+            b.ensure_fused()
+    import torch._inductor.config as _icfg
+    _prev_cg = _icfg.triton.cudagraphs
+    _icfg.triton.cudagraphs = False
+    try:
+        cbody = torch.compile(body, dynamic=False, fullgraph=True)
+        with torch.no_grad():
+            cbody()
+    finally:
+        _icfg.triton.cudagraphs = _prev_cg
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        cbody()
+
+    def run(new_ids):
+        ids_buf.copy_(new_ids)
+        g.replay()
+        return tok_buf
+
+    _FUSED_GRAPHS[key] = (model, run, states, ids_buf, noise_buf,
+                          seen_buf, slen, tok_buf)
+    return run, states, ids_buf, noise_buf, seen_buf, slen, tok_buf
+
+
 def sampler_seen_init(seen_buf, slen, prompt_idss):
     """Init sampler rings from prompts (list of id-lists, one per row)."""
     if prompt_idss and isinstance(prompt_idss[0], int):
@@ -171,14 +346,15 @@ def sampler_seen_init(seen_buf, slen, prompt_idss):
         slen[r] = len(ids)
 
 
-def compiled_step_for(model, B):
-    """Compiled static decode step for this (model, B): (fn, states, out).
+def compiled_step_for(model, B, full=False):
+    """Compiled static decode step for this (model, B, full).
 
-    fn(ids[B]) runs one compiled step in place and returns the logits buffer.
+    fn(ids[B]) runs one compiled step in place and returns the logits buffer
+    (full selects the full-window attention variant; dynamo specializes it).
     Raises on any failure (no static path, no inductor, fullgraph break) -
     callers MUST fall back to the eager loop, which is bit-comparable.
     """
-    key = _cache_key(model, B)
+    key = _cache_key(model, B, full)
     dev = next(model.parameters()).device
     dt = next(model.parameters()).dtype
     hit = _COMPILED_STEPS.get(key)
@@ -189,11 +365,12 @@ def compiled_step_for(model, B):
     probe = torch.zeros(B, dtype=torch.long, device=dev)
     states = model.init_static_states(B, device=dev, dtype=dt)
     out = torch.empty(B, model.E.weight.shape[0], device=dev, dtype=torch.float32)
-    for b in [b for b in model.blocks if hasattr(b, "Wf")]:  # PGLR only
-        b.ensure_fused()
+    for b in model.blocks:
+        if hasattr(b, "Wf"):  # PGLR only
+            b.ensure_fused()
     fn = torch.compile(model.forward_step_static, dynamic=False, fullgraph=True)
     with torch.no_grad():  # warmup compile now, not mid-generation
-        fn(probe, states, out)
+        fn(probe, states, out, full)
     _COMPILED_STEPS[key] = (model, fn, states, out)
     return fn, states, out
 
@@ -204,15 +381,7 @@ def staticize_into(model, fn_states, eager_states):
     Returns the static states. The cached buffers are per-(model,B): bucket
     changes re-staticize into the right entry via _compiled_step.
     """
-    fresh = model.staticize_states(eager_states)
-    for dst, src in zip(fn_states, fresh):
-        for k in dst:
-            if torch.is_tensor(dst[k]):
-                dst[k].copy_(src[k])
-            else:
-                for sk in dst[k]:
-                    dst[k][sk].copy_(src[k][sk])
-    return fn_states
+    return _copy_states(fn_states, model.staticize_states(eager_states))
 
 
 def sample_next(logits_1d, temp=0.8, top_k=40, top_p=0.0, rep_penalty=1.0, seen=None):
@@ -380,13 +549,12 @@ def generate_batched(model, tok, prompts, k=1, n=150, temp=0.8, top_k=40, top_p=
         failed = []
         for mi, mode in enumerate(modes):
             try:
-                if mode == "gsample":
+                if mode in ("gsample", "fgsample"):
                     B = len(bucket)
                     effgreedy = greedy or temp <= 0
-                    run, sst, ibuf, nbuf, seenb, slen, tbuf = graphed_sampler_for(
-                        model, B, top_k, top_p, rep_penalty, ctx, temp,
-                        greedy=effgreedy)
-                    staticize_into(model, sst, states)
+                    runner = _SampleRunner(model, B, states, top_k, top_p,
+                                           rep_penalty, ctx, temp, effgreedy,
+                                           backend=mode)
                     brow = [[] for _ in bucket]
                     if n == 0:
                         if info is not None:
@@ -399,13 +567,11 @@ def generate_batched(model, tok, prompts, k=1, n=150, temp=0.8, top_k=40, top_p=
                     t1l = t1.tolist()
                     for r in range(B):
                         brow[r].append(t1l[r])
-                    sampler_seen_init(seenb, slen,
-                                      [idss[i] + brow[r] for r, i in enumerate(bucket)])
+                    runner.reset_seen(
+                        [idss[i] + brow[r] for r, i in enumerate(bucket)])
                     prev = t1
-                    for _ in range(n - 1):
-                        if not effgreedy:
-                            nbuf.uniform_()
-                        prev = run(prev)
+                    for k in range(n - 1):
+                        prev = runner.run(prev, k)
                         toks = prev.tolist()
                         for r in range(B):
                             brow[r].append(toks[r])
@@ -415,39 +581,28 @@ def generate_batched(model, tok, prompts, k=1, n=150, temp=0.8, top_k=40, top_p=
                         info.setdefault("modes", {})[len(bucket)] = mode
                         info.setdefault("fallback_from", []).extend(failed)
                     break
-                if mode == "graph":
-                    replay, sst, sout, ibuf = graphed_step_for(model, len(bucket))
-                    staticize_into(model, sst, states)
-                    cbuf = torch.empty(len(bucket), dtype=torch.long, device=dev)
+                if mode in ("graph", "compiled", "fused"):
+                    runner = _StepRunner(model, len(bucket), states, mode)
 
-                    def step(ids, _r=replay, _b=cbuf):
-                        _b.copy_(ids)
-                        return _r(_b)
-                elif mode == "compiled":
-                    cfn, sst, sout = compiled_step_for(model, len(bucket))
-                    staticize_into(model, sst, states)
-                    cbuf = torch.empty(len(bucket), dtype=torch.long, device=dev)
-
-                    def step(ids, _f=cfn, _s=sst, _o=sout, _b=cbuf):
-                        _b.copy_(ids)
-                        return _f(_b, _s, _o)
+                    def step(ids, j, _r=runner):
+                        return _r.step(ids, j)
                 else:
                     cell = [states]
 
-                    def step(ids, _c=cell, _m=model):
+                    def step(ids, j, _c=cell, _m=model):
                         lg, ns = _m.forward_step(ids, _c[0])
                         _c[0] = ns
                         return lg
                 cur = logits
                 seen = seen0.clone()
                 brow = [[] for _ in bucket]
-                for _ in range(n):
+                for j in range(n):
                     nxt = (cur.argmax(-1) if greedy
                            else sample_next_batch(cur, temp, top_k, top_p,
                                                   rep_penalty, seen))
                     for r in range(len(bucket)):
                         brow[r].append(int(nxt[r]))
-                    cur = step(nxt)
+                    cur = step(nxt, j)
                     if ctx > 0:
                         seen = torch.cat([seen, nxt[:, None]], dim=1)[:, -ctx:]
                 for r, i in enumerate(bucket):
@@ -593,49 +748,185 @@ def generate_lookup(model, tok, prompt, n=150, K=4, ctx=512, prefill_chunk=1024)
     return tok.decode(out), stats
 
 
-def _cache_key(model, B):
+def _cache_key(model, B, full=False):
     dev = next(model.parameters()).device
     dt = next(model.parameters()).dtype
-    return (id(model), B, str(dt), str(dev))
+    return (id(model), B, str(dt), str(dev), bool(full))
 
 
-def _cache_warm(model, B):
-    return _cache_key(model, B) in _COMPILED_STEPS
+def _eager_pos_window(model, eager_states):
+    """(pos0, window) for variant selection: int pos + window or None."""
+    for b, st in zip(model.blocks, eager_states):
+        kv = st.get("kv") if isinstance(st, dict) else None
+        if isinstance(kv, dict) and kv.get("k") is not None and hasattr(b, "attn"):
+            return int(kv.get("pos", 0)), b.attn.window
+    return 0, None
+
+
+def _want_full(pos0, window, step_j):
+    return window is not None and (pos0 + step_j) >= window
+
+
+class _StepRunner:
+    """Static step runner with warm/full switching (graph/fused/compiled).
+
+    step(ids_B, j) -> logits[B,V]. Variants fetched lazily per (model,B);
+    the warm->full switch copies static buffers once (5.4 MB, no sync).
+    First fetch staticizes from the EAGER prefill states.
+    """
+
+    def __init__(self, model, B, eager_states, backend):
+        self.model, self.B = model, B
+        self.eager_states = eager_states
+        self.backend = backend
+        self.pos0, self.window = _eager_pos_window(model, eager_states)
+        self.full_now, self.fn, self.sst, self.sout = None, None, None, None
+        dev = next(model.parameters()).device
+        self.fbuf = torch.empty(B, dtype=torch.long, device=dev)
+
+    def _fetch(self, want):
+        if self.backend == "graph":
+            fn, sst, sout, _ibuf = graphed_step_for(self.model, self.B, want)
+        elif self.backend == "fused":
+            fn, sst, sout, _ibuf = fused_graph_step_for(self.model, self.B, want)
+        else:
+            fn, sst, sout = compiled_step_for(self.model, self.B, want)
+        if self.sst is None:
+            staticize_into(self.model, sst, self.eager_states)
+        else:
+            static_copy_into(sst, self.sst)
+        self.full_now, self.fn, self.sst, self.sout = want, fn, sst, sout
+
+    def step(self, ids, j):
+        want = _want_full(self.pos0, self.window, j)
+        if want != self.full_now:
+            self._fetch(want)
+        if not torch.is_tensor(ids):  # B==1 scalar path
+            self.fbuf.fill_(ids)
+            ids = self.fbuf
+        if self.backend in ("graph", "fused"):
+            return self.fn(ids)
+        self.fbuf.copy_(ids)
+        return self.fn(self.fbuf, self.sst, self.sout)
+
+
+class _SampleRunner:
+    """Static step+sampler runner with warm/full switching (gsample/fgsample).
+
+    run(prev_ids, j) -> tok_buf[B] on GPU (refills noise itself when
+    sampled). First fetch staticizes + inits seen rings from prompts;
+    the switch copies states AND seen/slen (same format both variants).
+    """
+
+    def __init__(self, model, B, eager_states, top_k, top_p,
+                 rep_penalty, ctx, temp, greedy, backend="gsample"):
+        self.model, self.B = model, B
+        self.eager_states = eager_states
+        self.cfg = (top_k, top_p, rep_penalty, ctx, temp, greedy)
+        self.backend = backend
+        self.pos0, self.window = _eager_pos_window(model, eager_states)
+        self.full_now, self.H, self.prompts = None, None, None
+
+    def reset_seen(self, prompt_idss):
+        """Set the seen-ring init prompts (call after t1, before run())."""
+        self.prompts = prompt_idss
+
+    def _fetch(self, want):
+        top_k, top_p, rep_penalty, ctx, temp, greedy = self.cfg
+        mk = fused_gsample_for if self.backend == "fgsample" else graphed_sampler_for
+        H = mk(self.model, self.B, top_k, top_p,
+               rep_penalty, ctx, temp, greedy, want)
+        run, sst, ibuf, nbuf, seen, slen, tbuf = H
+        if self.H is None:
+            staticize_into(self.model, sst, self.eager_states)
+            sampler_seen_init(seen, slen, self.prompts)
+        else:
+            _, osst, _oib, _onb, oseen, oslen, _otb = self.H
+            static_copy_into(sst, osst)
+            seen.copy_(oseen)
+            slen.copy_(oslen)
+        self.full_now, self.H = want, H
+
+    def run(self, prev, j):
+        want = _want_full(self.pos0, self.window, j)
+        if want != self.full_now:
+            self._fetch(want)
+        run, sst, ibuf, nbuf, seen, slen, tbuf = self.H
+        if not self.cfg[5]:
+            nbuf.uniform_()
+        return run(prev)
+
+
+def _copy_states(dst_states, src_states):
+    for dst, src in zip(dst_states, src_states):
+        for k in dst:
+            if torch.is_tensor(dst[k]):
+                dst[k].copy_(src[k])
+            else:
+                for sk in dst[k]:
+                    dst[k][sk].copy_(src[k][sk])
+    return dst_states
+
+
+def static_copy_into(dst_states, src_states):
+    """Copy static buffers to static buffers (same format): the warm->full
+    variant switch. One 5.4 MB memcpy per stream, no host sync."""
+    return _copy_states(dst_states, src_states)
 
 
 def _mode_order(model, B, tokens, use_compile):
     """Decode modes to try in order; first success wins, eager is exact.
 
-    None = auto (measured 2026-12-07, re-measure before changing):
-      CUDA: gsample first (step+sampler in one graph, ~0.1 s capture),
-        then graph, inductor when amortized (cache warm or tokens >= 1000),
-        eager last. CPU fp32 B=1: inductor when amortized, else eager.
+    None = auto (measured 2026-12-07, re-measure before changing). Graphs
+    (~0.1-0.25 s capture) are always worth trying on CUDA; inductor
+    modes join only amortized (compiled: tokens >= 1000, fused: >= 15000,
+    or forced, or a warmed server reusing the cache):
+      CUDA: fgsample?, gsample, fused?, graph, compiled?, eager
+        (? = iff forced or tokens >= 1000). fgsample/fused = inductor +
+        manual graphs (fastest: B=1 bf16 828 greedy-tight); gsample/graph
+        = plain capture; compiled = inductor, no capture.
+      CPU fp32 B=1: compiled iff amortized, else eager.
       CPU everywhere else: eager (inductor is 2.5-12x slower there).
-    True = force the best non-eager mode. False = eager only.
+    True = force all non-eager modes (pay warmups knowingly: long runs,
+    warmed servers). False = eager only.
     """
     if use_compile is False:
         return ["eager"]
     dev = next(model.parameters()).device
     dt = next(model.parameters()).dtype
     forced = use_compile is True
+    # Inductor warmup is ~3 s (compiled) / ~10 s (fused cold), so fused
+    # modes need n*B >= 15000 to amortize one-shot; plain graphs (~0.2 s)
+    # are always worth trying on CUDA. Servers/RFT warm explicitly once
+    # (call the *_for constructors at startup) and reuse across calls.
+    fused_ok = forced or tokens >= 15000
+    comp_ok = forced or tokens >= 1000
     if dev.type == "cuda":
-        modes = ["gsample", "graph"]
-        if forced or _cache_warm(model, B) or tokens >= 1000:
+        modes = []
+        if fused_ok:
+            modes.append("fgsample")
+        modes.append("gsample")
+        if fused_ok:
+            modes.append("fused")
+        modes.append("graph")
+        if comp_ok:
             modes.append("compiled")
-        return modes + ["eager"]
-    if B == 1 and dt == torch.float32 and (
-            forced or _cache_warm(model, B) or tokens >= 1000):
+        modes.append("eager")
+        return modes
+    if B == 1 and dt == torch.float32 and comp_ok:
         return ["compiled", "eager"]
     return ["eager"]
 
 
 def _sample_loop(out, n, ctx, logits, step, temp, top_k, top_p, rep_penalty):
-    """Run the sampling loop on list `out` (mutated): sample, step, repeat."""
+    """Run the sampling loop on list `out` (mutated): sample, step, repeat.
+    step(tok, j) advances and returns next logits (j = decode step index,
+    for warm/full variant selection inside static runners)."""
     cur = logits
-    for _ in range(n):
+    for j in range(n):
         hist = out[-ctx:] if ctx > 0 else []
         out.append(sample_next(cur[0], temp, top_k, top_p, rep_penalty, hist))
-        cur = step(out[-1])
+        cur = step(out[-1], j)
     return out
 
 
@@ -687,11 +978,10 @@ def generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
     failed = []
     for mi, mode in enumerate(modes):
         try:
-            if mode == "gsample":
-                run, sst, ibuf, nbuf, seenb, slen, tbuf = graphed_sampler_for(
-                    model, 1, top_k, top_p, rep_penalty, ctx, temp,
-                    greedy=(temp <= 0))
-                staticize_into(model, sst, states)
+            if mode in ("gsample", "fgsample"):
+                runner = _SampleRunner(model, 1, states, top_k, top_p,
+                                       rep_penalty, ctx, temp, temp <= 0,
+                                       backend=mode)
                 res = list(out)
                 if n == 0:
                     if info is not None:
@@ -701,38 +991,25 @@ def generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
                 res.append(sample_next(logits[0], temp, top_k, top_p,
                                        rep_penalty,
                                        res[-ctx:] if ctx > 0 else []))
-                sampler_seen_init(seenb, slen, [res])
+                runner.reset_seen([res])
                 prev = torch.tensor([res[-1]], dtype=torch.long, device=dev)
-                for _ in range(n - 1):
-                    if temp > 0:
-                        nbuf.uniform_()
-                    prev = run(prev)
+                for k in range(n - 1):
+                    prev = runner.run(prev, k)
                     res.append(int(prev[0].item()))
                 if info is not None:
                     info["mode"] = mode
                     info["fallback_from"] = failed
                 return tok.decode(res)
-            if mode == "graph":
-                replay, sst, sout, ibuf = graphed_step_for(model, 1)
-                staticize_into(model, sst, states)
-                fbuf = torch.empty(1, dtype=torch.long, device=dev)
+            if mode in ("graph", "compiled", "fused"):
+                runner = _StepRunner(model, 1, states, mode)
 
-                def step(t, _r=replay, _b=fbuf):
-                    _b.fill_(t)
-                    return _r(_b)
-            elif mode == "compiled":
-                fn, sst, sout = compiled_step_for(model, 1)
-                staticize_into(model, sst, states)
-                fbuf = torch.empty(1, dtype=torch.long, device=dev)
-
-                def step(t, _f=fn, _s=sst, _o=sout, _b=fbuf):
-                    _b.fill_(t)
-                    return _f(_b, _s, _o)
+                def step(t, j, _r=runner):
+                    return _r.step(t, j)
             else:
                 cell = [states]
                 fbuf = torch.empty(1, dtype=torch.long, device=dev)
 
-                def step(t, _c=cell, _m=model, _b=fbuf):
+                def step(t, j, _c=cell, _m=model, _b=fbuf):
                     _b.fill_(t)
                     lg, ns = _m.forward_step(_b, _c[0])
                     _c[0] = ns

@@ -238,11 +238,8 @@ class ProcBlock(nn.Module):
         precomputed pair (attribute reads trace as graph inputs; the lazy
         key uses data_ptr, which dynamo cannot trace). ensure_fused()
         refreshes it - every compile/capture warmup calls it, so traced
-        code always sees fresh weights. Inference step paths only;
-        training keeps the 4-linears autograd graph. Numerics: same row
-        dots as 4 linears (~1e-6 assoc; Triton variant in
-        data/attic/fusegate_report.md shaves another ~10-20% and stays
-        the documented next step)."""
+        code always sees fresh weights. PGLR blocks only. Numerics:
+        bit-exact (0.0 unit diff)."""
         if torch.compiler.is_compiling():
             try:
                 return self._fW, self._fb
@@ -286,7 +283,7 @@ class ProcBlock(nn.Module):
         matching dtype/placement), no Python-int positions."""
         xn = self.n1(x)
         w = torch.cat([st["conv"], xn.unsqueeze(1)], dim=1)  # fixed [B,k,D], ephemeral
-        Wt = self.conv.weight.squeeze(1).transpose(0, 1)     # [k,D]
+        Wt = self.conv.weight.squeeze(1).transpose(0, 1)     # [k,D], views (free)
         c = (w * Wt).sum(1)
         if self.conv.bias is not None:
             c = c + self.conv.bias
@@ -527,33 +524,40 @@ class SlidingWindowAttn(nn.Module):
         """Fixed-address KV ring + 0-d tensor pos, built ONCE per stream.
 
         k/v are the FULL window, preallocated; decode writes slot pos%window
-        in place. Same bytes as the eager cache at full window (the 5.4 MB
-        state figure is unchanged - this only fixes the addresses)."""
+        in place. mask is a preallocated [1,1,1,W] validity bitmap, flipped
+        one slot per step while the window fills (no arange/remainder).
+        Same bytes as the eager cache at full window (the 5.4 MB state
+        figure is unchanged - this only fixes the addresses)."""
         kw = {} if device is None else {"device": device}
         dt = dtype or torch.float32
         return {"k": torch.zeros(B, self.heads, self.window, self.dh, dtype=dt, **kw),
                 "v": torch.zeros(B, self.heads, self.window, self.dh, dtype=dt, **kw),
-                "pos": torch.zeros((), dtype=torch.long, **kw)}
+                "pos": torch.zeros((), dtype=torch.long, **kw),
+                "mask": torch.zeros(1, 1, 1, self.window, dtype=torch.bool, **kw)}
 
-    def forward_step_static(self, x, st):
+    def forward_step_static(self, x, st, full=False):
         """One token on the KV ring: no cat/realloc, no Python-int pos.
 
-        The mask is rebuilt from the 0-d pos tensor inside the graph
-        (d = ring distance to newest < filled length), so every shape is
-        static and no host sync is needed. Ring slot j holds the newest
-        absolute position q with q%window == j; the mask admits exactly the
-        written slots (verified against the eager path in §staticize)."""
+        full=False (window still filling): flip one mask slot per step, run
+        SDPA under the bitmap. full=True (pos >= window: every slot valid):
+        skip the mask entirely (attn_mask=None takes the fused SDPA path,
+        ~2.5x the masked call). full is a capture-time constant: callers
+        capture/select by KNOWN position (staticize pos + step index), so no
+        host sync is ever needed. Ring slot j holds the newest absolute
+        position q with q%window == j (keys carry absolute RoPE, so slot
+        order is irrelevant once full)."""
         B, D = x.shape
         pos = st["pos"]
         q, k, v = self._qkv_rope(x.unsqueeze(1), pos)  # [B,H,1,dh], pos is a tensor
         idx = torch.remainder(pos, self.window).reshape(1)
         st["k"].index_copy_(2, idx, k)
         st["v"].index_copy_(2, idx, v)
-        j = torch.arange(self.window, device=x.device)
-        d = torch.remainder(pos - j, self.window)
-        mask = d < torch.clamp(pos + 1, max=self.window)  # causal + window
-        y = F.scaled_dot_product_attention(q, st["k"], st["v"],
-                                           attn_mask=mask.view(1, 1, 1, -1))
+        if full:
+            y = F.scaled_dot_product_attention(q, st["k"], st["v"])
+        else:
+            st["mask"].index_fill_(3, idx, True)
+            y = F.scaled_dot_product_attention(q, st["k"], st["v"],
+                                               attn_mask=st["mask"])
         st["pos"].add_(1)
         return self.Wo(y.transpose(1, 2).reshape(B, D))
 
@@ -777,16 +781,16 @@ class HybridBlock(ProcBlock):
                                     self.n1.w.shape[0], dtype=dt, **kw),
                 "kv": self.attn.init_static_state(B, device=device, dtype=dt)}
 
-    def forward_step_static(self, x, st):
+    def forward_step_static(self, x, st, full=False):
         """One token, fixed addresses (see ProcBlock.forward_step_static)."""
         xn = self.n1(x)
         w = torch.cat([st["conv"], xn.unsqueeze(1)], dim=1)
-        Wt = self.conv.weight.squeeze(1).transpose(0, 1)     # [k,D]
+        Wt = self.conv.weight.squeeze(1).transpose(0, 1)     # [k,D], views (free)
         c = (w * Wt).sum(1)
         if self.conv.bias is not None:
             c = c + self.conv.bias
         h = x + c * 0.5
-        y = self.attn.forward_step_static(self.n2(h), st["kv"])
+        y = self.attn.forward_step_static(self.n2(h), st["kv"], full)
         out = h + self.Wv(y)
         m = self.n4(out)
         out = out + self.W2(F.silu(self.W1(m)))
@@ -936,11 +940,14 @@ class ProcLM(nn.Module):
                 k = torch.zeros(ek.shape[0], ek.shape[1], b.attn.window, ek.shape[3],
                                 dtype=dt, device=dev)
                 v = torch.zeros_like(k)
+                mask = torch.zeros(1, 1, 1, b.attn.window, dtype=torch.bool,
+                                   device=dev)
                 if S:
                     slots = ((epos - S + torch.arange(S, device=dev)) % b.attn.window)
                     k.index_copy_(2, slots, ek.to(dtype=dt, device=dev))
                     v.index_copy_(2, slots, ev.to(dtype=dt, device=dev))
-                kv = {"k": k, "v": v,
+                    mask.index_fill_(3, slots, True)
+                kv = {"k": k, "v": v, "mask": mask,
                       "pos": torch.zeros((), dtype=torch.long, device=dev).add_(epos)}
                 out.append({"conv": st["conv"].to(dtype=dt, device=dev).clone(), "kv": kv})
             else:
@@ -949,16 +956,22 @@ class ProcLM(nn.Module):
                             for k_, v_ in st.items()})
         return out
 
-    def forward_step_static(self, ids, states, out):
+    def forward_step_static(self, ids, states, out, full=False):
         """Compiled-region decode body: ids [B] -> out [B,vocab] (in place).
 
         states: static buffers (init_static_states or staticize_states).
+        full: capture-time constant - True iff ALL positions in this call
+        have pos >= window (KV ring completely valid), letting attention
+        skip the mask (attn_mask=None, ~2.5x). Callers select by KNOWN
+        position (staticize pos + step index); NEVER True while any slot
+        is empty (the model would read zeros). PGLR blocks ignore it.
         No None checks, no realloc, no host sync - this is what gets compiled
         (torch.compile) or captured (CUDA graphs). Sampling stays outside:
         the caller reads `out`, draws, and feeds the next ids buffer."""
         x = self.E(ids)
         for b, st in zip(self.blocks, states):
-            x = b.forward_step_static(x, st)
+            x = (b.forward_step_static(x, st, full) if isinstance(b, HybridBlock)
+                 else b.forward_step_static(x, st))
         out.copy_(self.unembed(self.nout(x)))
         return out
 
