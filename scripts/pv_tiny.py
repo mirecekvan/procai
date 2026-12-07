@@ -187,11 +187,32 @@ def exact_direct(comp_ids, ans, maxlen=8):
     return got == ans
 
 
+def teacher_forced_digits(model, prompt, comp, use_s, dev):
+    """Computation WITHOUT emission: teacher-force the gold prefix, score each
+    completion digit. Separates 'can it compute columns' from 'can it emit
+    long traces'. PVG arm uses train-style s (gold); control uses EMPTY."""
+    full = prompt + comp
+    ids = torch.tensor([full], device=dev)
+    if use_s:
+        s = s_prompt(prompt) + s_completion_gold(comp, None, True)
+        logits, _ = model.forward_pvg(ids, torch.tensor([s], device=dev))
+    else:
+        logits = model(ids)
+    pred = logits[0].argmax(-1).tolist()
+    ok = tot = 0
+    for j, t in enumerate(comp):
+        if is_digit(t):
+            tot += 1
+            ok += pred[len(prompt) + j - 1] == t if len(prompt) + j - 1 >= 0 else False
+    return ok / max(1, tot)
+
+
 @torch.no_grad()
-def evaluate(model, n, lo, hi, dev, tag=""):
+def evaluate(model, n, lo, hi, dev, tag="", use_s=False):
+    """(col, direct-L, direct-oracle, Lacc, col-shuffled) exact-match + sub splits."""
     """(col, direct-L, direct-oracle, Lacc, col-shuffled) exact-match + sub splits."""
     rng = random.Random(999 if tag == "ood" else 777)
-    res = {"col": [], "dirL": [], "dirO": [], "L": [], "colsh": [], "part": [], "colE": [], "partE": []}
+    res = {"col": [], "dirL": [], "dirO": [], "L": [], "colsh": [], "part": [], "colE": [], "partE": [], "tf": []}
     for _ in range(n):
         for column in (True, False):
             prompt, comp, ans, sub = gen_row(rng, lo, hi, column)
@@ -205,6 +226,7 @@ def evaluate(model, n, lo, hi, dev, tag=""):
                 eout = generate(model, prompt, lambda ot: EMPTY_S, dev, 80)
                 res["colE"].append((exact_after_A(eout, ans), sub))
                 res["partE"].append(partial_after_A(eout, ans, comp) + (sub,))
+                res["tf"].append((teacher_forced_digits(model, prompt, comp, use_s, dev), sub))
             else:
                 ids = torch.tensor([prompt], device=dev)
                 sp = torch.tensor([s_prompt(prompt)], device=dev)
@@ -303,8 +325,8 @@ def main():
                 L = torch.tensor([r[5] for r in rows], device=dev)
                 (ce + F.cross_entropy(llen, L)).backward()
                 opt.step()
-            ev_in = evaluate(model, args.eval_n, 0, 999, dev, tag="in")
-            ev_ood = evaluate(model, args.eval_n, 1000, 999999, dev, tag="ood")
+            ev_in = evaluate(model, args.eval_n, 0, 999, dev, tag="in", use_s=use_s)
+            ev_ood = evaluate(model, args.eval_n, 1000, 999999, dev, tag="ood", use_s=use_s)
             mean = lambda xs: sum(h for h, _ in xs) / max(1, len(xs))
             submean = lambda xs: sum(h for h, s in xs if s) / max(1, sum(1 for _, s in xs if s))
             row = {"col_in": mean(ev_in["col"]), "dir_in": mean(ev_in["dirL"]),
@@ -317,6 +339,8 @@ def main():
                    "part_d_in": sum(d for d, _, _ in ev_in["part"]) / max(1, len(ev_in["part"])),
                    "part_c_in": sum(c for _, c, _ in ev_in["part"]) / max(1, len(ev_in["part"])),
                    "colE_ood": mean(ev_ood["colE"]), "colE_in": mean(ev_in["colE"]),
+                   "tf_in": sum(h for h, _ in ev_in["tf"]) / max(1, len(ev_in["tf"])),
+                   "tf_ood": sum(h for h, _ in ev_ood["tf"]) / max(1, len(ev_ood["tf"])),
                    "partE_d_in": sum(d for d, _, _ in ev_in["partE"]) / max(1, len(ev_in["partE"])),
                    "partE_c_in": sum(c for _, c, _ in ev_in["partE"]) / max(1, len(ev_in["partE"]))}
             results[arm].append((seed, row))
@@ -325,7 +349,8 @@ def main():
                   f"ood_dirO={row['dirO_ood']:.3f} L={row['L_ood']:.2f} "
                   f"shuf={row['colsh_ood']:.3f} partD={row['part_d_ood']:.2f}/{row['part_d_in']:.2f} "
                   f"partC={row['part_c_ood']:.2f}/{row['part_c_in']:.2f} "
-                  f"EmptyGen={row['colE_in']:.3f}/{row['partE_c_in']:.2f} ({time.time()-t0:.0f}s)", flush=True)
+                  f"EmptyGen={row['colE_in']:.3f}/{row['partE_c_in']:.2f} "
+                  f"TF={row['tf_ood']:.2f}/{row['tf_in']:.2f} ({time.time()-t0:.0f}s)", flush=True)
     v, g, d, k, l = verdict(results)
     print(f"=== verdict: {v} (gain={g:+.3f} drop={d:+.3f} shuffled-keep={k:.0%} L={l:.2f}) ===")
     os.makedirs("logs", exist_ok=True)
