@@ -57,7 +57,7 @@ def main():
     tp = fp = fn = tw = tt = 0
     shown = 0
     for it in items:
-        raw = ledger_answer(model, tok, v4_prompt(it["q"]), args.device)
+        raw = ledger_answer(model, tok, v4_prompt(it["q"]), args.device, stop=False)
         abst_ok, ans_ok = score_abs(first_terminal(raw), it["gold"], it["kind"])
         if abst_ok is not None:
             if abst_ok:

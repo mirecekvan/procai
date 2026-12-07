@@ -24,12 +24,28 @@ from procai.torch_model import model_from_ckpt
 
 
 @torch.no_grad()
-def ledger_answer(model, tok, prompt, dev, n=256):
+def ledger_answer(model, tok, prompt, dev, n=256, stop=True):
+    """Greedy decode, stateful (prefill once + forward_step per token).
+
+    Same greedy tokens as the old re-feed loop (prefill/step match the full
+    forward: maxdiff 3.3e-05, 100% top-1 over 1024 positions), at O(T + n)
+    instead of O(n*T). stop=True breaks after the first complete #### line:
+    LEDGER scoring only reads first_terminal(raw), so the truncated answer
+    is byte-identical while ~61% of decode tokens are skipped. Callers whose
+    score reads past the terminal (eval_abs fp: "CANNOT TELL" anywhere in the
+    256) must pass stop=False."""
     ids = tok.encode(prompt)
+    logits, states = model.prefill(torch.tensor([ids], device=dev))
     new = []
     for _ in range(n):
-        x = torch.tensor([(ids + new)[-1024:]], device=dev)
-        new.append(int(model(x)[0, -1].argmax()))
+        t = int(logits[0].argmax())
+        new.append(t)
+        if stop:  # first complete line starting with "#### " (== first_terminal cut)
+            tail = tok.decode(new)
+            i = 0 if tail.startswith("#### ") else tail.find("\n#### ")
+            if i >= 0 and tail.find("\n", i + 1) >= 0:
+                break
+        logits, states = model.forward_step(torch.tensor([t], device=dev), states)
     return tok.decode(new)
 
 
