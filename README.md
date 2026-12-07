@@ -44,7 +44,7 @@ python scripts/state_demo.py --ckpt release/procai_v3_1_bf16.pt --prompt "The hi
 | parameters | 93.0M (16 blocks: 14 recurrent + 2 sliding-window attention, `d=640`, vocab 12k) |
 | training | 120,000 steps from scratch (1.97B tokens), then 14,500 continuation steps (0.24B tokens) on synthetic tasks + replay |
 | decode, CPU (i7-11800H) | ~60-80 tok/s one conversation, ~1,000 tok/s batched (B=128, sampled) |
-| decode, GPU (3070 Laptop) | ~170 tok/s one conversation (~380 with CUDA graphs), ~4,000 tok/s batched (B=128, sampled; ~6,500 greedy) |
+| decode, GPU (3070 Laptop) | ~170 tok/s one conversation (~390 with CUDA graphs, ~590 in 16-bit), ~11,000 tok/s batched (B=128; ~15,000 in bf16) |
 | prompt prefill | 1M tokens in ~47 s on the GPU, under 1 GiB of memory |
 | state per conversation | ~1.35M numbers (~5.4 MB), independent of length: save, restore and fork it (`docs/USAGE.md`) |
 
