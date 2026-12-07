@@ -782,7 +782,7 @@ def _generate_lookup_graphed(model, tok, prompt, n=150, K=4, ctx=512,
     model.eval()
     if not ids:
         return tok.decode(out), stats
-    K = min(max(int(K), 2), 4)
+    K = min(max(int(K), 2), 8)
     t = torch.tensor([ids], dtype=torch.long, device=dev)
     if prefill_chunk and hasattr(model, "prefill"):
         logits, states = model.prefill(t, None, chunk=prefill_chunk)
@@ -942,7 +942,7 @@ def verify_graph_for(model, B, K):
     """
     if not next(model.parameters()).is_cuda:
         raise RuntimeError("CUDA graphs need CUDA")
-    assert 2 <= K <= 4, f"verify graphs exist for K=2..4, got {K}"
+    assert 2 <= K <= 8, f"verify graphs exist for K=2..8, got {K}"
     key = (_cache_key(model, B), K)
     hit = _VERIFY_GRAPHS.get(key)
     if hit is not None:
