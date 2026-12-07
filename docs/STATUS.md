@@ -19,9 +19,9 @@ measured on v3; GPU decode re-measured on the v3.1 release).
 | training speed | **~8.0k tok/s** steady on the 3070 (2.05 s/step, flat from step 0 to 120000), ~68.3 h of pure step time, ~4 days wall clock (2026-09-18 16:59 -> 2026-09-22) with 41 resumes; default 80 W power limit |
 | **VAL loss** | **2.111 (ppl 8.26)** on the frozen val split - 3.928 at step 1k |
 | **53-task eval** | **18 / 53** (arith 1/8, arith2 0/6, fact 6/14, seq 7/10, common 1/7, recall 3/8) |
-| CPU speed | 60 tok/s one conversation (83 with `--dtype bf16`), **1,500 tok/s batched at B=128**; 21 tok/s re-feeding the growing context |
-| GPU speed | ~180 tok/s one conversation, **~12,000 tok/s batched at B=128** (`chat.py --device cuda --k N`) |
-| prompt prefill | 2.5k tok/s CPU, **21k tok/s fp32 / 43k tok/s bf16 on the 3070** (chunked parallel, 1M tokens in 47 s / 23 s, 0.5 GiB peak) |
+| CPU speed | ~100 tok/s one conversation (max-perf), **~1,000 tok/s batched at B=128 sampled** (v3.1 weights, Dec 2026); 21 tok/s re-feeding the growing context |
+| GPU speed | ~340 fp32 / ~430 bf16 tok/s one conversation (graphs+sampler), **~10k / ~24k tok/s batched at B=128** (`chat.py --device cuda --k N`) |
+| prompt prefill | ~1.5k tok/s CPU, **22-24k tok/s fp32 on the 3070** (chunked parallel, 1M tokens in ~47 s, 0.5 GiB peak); bf16 prefill unmeasured on current code |
 | hardware | RTX 3070 Laptop 8GB (train) + i7-11800H 8C/16T (inference), 16GB RAM |
 
 `checkpoints/procai_v3_best.pt` is the best-VAL copy made by the watcher:
