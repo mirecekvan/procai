@@ -1,5 +1,4 @@
 """Shared sampling helpers (torch): top-k + top-p (nucleus) + repetition penalty."""
-import numpy as onp
 import torch
 
 # Cache of compiled static decode steps: key (id(model), B, dtype, device).
@@ -9,6 +8,43 @@ import torch
 # raises to the caller, whose contract is to fall back to the eager loop.
 _COMPILED_STEPS = {}
 _FALLBACK_WARNED = False
+# Captured CUDA graphs: key _cache_key(model, B) -> (model, replay, states,
+# out, ids_buf). Capture costs ~0.1 s (a few warmup replays, no inductor),
+# so unlike torch.compile it pays from the first tokens. CUDA-only.
+_GRAPHS = {}
+
+
+def graphed_step_for(model, B):
+    """Captured CUDA-graph decode step for this (model, B).
+
+    Returns (replay, states, out, ids_buf): copy next ids into ids_buf,
+    call replay(), read logits from out. Raises on any failure (non-CUDA,
+    capture error) - callers MUST fall back (compiled, then eager).
+    """
+    if not next(model.parameters()).is_cuda:
+        raise RuntimeError("CUDA graphs need CUDA")
+    key = _cache_key(model, B)
+    hit = _GRAPHS.get(key)
+    if hit is not None:
+        return hit[1], hit[2], hit[3], hit[4]
+    dev = next(model.parameters()).device
+    dt = next(model.parameters()).dtype
+    states = model.init_static_states(B, device=dev, dtype=dt)
+    out = torch.empty(B, model.E.weight.shape[0], device=dev, dtype=torch.float32)
+    ids_buf = torch.zeros(B, dtype=torch.long, device=dev)
+    for _ in range(5):  # warmup (caches, autotune) outside capture
+        model.forward_step_static(ids_buf, states, out)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        model.forward_step_static(ids_buf, states, out)
+
+    def replay(new_ids):
+        ids_buf.copy_(new_ids)
+        g.replay()
+        return out
+
+    _GRAPHS[key] = (model, replay, states, out, ids_buf)
+    return replay, states, out, ids_buf
 
 
 def compiled_step_for(model, B):
@@ -54,45 +90,48 @@ def staticize_into(model, fn_states, eager_states):
 
 
 def sample_next(logits_1d, temp=0.8, top_k=40, top_p=0.0, rep_penalty=1.0, seen=None):
-    """logits_1d: [V] torch tensor. Returns int token id. temp<=0 means greedy."""
+    """logits_1d: [V] torch tensor. Returns int token id. temp<=0 means greedy.
+
+    Draws on-device in support space (never materializes full-V sampling):
+    same distribution as the old scatter+full-softmax+multinomial (proven by
+    20k-draw TV test at the noise floor), one .item() per call. The random
+    stream differs from numpy-based callers - same distribution, other draws.
+    """
     if top_k is not None and top_k < 0:
         raise ValueError(f"top_k must be >= 0, got {top_k}")
     if temp <= 0:
         return int(torch.argmax(logits_1d))
     l = logits_1d.float() / max(temp, 1e-6)
+    V = l.numel()
     if rep_penalty != 1.0 and seen is not None and len(seen):
         # no dedup needed: vals is read BEFORE the write, so repeated ids all
         # compute the same corrected value (duplicate writes are identical)
         seen = torch.as_tensor(seen, dtype=torch.long, device=l.device)
-        seen = seen[(seen >= 0) & (seen < l.numel())]
+        seen = seen[(seen >= 0) & (seen < V)]
         vals = l[seen]
         l[seen] = torch.where(vals > 0, vals / rep_penalty, vals * rep_penalty)
-    if top_k and top_k < l.numel():
+    if top_k and top_k < V:
         v, ix = torch.topk(l, top_k)
         if top_p and 0.0 < top_p < 1.0:
             order = torch.argsort(v, descending=True)
-            sv = v[order]
-            cp = torch.cumsum(torch.softmax(sv, -1), -1)
-            k = int((cp > top_p).nonzero()[0]) + 1 if (cp > top_p).any() else top_k
-            keep = ix[order[:k]]
-            m = torch.full_like(l, float("-inf"))
-            m[keep] = l[keep]
-            l = m
+            cp = torch.softmax(v[order], -1).cumsum(-1)
+            over = cp > top_p  # the first id over the cut is KEPT
+            keep = ~(over & torch.cat(
+                [torch.zeros(1, dtype=torch.bool, device=l.device), over[:-1]]))
+            srt = order[keep]
+            ids, sv = ix[srt], v[srt]
         else:
-            m = torch.full_like(l, float("-inf"))
-            m[ix] = v
-            l = m
-    elif top_p and 0.0 < top_p < 1.0:
+            ids, sv = ix, v
+        return int(ids[torch.multinomial(torch.softmax(sv, -1), 1).squeeze(0)])
+    if top_p and 0.0 < top_p < 1.0:
         sv, six = torch.sort(l, descending=True)
         cp = torch.cumsum(torch.softmax(sv, -1), -1)
-        cut = (cp > top_p).nonzero()
-        if cut.numel():
-            k = int(cut[0]) + 1
-            m = torch.full_like(l, float("-inf"))
-            m[six[:k]] = l[six[:k]]
-            l = m
-    p = torch.softmax(l, -1).cpu().numpy()
-    return int(onp.random.choice(len(p), p=p))
+        over = cp > top_p
+        keep = ~(over & torch.cat(
+            [torch.zeros(1, dtype=torch.bool, device=l.device), over[:-1]]))
+        ids = six[keep]
+        return int(ids[torch.multinomial(torch.softmax(l[ids], -1), 1).squeeze(0)])
+    return int(torch.multinomial(torch.softmax(l, -1), 1).squeeze(0))
 
 
 def sample_next_batch(logits, temp=0.8, top_k=40, top_p=0.0, rep_penalty=1.0, seen=None):
@@ -187,7 +226,7 @@ def generate_batched(model, tok, prompts, k=1, n=150, temp=0.8, top_k=40, top_p=
     is bucketed internally; the outputs come back in the input order.
 
     use_compile (default: auto per bucket - compile strictly where
-    measured faster, see _compile_auto): each bucket decodes through the
+    measured faster, see _mode_order): each bucket decodes through the
     compiled static step (cached per bucket width) where it wins; any
     failure falls back to the eager loop with identical tokens.
     """
@@ -209,36 +248,54 @@ def generate_batched(model, tok, prompts, k=1, n=150, temp=0.8, top_k=40, top_p=
             logits, states = None, None
             for j in range(t.shape[1]):
                 logits, states = model.forward_step(t[:, j], states)
-        seen = t[:, -ctx:].clone() if ctx > 0 else t[:, 0:0].clone()
-        want_c = (_compile_auto(model, len(bucket), n * len(bucket))
-                  if use_compile is None else use_compile)
-        if want_c:
+        seen0 = t[:, -ctx:].clone() if ctx > 0 else t[:, 0:0].clone()
+        modes = _mode_order(model, len(bucket), n * len(bucket), use_compile)
+        for mi, mode in enumerate(modes):
             try:
-                cfn, csst, csout = compiled_step_for(model, len(bucket))
-                staticize_into(model, csst, states)
-                cbuf = torch.empty(len(bucket), dtype=torch.long, device=dev)
+                if mode == "graph":
+                    replay, sst, sout, ibuf = graphed_step_for(model, len(bucket))
+                    staticize_into(model, sst, states)
+                    cbuf = torch.empty(len(bucket), dtype=torch.long, device=dev)
+
+                    def step(ids, _r=replay, _b=cbuf):
+                        _b.copy_(ids)
+                        return _r(_b)
+                elif mode == "compiled":
+                    cfn, sst, sout = compiled_step_for(model, len(bucket))
+                    staticize_into(model, sst, states)
+                    cbuf = torch.empty(len(bucket), dtype=torch.long, device=dev)
+
+                    def step(ids, _f=cfn, _s=sst, _o=sout, _b=cbuf):
+                        _b.copy_(ids)
+                        return _f(_b, _s, _o)
+                else:
+                    cell = [states]
+
+                    def step(ids, _c=cell, _m=model):
+                        lg, ns = _m.forward_step(ids, _c[0])
+                        _c[0] = ns
+                        return lg
                 cur = logits
+                seen = seen0.clone()
+                brow = [[] for _ in bucket]
                 for _ in range(n):
                     nxt = (cur.argmax(-1) if greedy
                            else sample_next_batch(cur, temp, top_k, top_p,
                                                   rep_penalty, seen))
-                    for r, i in enumerate(bucket):
-                        outs[i].append(int(nxt[r]))
-                    cbuf.copy_(nxt)
-                    cur = cfn(cbuf, csst, csout)
+                    for r in range(len(bucket)):
+                        brow[r].append(int(nxt[r]))
+                    cur = step(nxt)
                     if ctx > 0:
                         seen = torch.cat([seen, nxt[:, None]], dim=1)[:, -ctx:]
-                continue
+                for r, i in enumerate(bucket):
+                    outs[i].extend(brow[r])
+                break
             except Exception:
-                _note_fallback("generate_batched")
-        for _ in range(n):
-            nxt = (logits.argmax(-1) if greedy
-                   else sample_next_batch(logits, temp, top_k, top_p, rep_penalty, seen))
-            for r, i in enumerate(bucket):
-                outs[i].append(int(nxt[r]))
-            logits, states = model.forward_step(nxt, states)
-            if ctx > 0:
-                seen = torch.cat([seen, nxt[:, None]], dim=1)[:, -ctx:]
+                if mi == 0:
+                    _note_fallback("generate_batched")
+                if mi == len(modes) - 1:
+                    raise
+                continue
     return [tok.decode(o) for o in outs]
 
 
@@ -379,28 +436,42 @@ def _cache_warm(model, B):
     return _cache_key(model, B) in _COMPILED_STEPS
 
 
-def _compile_auto(model, B, tokens=0):
-    """Default compile policy, measured 2026-12-07 (do not guess, re-measure).
+def _mode_order(model, B, tokens, use_compile):
+    """Decode modes to try in order; first success wins, eager is exact.
 
-    Two gates, both must pass:
-    1. PROVEN FASTER here: CUDA fp32 B=1 (174 -> 357), CUDA 16-bit always
-       (B=1: 183 -> 430; B=128 bf16: 14.7k -> 19.1k), CPU fp32 B=1
-       (79 -> 98). Everywhere else eager wins (CPU bf16 100 vs 7!,
-       CPU B=128 1071 vs 389, CUDA fp32 B=128 10.8k vs 8.5k).
-    2. AMORTIZED: warmup costs ~3 s (dynamo+inductor, not effectively
-       cached across processes), so one-shot calls compile only when
-       tokens >= 1000 (~3 ms saved/token). Servers warm once at startup
-       (call compiled_step_for) and every later call reuses the cache.
+    None = auto (measured 2026-12-07, re-measure before changing):
+      CUDA: graphs first (~0.1 s capture, best everywhere: B=1 fp32 391,
+        bf16 588; B=128 fp32 12.5k, bf16 33.3k), inductor when amortized
+        (cache warm or tokens >= 1000), eager last.
+      CPU fp32 B=1: inductor when amortized (79 -> 98), else eager.
+      CPU everywhere else: eager (inductor is 2.5-12x slower there).
+    True = force the best non-eager mode (graph on CUDA, inductor on CPU
+    where proven - never a proven-slower mode). False = eager only.
     """
+    if use_compile is False:
+        return ["eager"]
     dev = next(model.parameters()).device
     dt = next(model.parameters()).dtype
-    if B == 1:
-        proven = dt == torch.float32 or dev.type == "cuda"
-    else:
-        proven = dev.type == "cuda" and dt != torch.float32
-    if not proven:
-        return False
-    return _cache_warm(model, B) or tokens >= 1000
+    forced = use_compile is True
+    if dev.type == "cuda":
+        modes = ["graph"]
+        if forced or _cache_warm(model, B) or tokens >= 1000:
+            modes.append("compiled")
+        return modes + ["eager"]
+    if B == 1 and dt == torch.float32 and (
+            forced or _cache_warm(model, B) or tokens >= 1000):
+        return ["compiled", "eager"]
+    return ["eager"]
+
+
+def _sample_loop(out, n, ctx, logits, step, temp, top_k, top_p, rep_penalty):
+    """Run the sampling loop on list `out` (mutated): sample, step, repeat."""
+    cur = logits
+    for _ in range(n):
+        hist = out[-ctx:] if ctx > 0 else []
+        out.append(sample_next(cur[0], temp, top_k, top_p, rep_penalty, hist))
+        cur = step(out[-1])
+    return out
 
 
 def _note_fallback(where):
@@ -427,7 +498,7 @@ def generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
     after the prompt is always one token per step.
 
     use_compile (default: auto - compile strictly where measured faster,
-    see _compile_auto): decode through the compiled static step where it
+    see _mode_order): decode through the compiled static step where it
     wins; any failure falls back to the eager loop, which computes the same
     tokens (proven 50/50 greedy agreement)."""
     from procai.torch_model import model_device
@@ -448,25 +519,39 @@ def generate_stateful(model, tok, prompt, n=150, temp=0.8, top_k=40, top_p=0.0,
                     torch.tensor([tid], dtype=torch.long, device=dev), states)
     else:
         return tok.decode(out)
-    want_c = (_compile_auto(model, 1, n) if use_compile is None
-                else use_compile)
-    if want_c:
+    modes = _mode_order(model, 1, n, use_compile)
+    for mi, mode in enumerate(modes):
         try:
-            fn, sst, sout = compiled_step_for(model, 1)
-            staticize_into(model, sst, states)
-            fbuf = torch.empty(1, dtype=torch.long, device=dev)
-            cur = logits
-            for _ in range(n):
-                hist = out[-ctx:] if ctx > 0 else []
-                out.append(sample_next(cur[0], temp, top_k, top_p, rep_penalty, hist))
-                fbuf.fill_(out[-1])
-                cur = fn(fbuf, sst, sout)
-            return tok.decode(out)
+            if mode == "graph":
+                replay, sst, sout, ibuf = graphed_step_for(model, 1)
+                staticize_into(model, sst, states)
+                fbuf = torch.empty(1, dtype=torch.long, device=dev)
+
+                def step(t, _r=replay, _b=fbuf):
+                    _b.fill_(t)
+                    return _r(_b)
+            elif mode == "compiled":
+                fn, sst, sout = compiled_step_for(model, 1)
+                staticize_into(model, sst, states)
+                fbuf = torch.empty(1, dtype=torch.long, device=dev)
+
+                def step(t, _f=fn, _s=sst, _o=sout, _b=fbuf):
+                    _b.fill_(t)
+                    return _f(_b, _s, _o)
+            else:
+                cell = [states]
+
+                def step(t, _c=cell, _m=model, _dev=dev):
+                    lg, ns = _m.forward_step(
+                        torch.tensor([t], dtype=torch.long, device=_dev), _c[0])
+                    _c[0] = ns
+                    return lg
+            res = _sample_loop(list(out), n, ctx, logits, step,
+                               temp, top_k, top_p, rep_penalty)
+            return tok.decode(res)
         except Exception:
-            _note_fallback("generate_stateful")
-    for _ in range(n):
-        hist = out[-ctx:] if ctx > 0 else []
-        out.append(sample_next(logits[0], temp, top_k, top_p, rep_penalty, hist))
-        logits, states = model.forward_step(
-            torch.tensor([out[-1]], dtype=torch.long, device=dev), states)
-    return tok.decode(out)
+            if mi == 0:
+                _note_fallback("generate_stateful")
+            if mi == len(modes) - 1:
+                raise
+            continue

@@ -33,21 +33,40 @@ def ledger_answer(model, tok, prompt, dev, n=256, stop=True, use_compile=None):
     LEDGER scoring only reads first_terminal(raw), so the truncated answer
     is byte-identical while ~61% of decode tokens are skipped. Callers whose
     score reads past the terminal (eval_abs fp: "CANNOT TELL" anywhere in the
-    256) must pass stop=False. use_compile (None = auto: compile strictly
-    where measured faster, see sample._compile_auto) decodes through the
-    compiled static step where it wins (identical tokens); any failure
-    falls back silent to the eager loop."""
+    256) must pass stop=False. use_compile (None = auto, see
+    sample._mode_order) decodes through graphs/compiled step where faster
+    (identical tokens); any failure falls back silent to the eager loop."""
     ids = tok.encode(prompt)
     logits, states = model.prefill(torch.tensor([ids], device=dev))
-    from procai.sample import _compile_auto
-    want_c = (_compile_auto(model, 1, n) if use_compile is None
-                else use_compile)
-    if want_c:
+    from procai.sample import _mode_order
+    for mi, mode in enumerate(_mode_order(model, 1, n, use_compile)):
         try:
-            from procai.sample import compiled_step_for, staticize_into
-            fn, sst, sout = compiled_step_for(model, 1)
-            staticize_into(model, sst, states)
-            fbuf = torch.empty(1, dtype=torch.long, device=dev)
+            if mode == "graph":
+                from procai.sample import graphed_step_for, staticize_into
+                replay, sst, sout, ibuf = graphed_step_for(model, 1)
+                staticize_into(model, sst, states)
+                fbuf = torch.empty(1, dtype=torch.long, device=dev)
+
+                def step(t, _r=replay, _b=fbuf):
+                    _b.fill_(t)
+                    return _r(_b)
+            elif mode == "compiled":
+                from procai.sample import compiled_step_for, staticize_into
+                fn, sst, sout = compiled_step_for(model, 1)
+                staticize_into(model, sst, states)
+                fbuf = torch.empty(1, dtype=torch.long, device=dev)
+
+                def step(t, _f=fn, _s=sst, _o=sout, _b=fbuf):
+                    _b.fill_(t)
+                    return _f(_b, _s, _o)
+            else:
+                cell = [states]
+
+                def step(t, _c=cell):
+                    lg, ns = model.forward_step(
+                        torch.tensor([t], device=dev), _c[0])
+                    _c[0] = ns
+                    return lg
             new, cur = [], logits
             for _ in range(n):
                 t = int(cur[0].argmax())
@@ -57,22 +76,12 @@ def ledger_answer(model, tok, prompt, dev, n=256, stop=True, use_compile=None):
                     i = 0 if tail.startswith("#### ") else tail.find("\n#### ")
                     if i >= 0 and tail.find("\n", i + 1) >= 0:
                         break
-                fbuf.fill_(t)
-                cur = fn(fbuf, sst, sout)
+                cur = step(t)
             return tok.decode(new)
         except Exception:
-            pass
-    new = []
-    for _ in range(n):
-        t = int(logits[0].argmax())
-        new.append(t)
-        if stop:  # first complete line starting with "#### " (== first_terminal cut)
-            tail = tok.decode(new)
-            i = 0 if tail.startswith("#### ") else tail.find("\n#### ")
-            if i >= 0 and tail.find("\n", i + 1) >= 0:
-                break
-        logits, states = model.forward_step(torch.tensor([t], device=dev), states)
-    return tok.decode(new)
+            if mi == len(_mode_order(model, 1, n, use_compile)) - 1:
+                raise
+            continue
 
 
 def first_terminal(raw):
@@ -104,8 +113,11 @@ def main():
     model, ck = model_from_ckpt(args.ckpt, map_location=args.device)
     tok = resolve_tokenizer(model, args.tok_path)
     try:  # one warmup for the whole run; every item reuses the cache
-        from procai.sample import compiled_step_for
-        compiled_step_for(model, 1)
+        from procai.sample import graphed_step_for, compiled_step_for
+        try:
+            graphed_step_for(model, 1)
+        except Exception:
+            compiled_step_for(model, 1)
     except Exception:
         pass
     fmt = v4_prompt if args.prompt_version == "v4" else v3_prompt
