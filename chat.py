@@ -6,6 +6,11 @@ Usage:
 """
 import argparse
 import os
+
+os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")  # inductor disk
+os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.expanduser("~/.cache/torchinductor"))
+# cache: repeat inductor builds 7.3s -> 2.2s (measured; NOT <0.5s, so the
+# f-mode amortization gate stays at tokens>=15000 - see sample._mode_order).
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))

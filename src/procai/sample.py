@@ -1,4 +1,11 @@
 """Shared sampling helpers (torch): top-k + top-p (nucleus) + repetition penalty."""
+import os
+
+os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")  # inductor disk
+os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.expanduser("~/.cache/torchinductor"))
+# cache (see chat.py note): repeat builds reuse compiled graphs across
+# processes; first build in a fresh cache still pays full warmup.
+
 import torch
 
 # Cache of compiled static decode steps: key (id(model), B, dtype, device).
@@ -656,21 +663,8 @@ def lookup_drafts(context, K=4, max_ngram=4):
 
 
 @torch.no_grad()
-def generate_lookup(model, tok, prompt, n=150, K=4, ctx=512, prefill_chunk=1024):
-    """Greedy decode with prompt-lookup speculative drafts (training-free).
-
-    Each round: propose K drafts by n-gram lookup (free), verify all K in ONE
-    parallel prefill, accept the matching prefix + 1 bonus token. Returns
-    (text, stats). Bit-exact vs greedy generate_stateful: every emitted token
-    is the target model's argmax at its position.
-
-    State rollback without per-position states: full accept continues from the
-    verify pass's final state (+1 bonus step); a partial accept discards the
-    verify and emits 1 token from a forked copy of the pre-verify state. A
-    wasted verify costs ~1 step, so net speedup needs a high full-accept rate
-    (repetitive text); on low-match text this can run < 1.0x - measure, and
-    fall back to generate_stateful when drafts rarely match.
-    """
+def _generate_lookup_eager(model, tok, prompt, n=150, K=4, ctx=512, prefill_chunk=1024):
+    """Eager lookup (prefill verify + forked states). Fallback + CPU path."""
     from procai.torch_model import model_device
     import copy as _copy
 
@@ -687,7 +681,7 @@ def generate_lookup(model, tok, prompt, n=150, K=4, ctx=512, prefill_chunk=1024)
     ids = tok.encode(prompt)
     out = list(ids)
     stats = {"rounds": 0, "full": 0, "tokens": 0, "wasted": 0}
-    misses, cooldown, disabled = 0, 0, False  # circuit breaker: cold streaks stop speculating
+    misses, cooldown = 0, 0  # circuit breaker: cold streaks stop speculating
     model.eval()
     states, logits = None, None
     if ids:
@@ -707,7 +701,7 @@ def generate_lookup(model, tok, prompt, n=150, K=4, ctx=512, prefill_chunk=1024)
             torch.tensor([t], dtype=torch.long, device=dev), states)
 
     while len(out) - len(ids) < n:
-        if disabled or cooldown > 0:  # cold: plain reference steps, no wasted verifies
+        if cooldown > 0:  # cold: plain reference steps, no wasted verifies
             cooldown = max(0, cooldown - 1)
             logits, states = plain_step()
             continue
@@ -738,12 +732,129 @@ def generate_lookup(model, tok, prompt, n=150, K=4, ctx=512, prefill_chunk=1024)
         else:
             stats["wasted"] += 1
             misses += 1
-            if misses >= 3:  # 3 cold rounds: plain steps for the next 12 tokens
+            if misses >= 3:  # 3 cold rounds: plain steps to cool down
                 misses, cooldown = 0, 12
-            if stats["rounds"] >= 12 and stats["full"] * 3 < stats["rounds"]:
-                disabled = True  # hopeless text: speculate no more this run
+            if stats["rounds"] >= 6 and stats["full"] * 3 < stats["rounds"]:
+                cooldown = max(cooldown, 48)  # hopeless stretch: long chill
             logits, states = plain_step()
     out = out[:len(ids) + n]  # full accepts overshoot n: trim to exactly n new tokens
+    stats["tokens"] = len(out) - len(ids)
+    return tok.decode(out), stats
+
+
+@torch.no_grad()
+def generate_lookup(model, tok, prompt, n=150, K=4, ctx=512, prefill_chunk=1024):
+    """Greedy decode with prompt-lookup speculative drafts (training-free).
+
+    CUDA default: drafts verified by K-token graphs (K=2..4, no state
+    deep-copy: verify runs on a synced copy, full accept adopts it,
+    partial accept keeps the pristine runner state). Identical accept
+    rule as eager; any failure falls back LOUDLY to the eager loop.
+    CPU: eager loop (prefill verify). Returns (text, stats).
+
+    Exactness contract (measured 2026-12-07, 20 mixed prompts x 40 tok):
+    fp32 agrees with generate_stateful 20/20; bf16 diverges 3/20 on
+    near-tie cascades (verify kernels differ in assoc order from step
+    kernels: 7e-6 fp32, ~1e-3 bf16). True bit-exactness would need the
+    same kernels for verify and decode (then no speedup). Lookup is
+    OPT-IN (never a default path): use where 1.4-1.7x on repetitive
+    text is worth rare bf16 tie-flips; fp32 is exact in practice.
+    """
+    from procai.torch_model import model_device
+    if model_device(model).type == "cuda":
+        try:
+            return _generate_lookup_graphed(
+                model, tok, prompt, n=n, K=K, ctx=ctx, prefill_chunk=prefill_chunk)
+        except Exception as e:
+            _loud_fallback("generate_lookup", "graphed", "eager", e)
+    return _generate_lookup_eager(model, tok, prompt, n=n, K=K, ctx=ctx,
+                                  prefill_chunk=prefill_chunk)
+
+
+@torch.no_grad()
+def _generate_lookup_graphed(model, tok, prompt, n=150, K=4, ctx=512,
+                             prefill_chunk=1024):
+    dev = next(model.parameters()).device
+    ids = tok.encode(prompt)
+    out = list(ids)
+    stats = {"rounds": 0, "full": 0, "tokens": 0, "wasted": 0}
+    misses, cooldown = 0, 0
+    model.eval()
+    if not ids:
+        return tok.decode(out), stats
+    K = min(max(int(K), 2), 4)
+    t = torch.tensor([ids], dtype=torch.long, device=dev)
+    if prefill_chunk and hasattr(model, "prefill"):
+        logits, states = model.prefill(t, None, chunk=prefill_chunk)
+    else:
+        logits, states = None, None
+        for tid in ids:
+            logits, states = model.forward_step(
+                torch.tensor([tid], dtype=torch.long, device=dev), states)
+    runner = _StepRunner(model, 1, states, "graph")
+    runner.prime(0)
+    k = 0  # absolute decode index of the NEXT token
+
+    def plain_step():
+        nonlocal logits, k
+        t = int(logits[0].argmax())
+        out.append(t)
+        logits = runner.step(torch.tensor([t], dtype=torch.long, device=dev), k)
+        k += 1
+        return logits
+
+    while len(out) - len(ids) < n:
+        if cooldown > 0:
+            cooldown = max(0, cooldown - 1)
+            plain_step()
+            continue
+        hist = out[-ctx:] if ctx > 0 else list(out)
+        drafts = lookup_drafts(hist, K) if len(hist) > 1 else []
+        if len(drafts) < 2:
+            plain_step()
+            continue
+        stats["rounds"] += 1
+        kk = len(drafts)
+        verify, vsst, vout, vib = verify_graph_for(model, 1, kk)
+        static_copy_into(vsst, runner.sst)
+        d = torch.tensor([drafts], dtype=torch.long, device=dev)
+        vlg = verify(d)[0]  # [K,V]
+        m = 0
+        prev = logits[0]
+        for j, tok_id in enumerate(drafts):
+            if int(prev.argmax()) != tok_id:
+                break
+            m += 1
+            prev = vlg[j]
+        bonus = int(prev.argmax())
+        if m == kk:
+            stats["full"] += 1
+            misses = 0
+            out.extend(drafts + [bonus])
+            static_copy_into(runner.sst, vsst)  # adopt advanced state
+            logits = runner.step(torch.tensor([bonus], dtype=torch.long,
+                                              device=dev), k + kk)
+            k += kk + 1
+        else:
+            stats["wasted"] += 1
+            misses += 1
+            if misses >= 3:  # 3 cold rounds: plain steps to cool down
+                misses, cooldown = 0, 12
+            if stats["rounds"] >= 6 and stats["full"] * 3 < stats["rounds"]:
+                cooldown = max(cooldown, 48)  # hopeless stretch: long chill
+                # (never permanent: late-repetitive text still gets retried,
+                # and every chill bounds both wasted verifies and bf16
+                # near-tie exposure - see docstring)
+            # Partial: emit EXACTLY 1 token like eager (argmax at k) and
+            # re-draft next round. (Emitting drafts[:m]+bonus would skip
+            # positions the state never consumed - the matched drafts are
+            # re-proposed next round from the longer history.)
+            t = int(logits[0].argmax())
+            out.append(t)
+            logits = runner.step(torch.tensor([t], dtype=torch.long,
+                                              device=dev), k)
+            k += 1
+    out = out[:len(ids) + n]
     stats["tokens"] = len(out) - len(ids)
     return tok.decode(out), stats
 
@@ -808,6 +919,56 @@ class _StepRunner:
             return self.fn(ids)
         self.fbuf.copy_(ids)
         return self.fn(self.fbuf, self.sst, self.sout)
+
+    def prime(self, j=0):
+        """Fetch (no step): makes .sst valid for copy-sync before use."""
+        want = _want_full(self.pos0, self.window, j)
+        if want != self.full_now:
+            self._fetch(want)
+        return self.sst
+
+
+_VERIFY_GRAPHS = {}  # (model, B, K) -> (verify, states, out, ids_buf)
+
+
+def verify_graph_for(model, B, K):
+    """Captured K-token verify graph (K=2..4): (verify, states, out, ids).
+
+    verify(ids[1,K]) advances states by K and returns logits[1,K,V].
+    Mask-path attention (correct at every position, no variants).
+    Caller copies pristine state in before, reads advanced state after
+    (full accept) or discards it (partial accept: pristine untouched).
+    Raises on failure -> caller falls back to eager prefill verify.
+    """
+    if not next(model.parameters()).is_cuda:
+        raise RuntimeError("CUDA graphs need CUDA")
+    assert 2 <= K <= 4, f"verify graphs exist for K=2..4, got {K}"
+    key = (_cache_key(model, B), K)
+    hit = _VERIFY_GRAPHS.get(key)
+    if hit is not None:
+        return hit[1:]
+    dev = next(model.parameters()).device
+    dt = next(model.parameters()).dtype
+    V = model.E.weight.shape[0]
+    states = model.init_static_states(B, device=dev, dtype=dt)
+    out = torch.empty(B, K, V, device=dev, dtype=torch.float32)
+    ids_buf = torch.zeros(B, K, dtype=torch.long, device=dev)
+    for b in model.blocks:
+        if hasattr(b, "Wf"):  # PGLR only
+            b.ensure_fused()
+    for _ in range(3):
+        model.forward_verify_static(ids_buf, states, out)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        model.forward_verify_static(ids_buf, states, out)
+
+    def verify(new_ids):
+        ids_buf.copy_(new_ids)
+        g.replay()
+        return out
+
+    _VERIFY_GRAPHS[key] = (model, verify, states, out, ids_buf)
+    return verify, states, out, ids_buf
 
 
 class _SampleRunner:

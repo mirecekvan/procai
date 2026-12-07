@@ -333,6 +333,37 @@ class ProcBlock(nn.Module):
         new = {"conv": keep.detach(), "h": hh.detach()}
         return out, new
 
+    def forward_chunk_static(self, x, st):
+        """T-token chunk [B,T,D] on fixed-address state. In-place update.
+
+        Base architecture only. Same math as T forward_step_static calls
+        (scan carries h0 from st["h"]); used by speculative-verify graphs
+        with small fixed T (K=2..4). All shapes static, no Python ints.
+        """
+        B, T, D = x.shape
+        xn = self.n1(x)
+        kk = self.conv.kernel_size[0]
+        w = torch.cat([st["conv"], xn], dim=1)  # [B,kk-1+T,D], ephemeral
+        c = F.conv1d(w.transpose(1, 2), self.conv.weight, self.conv.bias,
+                     groups=self.conv.groups)
+        h = x + c.transpose(1, 2) * 0.5
+        hn = self.n2(h)
+        Wfused, bfused = self._fused_gates()
+        Dd = hn.shape[-1]
+        pf, pi, pz, po = F.linear(hn, Wfused, bfused).split(Dd, dim=-1)
+        f, i = torch.sigmoid(pf), torch.sigmoid(pi)
+        z = torch.tanh(pz)
+        o = po
+        H = scan_recurrence(f, i, z, st["h"])
+        y = torch.sigmoid(o) * self.n3(H)
+        out = h + self.Wv(y)
+        m = self.n4(out)
+        out = out + self.W2(F.silu(self.W1(m)))
+        if kk > 1:
+            st["conv"].copy_(w[:, -(kk - 1):, :])
+        st["h"].copy_(H[:, -1])
+        return out
+
     def forward_step(self, x, st, gate_bias=None, pvg=None, b1=None):
         """One token [B,D] + state -> (out [B,D], new state). Exact match of forward().
 
@@ -471,13 +502,16 @@ class SlidingWindowAttn(nn.Module):
         nn.init.normal_(self.Wqkv.weight, std=0.02)
         nn.init.normal_(self.Wo.weight, std=0.02)
 
-    def _qkv_rope(self, x, pos0=0, a1=None):
+    def _qkv_rope(self, x, pos0=0, a1=None, pos_vec=None):
         """x [B,T,D] at absolute positions pos0..pos0+T-1 -> rotated q, k, raw v.
 
         [B,H,T,dh] each. One place computes the rotation, so the parallel
         forward, the parallel prefill and the one-token step cannot drift apart.
         a1: optional (bq, bk) [B,T,dh] pre-rope additive biases (S1-coupling:
         significance addressing, shared across heads).
+        pos_vec: optional explicit [T] positions tensor (chunk-static path:
+        arange() from a tensor bound is NOT capturable in CUDA graphs, so
+        the caller builds positions with capturable elementwise ops).
         """
         B, T, D = x.shape
         qkv = self.Wqkv(x).view(B, T, 3, self.heads, self.dh).transpose(1, 3)
@@ -485,16 +519,19 @@ class SlidingWindowAttn(nn.Module):
         if a1 is not None:
             q = q + a1[0].unsqueeze(1)
             k = k + a1[1].unsqueeze(1)
-        if T == 1 and not torch.is_tensor(pos0):
-            cos, sin = _rope_direct(self.dh, pos0, x.device, q.dtype)
-        elif T == 1:
-            # Tensor pos used AS-IS: arange(tensor, tensor+1) would extract a
-            # Python int (aten::_local_scalar_dense, graph-hostile). Same
-            # angles as the arange path - _rope_direct already takes tensors.
-            cos, sin = _rope_direct(self.dh, pos0.reshape(1), x.device, q.dtype)
+        if pos_vec is None:
+            if T == 1 and not torch.is_tensor(pos0):
+                p = pos0
+            elif T == 1:
+                # Tensor pos used AS-IS: arange(tensor, tensor+1) would extract a
+                # Python int (aten::_local_scalar_dense, graph-hostile). Same
+                # angles as the arange path - _rope_direct already takes tensors.
+                p = pos0.reshape(1)
+            else:
+                p = torch.arange(pos0, pos0 + T, device=x.device)
         else:
-            cos, sin = _rope_direct(self.dh, torch.arange(pos0, pos0 + T, device=x.device),
-                                    x.device, q.dtype)
+            p = pos_vec
+        cos, sin = _rope_direct(self.dh, p, x.device, q.dtype)
         return _rope_apply(q, cos, sin), _rope_apply(k, cos, sin), v
 
     def forward(self, x, a1=None):
@@ -560,6 +597,32 @@ class SlidingWindowAttn(nn.Module):
                                                attn_mask=st["mask"])
         st["pos"].add_(1)
         return self.Wo(y.transpose(1, 2).reshape(B, D))
+
+    def forward_chunk_static(self, x, st):
+        """T-query chunk on the KV ring. Fixed shapes, in-place updates.
+
+        Queries at absolute positions pos..pos+T-1 (pos = st["pos"] 0-d
+        tensor): ring writes at (pos+j)%W, per-query validity mask built
+        vectorized from pos (no Python ints), SDPA over the ring, pos += T
+        and T mask flips. Same math as T forward_step_static calls.
+        """
+        B, T, D = x.shape
+        pos = st["pos"]
+        jq = torch.arange(T, device=x.device)
+        pp = pos.reshape(1) + jq  # positions w/o tensor-bound arange
+        q, k, v = self._qkv_rope(x, pos, pos_vec=pp)  # [B,H,T,dh]
+        slots = torch.remainder(pp, self.window)  # [T]
+        st["k"].index_copy_(2, slots, k)
+        st["v"].index_copy_(2, slots, v)
+        j = torch.arange(self.window, device=x.device)
+        d = torch.remainder(pos + jq.unsqueeze(1) - j.unsqueeze(0), self.window)
+        fill = torch.clamp(pos.unsqueeze(0) + jq.unsqueeze(0) + 1,
+                           max=self.window).unsqueeze(-1)
+        mask = d.unsqueeze(0).unsqueeze(0) < fill.unsqueeze(0)  # [1,1,T,W]
+        y = F.scaled_dot_product_attention(q, st["k"], st["v"], attn_mask=mask)
+        st["pos"].add_(T)
+        st["mask"].index_fill_(3, slots, True)
+        return self.Wo(y.transpose(1, 2).reshape(B, T, D))
 
     def forward_step(self, x, st, a1=None):
         """One token [B,D] + KV cache (capped at window) -> (out, new cache).
@@ -797,6 +860,23 @@ class HybridBlock(ProcBlock):
         st["conv"].copy_(w[:, 1:, :])
         return out
 
+    def forward_chunk_static(self, x, st):
+        """T-token chunk, fixed addresses (see ProcBlock.forward_chunk_static)."""
+        B, T, D = x.shape
+        xn = self.n1(x)
+        kk = self.conv.kernel_size[0]
+        w = torch.cat([st["conv"], xn], dim=1)
+        c = F.conv1d(w.transpose(1, 2), self.conv.weight, self.conv.bias,
+                     groups=self.conv.groups)
+        h = x + c.transpose(1, 2) * 0.5
+        y = self.attn.forward_chunk_static(self.n2(h), st["kv"])
+        out = h + self.Wv(y)
+        m = self.n4(out)
+        out = out + self.W2(F.silu(self.W1(m)))
+        if kk > 1:
+            st["conv"].copy_(w[:, -(kk - 1):, :])
+        return out
+
     def forward_step(self, x, st, pvg=None, a1=None, b1=None):
         if st is None:
             st = self.init_state(x.shape[0], device=x.device, dtype=x.dtype)
@@ -954,6 +1034,19 @@ class ProcLM(nn.Module):
                 out.append({k_: (v_.to(dtype=dt, device=dev).clone()
                                  if torch.is_tensor(v_) else v_)
                             for k_, v_ in st.items()})
+        return out
+
+    def forward_verify_static(self, ids, states, out):
+        """Parallel verify of K tokens: ids [B,K] -> out [B,K,V] (in place).
+
+        Same math as K forward_step_static calls; ADVANCES the static states
+        by K (callers back them up first for rollback). Fixed K per capture.
+        Used by speculative-lookup verification (K=2..4 graphs).
+        """
+        x = self.E(ids)
+        for b, st in zip(self.blocks, states):
+            x = b.forward_chunk_static(x, st)
+        out.copy_(self.unembed(self.nout(x)))
         return out
 
     def forward_step_static(self, ids, states, out, full=False):
