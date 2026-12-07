@@ -86,7 +86,7 @@ def b_flags(ids):
 def build_row(rng, lo, hi, column):
     prompt, comp, ans, sub = gen_row(rng, lo, hi, column)
     full = prompt + comp
-    return full, b_flags(full), len(prompt), ans, sub
+    return full, b_flags(full), len(prompt), ans, sub, min(max(len(ans), 1), 7)
 
 
 def model_step_b1(model, tok, states, b, dev, use_b=True):
@@ -259,11 +259,13 @@ def main():
                 opt.zero_grad()
                 if use_b:
                     bb = torch.tensor([r[1] + [0] * (mx - len(r[1])) for r in rows], device=dev)
-                    logits, _ = model.forward_b1(b[:, :-1], bb[:, :-1])
-                else:
-                    logits = model(b[:, :-1])
+                else:  # control: same code path, b forced 0 (bit-exact base + lenhead)
+                    bb = torch.zeros_like(b[:, :-1])
+                logits, llen = model.forward_b1(b[:, :-1], bb[:, :-1])
                 loss = F.cross_entropy(logits.reshape(-1, VOCAB), tgt.reshape(-1),
                                        ignore_index=-100)
+                L = torch.tensor([r[5] for r in rows], device=dev)
+                loss = loss + F.cross_entropy(llen, L)
                 loss.backward()
                 opt.step()
             ev_in = evaluate(model, args.eval_n, 0, 999, dev, tag="in", use_b=use_b, seed=seed,
