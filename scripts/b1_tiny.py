@@ -136,6 +136,14 @@ def exact_direct(comp_ids, ans, maxlen=8):
     return got == ans
 
 
+ITOA = {v: k for k, v in list(DIG.items()) + [("+", PLUS), ("-", MINUS), ("=", EQ),
+                                              ("W", W), ("A", A), (",", SEP)]}
+
+
+def decode(ids):
+    return "".join(ITOA.get(t, "?") for t in ids)
+
+
 def partial_after_A(comp_ids, ans, gold_ids):
     def txt(ids):
         return "".join(str(t - 1) if is_digit(t) else ("A" if t == A else "?") for t in ids)
@@ -167,10 +175,11 @@ def teacher_forced_digits(model, prompt, comp, use_b, dev):
 
 
 @torch.no_grad()
-def evaluate(model, n, lo, hi, dev, tag="", use_b=False, seed=0):
+def evaluate(model, n, lo, hi, dev, tag="", use_b=False, seed=0, dump=0):
     rng = random.Random(999 if tag == "ood" else 777)
     srng = random.Random(seed)
     res = {"col": [], "dir": [], "colsh": [], "part": [], "tf": []}
+    shown = 0
     for _ in range(n):
         for column in (True, False):
             prompt, comp, ans, sub = gen_row(rng, lo, hi, column)
@@ -178,6 +187,9 @@ def evaluate(model, n, lo, hi, dev, tag="", use_b=False, seed=0):
                 out = generate(model, prompt, dev, 80, use_b=use_b)
                 res["col"].append((exact_after_A(out, ans), sub))
                 res["part"].append(partial_after_A(out, ans, comp) + (sub,))
+                if shown < dump:
+                    print(f"    gen[{tag}]: P={decode(prompt)} | G={decode(out)[:90]} | want={decode(comp)[:90]}")
+                    shown += 1
                 sout = generate(model, prompt, dev, 80, shuffle_b=True, rng=srng, use_b=use_b)
                 res["colsh"].append((exact_after_A(sout, ans), sub))
                 res["tf"].append((teacher_forced_digits(model, prompt, comp, use_b, dev), sub))
@@ -216,6 +228,7 @@ def main():
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--lr", type=float, default=3e-3)
     ap.add_argument("--eval_n", type=int, default=100)
+    ap.add_argument("--dump", type=int, default=0, help="print N sample generations per eval")
     ap.add_argument("--out", default="logs/b1_tiny.json")
     ap.add_argument("--device", default="auto")
     args = ap.parse_args()
@@ -252,9 +265,10 @@ def main():
                                        ignore_index=-100)
                 loss.backward()
                 opt.step()
-            ev_in = evaluate(model, args.eval_n, 0, 999, dev, tag="in", use_b=use_b, seed=seed)
+            ev_in = evaluate(model, args.eval_n, 0, 999, dev, tag="in", use_b=use_b, seed=seed,
+                               dump=args.dump)
             ev_ood = evaluate(model, args.eval_n, 1000, 999999, dev, tag="ood", use_b=use_b,
-                              seed=seed)
+                              seed=seed, dump=args.dump)
             mean = lambda xs: sum(h for h, _ in xs) / max(1, len(xs))
             submean = lambda xs: sum(h for h, s in xs if s) / max(1, sum(1 for _, s in xs if s))
             row = {"col_in": mean(ev_in["col"]), "dir_in": mean(ev_in["dir"]),
