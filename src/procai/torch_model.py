@@ -853,15 +853,19 @@ class DeltaSlotC(nn.Module):
     def forward_seq(self, H):
         B, T, D = H.shape
         v, dev, dt = self.v, H.device, H.dtype
+        # Hoisted (identical math): per-position linears/norms/gates run once
+        # on [B,T,*] instead of once per loop iteration (fewer launches).
+        K = F.rms_norm(self.Wk(H), (v,))          # [B,T,v]
+        Q = F.rms_norm(self.Wq(H), (v,))          # [B,T,v]
+        U = self.Wv(H)                            # [B,T,v]
+        G = torch.sigmoid(self.wg(H) / self.tau)  # [B,T,1]
+        RG = torch.sigmoid(self.wr(H) / self.tau_r)
         S = torch.zeros(B, v, v, device=dev, dtype=dt)
         outs, gates, qs, ks, rgs = [], [], [], [], []
         for t in range(T):
             h = H[:, t]
-            k = F.rms_norm(self.Wk(h), (v,))
-            q = F.rms_norm(self.Wq(h), (v,))
-            u = self.Wv(h)
-            g = torch.sigmoid(self.wg(h) / self.tau)      # [B,1]
-            rg = torch.sigmoid(self.wr(h) / self.tau_r)   # [B,1]
+            k, q, u = K[:, t], Q[:, t], U[:, t]
+            g, rg = G[:, t], RG[:, t]              # [B,1]
             r = torch.bmm(S, q.unsqueeze(-1)).squeeze(-1)
             denom = (k.pow(2).sum(-1, keepdim=True).unsqueeze(-1) + 1e-6)
             S = S + g.unsqueeze(-1) * torch.bmm(
