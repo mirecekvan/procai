@@ -39,6 +39,7 @@ Usage:
                  --seeds 2 --batch 8 --eval_seqs 16 --eval_batch 8
   GPU run:   .venv/bin/python scripts/s3c_tiny.py  # 3000 + 2x2000 steps, 8 seeds
   Resume:    same command + --resume  # skips seeds already in --out (exact)
+  Compile:   add --compile  # same math via inductor; failure is fatal, mode is printed
 
 Checkpoints: --out is rewritten atomically after every seed; a restart
 loses at most the in-progress seed. Resume is exact: every seed's RNG is
@@ -101,8 +102,8 @@ def run_s3c_finetune(model, opt, steps, batch, seed, dev, args):
         wlab = torch.tensor(facts, device=dev, dtype=torch.float)[:, :L]
         rlab = read_labels(ans, L).to(dev)
         frac = step / max(1, steps - 1)
-        model.mem.tau = 1.0 - 0.75 * min(1.0, frac / args.tau_frac)
-        model.mem.tau_r = model.mem.tau
+        model.mem.tau.fill_(1.0 - 0.75 * min(1.0, frac / args.tau_frac))
+        model.mem.tau_r.copy_(model.mem.tau)
         lam_sp = args.lam_sparse * min(1.0, frac / args.sparse_frac)
         opt.zero_grad()
         logits, wg, _, _ = model.forward_mem(b[:, :-1])
@@ -213,6 +214,33 @@ def _load_resume(args):
     return kept
 
 
+def maybe_compile(model, args, use_mem, tag):
+    """Wrap forward (+forward_mem) in torch.compile, or return as-is.
+
+    torch.compile(model) only compiles forward(); the mem arm calls
+    forward_mem, which must be wrapped separately (side attributes like
+    last_read still work: dynamo replays the module mutation).
+    A --compile failure is FATAL (exit 3): running eager under a compile
+    flag would mislabel every timed number.
+
+    NOTE (2026-12-08, measured): inductor never finishes the first graph
+    on S3c (stuck >7 min on CUDA, >10 min on CPU): the 320-step Python
+    scan/mem loops unroll into giant graphs. Flag kept for future
+    loop-free models; do not use for S3c runs.
+    """
+    if not args.compile:
+        return model
+    try:
+        model = torch.compile(model)
+        if use_mem:
+            model.forward_mem = torch.compile(model.forward_mem)
+    except Exception as e:
+        print(f"COMPILE FATAL: torch.compile({tag}) failed ({e}); refusing "
+              f"to run eager under --compile", flush=True)
+        sys.exit(3)
+    return model
+
+
 # --------------------------------------------------------------------------- #
 # pre-registered verdict
 # --------------------------------------------------------------------------- #
@@ -303,6 +331,8 @@ def main():
     ap.add_argument("--out", default="logs/s3c_tiny.json")
     ap.add_argument("--resume", action="store_true",
                     help="skip seeds already saved in --out (exact)")
+    ap.add_argument("--compile", action="store_true",
+                    help="torch.compile all arms (same math, faster steps)")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--parity", action="store_true")
     args = ap.parse_args()
@@ -316,6 +346,9 @@ def main():
     print(f"s3c_tiny: device={args.device} steps={args.steps}+{args.ft_steps} "
           f"seeds={args.seeds} v={args.v} pos_w={args.pos_weight} "
           f"lam_sparse={args.lam_sparse}", flush=True)
+    print(f"COMPILE MODE: "
+          f"{'inductor (torch.compile, default)' if args.compile else 'eager (no torch.compile)'}",
+          flush=True)
     erng = random.Random(4242)
     eval_batches = [gen_batch(args.eval_batch, erng)
                     for _ in range(max(1, args.eval_seqs // args.eval_batch))]
@@ -332,8 +365,11 @@ def main():
             continue
         torch.manual_seed(seed)
         base = ProcLMv2(VOCAB, d=128, layers=4, attn_at=(2,), heads=4, window=WIN).to(dev)
+        base = maybe_compile(base, args, False, "base")
+        _t = time.time()
         run_base(base, torch.optim.AdamW(base.parameters(), lr=args.lr),
                  args.steps, args.batch, seed, dev)
+        t_base = time.time() - _t
         sd = {k: v.cpu().clone() for k, v in base.state_dict().items()}
         # arm A: S3c -- co-finetune backbone + DeltaSlotC
         torch.manual_seed(seed + 1)
@@ -342,14 +378,21 @@ def main():
         ma.init_mem(v=args.v)
         ma.mem = DeltaSlotC(128, args.v).to(dev)
         ma.to(dev)
+        ma = maybe_compile(ma, args, True, "s3c-arm")
+        _t = time.time()
         run_s3c_finetune(ma, torch.optim.AdamW(ma.parameters(), lr=args.ft_lr),
                          args.ft_steps, args.batch, seed, dev, args)
+        t_fta = time.time() - _t
         # arm B: full-model no-mem control, identical steps/data
         torch.manual_seed(seed + 2)
         mb = ProcLMv2(VOCAB, d=128, layers=4, attn_at=(2,), heads=4, window=WIN).to(dev)
         mb.load_state_dict(sd, strict=False)
+        mb = maybe_compile(mb, args, False, "ctl-arm")
+        _t = time.time()
         run_ctl_finetune(mb, torch.optim.AdamW(mb.parameters(), lr=args.ft_lr),
                          args.ft_steps, args.batch, seed, dev)
+        t_ftb = time.time() - _t
+        _t = time.time()
         ain, aby = evaluate(ma, eval_batches, dev, True)
         bin_, bby = evaluate(mb, eval_batches, dev, False)
         gs = gate_stats(ma, eval_batches, dev)
@@ -360,13 +403,17 @@ def main():
         _, off_by = evaluate(ma, eval_batches, dev, True)
         with torch.no_grad():
             ma.mem.wg.bias.copy_(b0)
+        t_eval = time.time() - _t
         row = {"mem_in": ain, "mem_by": aby, "ctl_in": bin_, "ctl_by": bby,
-               "off_by": off_by, **gs}
+               "off_by": off_by, "base_s": round(t_base, 1),
+               "fta_s": round(t_fta, 1), "ftb_s": round(t_ftb, 1),
+               "eval_s": round(t_eval, 1), **gs}
         results.append((seed, row))
         print(f"[seed={seed}] s3c in={ain:.3f} beyond={aby:.3f} | ctl in={bin_:.3f} "
               f"beyond={bby:.3f} | off={off_by:.3f} | g {gs['gmean']:.3f} "
               f"(pos {gs['gpos']:.2f}/neg {gs['gneg']:.3f}) SNR {gs['snr']:.2f} "
               f"aucW {gs['auc_w']:.2f} aucR {gs['auc_r']:.2f} "
+              f"tB={t_base:.0f}s tA={t_fta:.0f}s tC={t_ftb:.0f}s tE={t_eval:.0f}s "
               f"({time.time() - t0:.0f}s)", flush=True)
         _save_out(args, sorted(results), "INCOMPLETE", t0, False)
     results = sorted(results)

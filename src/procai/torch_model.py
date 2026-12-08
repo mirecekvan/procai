@@ -844,8 +844,10 @@ class DeltaSlotC(nn.Module):
         nn.init.constant_(self.wg.bias, -2.0)  # sparse-write prior (as S3)
         nn.init.zeros_(self.wr.weight)
         nn.init.constant_(self.wr.bias, -2.0)  # sparse-read prior
-        self.tau = 1.0    # write-gate temperature (harness curriculum)
-        self.tau_r = 1.0  # read-gate temperature
+        # 0-d buffers (not Python floats): identical eager math, but
+        # torch.compile does not recompile when the harness fills new values
+        self.register_buffer("tau", torch.tensor(1.0))
+        self.register_buffer("tau_r", torch.tensor(1.0))
         self.last_read = None
 
     def forward_seq(self, H):
