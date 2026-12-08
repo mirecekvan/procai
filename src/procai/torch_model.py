@@ -1592,6 +1592,247 @@ def cfg_key(cfg):
             tuple(opts.get("attn_at", ())), opts.get("heads", 8), opts.get("window", 256))
 
 
+# --------------------------------------------------------------------------- #
+# ProcAI v4: Multi-Head Gated Delta + Manifold-Constrained Hyper-Connections
+#
+# Transcribed from docs/V4_PROPOSAL.md (see also docs/V4_REVIEW.md, which
+# BLOCKS pretraining until its gates pass). Nothing below is instantiated
+# by training or inference yet: no model_from_ckpt branch, no --arch flag.
+# Each piece lands with a proof script first (scripts/v4_mixer_check.py).
+# --------------------------------------------------------------------------- #
+
+def _sinkhorn_knopp(logits, iters=4):
+    """Project [..., n, n] onto a doubly stochastic matrix (mHC stability)."""
+    P = torch.exp(logits.float() - logits.float().amax(dim=-1, keepdim=True))
+    for _ in range(iters):
+        P = P / (P.sum(dim=-1, keepdim=True) + 1e-6)
+        P = P / (P.sum(dim=-2, keepdim=True) + 1e-6)
+    return P.to(logits.dtype)
+
+
+class HyperConnections(nn.Module):
+    """Manifold-Constrained Hyper-Connections (n parallel residual streams).
+
+    Keeps [..., n, D] outside sub-layers but feeds only [..., D] into
+    mixer/MLP. Initialized near identity on stream 0 so step 0 does not
+    skew gradients.
+    """
+
+    def __init__(self, d, n_streams=4):
+        super().__init__()
+        self.n = n_streams
+        self.norm = RMSNorm(d)
+        # Dynamic modulation from stream mean + static base
+        self.proj = nn.Linear(d, n_streams * n_streams + 2 * n_streams, bias=False)
+        nn.init.zeros_(self.proj.weight)
+        self.hc_scale = nn.Parameter(torch.tensor(0.05))
+
+        res_init = torch.full((n_streams, n_streams), -3.0)
+        res_init.fill_diagonal_(3.0)
+        self.hc_res_bias = nn.Parameter(res_init)
+
+        pre_init = torch.full((n_streams,), -2.0)
+        pre_init[0] = 2.0
+        self.hc_pre_bias = nn.Parameter(pre_init)
+
+        post_init = torch.zeros(n_streams)
+        post_init[0] = 1.0
+        self.hc_post_bias = nn.Parameter(post_init)
+
+    def _coeffs(self, X):
+        # X: [..., n, D]
+        mean_x = self.norm(X.mean(dim=-2))
+        dyn = self.proj(mean_x) * self.hc_scale
+        n = self.n
+        d_res, d_pre, d_post = dyn.split([n * n, n, n], dim=-1)
+        H_res = _sinkhorn_knopp(self.hc_res_bias + d_res.unflatten(-1, (n, n)))
+        H_pre = torch.softmax(self.hc_pre_bias + d_pre, dim=-1)
+        H_post = 2.0 * torch.sigmoid(self.hc_post_bias + d_post)
+        return H_res, H_pre, H_post
+
+    def width_mix(self, X):
+        """Mix streams and narrow the sub-layer input: [..., n, D] -> (X_mix, layer_in)."""
+        H_res, H_pre, H_post = self._coeffs(X)
+        # X_mix[..., i, d] = sum_j H_res[..., i, j] * X[..., j, d]
+        X_mix = torch.matmul(H_res, X)
+        layer_in = (H_pre.unsqueeze(-1) * X).sum(dim=-2)
+        return X_mix, layer_in, H_post
+
+    def depth_merge(self, X_mix, layer_out, H_post):
+        """Return sub-layer output [..., D] to n streams [..., n, D]."""
+        return X_mix + H_post.unsqueeze(-1) * layer_out.unsqueeze(-2)
+
+
+def _gated_delta_chunk_wy(q, k, v, alpha, beta, S0=None, chunk_size=32):
+    """Chunkwise parallel Gated Delta Rule (WY form).
+
+    q, k, v: [B, H, T, dh] (q, k already L2-normalized)
+    alpha, beta: [B, H, T] in (0, 1)
+    S0: optional initial state [B, H, dh, dh]
+    Returns: (Y [B, H, T, dh], S_last [B, H, dh, dh])
+    """
+    B, H, T, dh = q.shape
+    dev = q.device
+    orig_dtype = q.dtype
+
+    C = min(chunk_size, T)
+    n_chunks = (T + C - 1) // C
+    pad = n_chunks * C - T
+    if pad:
+        q = F.pad(q, (0, 0, 0, pad))
+        k = F.pad(k, (0, 0, 0, pad))
+        v = F.pad(v, (0, 0, 0, pad))
+        # Padding tokens have alpha=1, beta=0 -> state unchanged
+        alpha = F.pad(alpha, (0, pad), value=1.0)
+        beta = F.pad(beta, (0, pad), value=0.0)
+
+    # Reshape to [B, H, n_chunks, C, ...] in float32 for the exact triangular solve
+    qf = q.float().view(B, H, n_chunks, C, dh)
+    kf = k.float().view(B, H, n_chunks, C, dh)
+    vf = v.float().view(B, H, n_chunks, C, dh)
+    af = alpha.float().view(B, H, n_chunks, C)
+    bf = beta.float().view(B, H, n_chunks, C)
+
+    log_a = torch.log(af.clamp_min(1e-6))
+    cum_log = torch.cumsum(log_a, dim=-1)  # [B, H, n_chunks, C]
+    gamma = torch.exp(cum_log)
+
+    idx = torch.arange(C, device=dev)
+    causal_ge = idx[:, None] >= idx[None, :]
+    causal_gt = idx[:, None] > idx[None, :]
+
+    # gamma_i / gamma_j for i >= j (log_a <= 0 -> diff <= 0 -> no exp overflow)
+    log_diff = cum_log.unsqueeze(-1) - cum_log.unsqueeze(-2)
+    decay_ge = torch.where(causal_ge, log_diff, torch.tensor(float("-inf"), device=dev)).exp()
+    decay_gt = torch.where(causal_gt, log_diff, torch.tensor(float("-inf"), device=dev)).exp()
+
+    kk = torch.matmul(kf, kf.transpose(-1, -2))  # [B, H, n_chunks, C, C]
+    qk = torch.matmul(qf, kf.transpose(-1, -2))
+
+    M = decay_gt * (bf.unsqueeze(-1) * kk)
+    eye = torch.eye(C, device=dev, dtype=torch.float32)
+    I_plus_M = eye + M
+
+    rhs_w = (bf * gamma).unsqueeze(-1) * kf
+    rhs_u = bf.unsqueeze(-1) * vf
+    W = torch.linalg.solve_triangular(I_plus_M, rhs_w, upper=False, unitriangular=True)
+    U = torch.linalg.solve_triangular(I_plus_M, rhs_u, upper=False, unitriangular=True)
+
+    A = decay_ge * qk  # [B, H, n_chunks, C, C]
+    S = (torch.zeros(B, H, dh, dh, device=dev, dtype=torch.float32)
+         if S0 is None else S0.float())
+
+    ys = []
+    for c in range(n_chunks):
+        Wc = W[:, :, c]          # [B, H, C, dh]
+        Uc = U[:, :, c]          # [B, H, C, dh]
+        qc = qf[:, :, c]         # [B, H, C, dh]
+        kc = kf[:, :, c]         # [B, H, C, dh]
+        gc = gamma[:, :, c]      # [B, H, C]
+        Ac = A[:, :, c]          # [B, H, C, C]
+
+        # U_tilde = U - W @ S^T
+        U_tilde = Uc - torch.matmul(Wc, S.transpose(-1, -2))
+        # Y_c = gamma * (Q @ S^T) + A @ U_tilde
+        yc = gc.unsqueeze(-1) * torch.matmul(qc, S.transpose(-1, -2)) + torch.matmul(Ac, U_tilde)
+        ys.append(yc)
+
+        # State carry to chunk end
+        g_end = gc[:, :, -1:]                           # [B, H, 1]
+        # Ratio g_end/gc[t] = Π_{s>t} a_s via log-space: gc routinely
+        # underflows 1e-6 under mild decay (0.65^32), so a clamped
+        # division corrupts the carry (measured 2026-12-08: 2e-1 errors).
+        # exp() flushes tiny ratios to 0, which is the correct value.
+        clc = cum_log[:, :, c]                          # [B, H, C]
+        ratio = (clc[:, :, -1:] - clc).exp().unsqueeze(-1)
+        k_scaled = ratio * kc
+        S = g_end.unsqueeze(-1) * S + torch.matmul(U_tilde.transpose(-1, -2), k_scaled)
+
+    Y = torch.cat(ys, dim=2)[:, :, :T].to(orig_dtype)
+    return Y, S.to(orig_dtype)
+
+
+class GatedDeltaMixer(nn.Module):
+    """Multi-Head Gated Delta Recurrence (S_t in R^{H x dh x dh})."""
+
+    def __init__(self, d, heads=8):
+        super().__init__()
+        assert d % heads == 0
+        self.heads = heads
+        self.dh = d // heads
+        self.Wqkv = nn.Linear(d, 3 * d, bias=False)
+        self.Wab = nn.Linear(d, 2 * heads, bias=True)
+        self.Wg = nn.Linear(d, d, bias=False)
+        self.Wo = nn.Linear(d, d, bias=False)
+        self.head_norm = RMSNorm(self.dh)
+
+        for lin in (self.Wqkv, self.Wab, self.Wg, self.Wo):
+            nn.init.normal_(lin.weight, std=0.02)
+
+        # Distinct time horizons across heads
+        with torch.no_grad():
+            alpha_biases = torch.linspace(1.2, 4.2, heads)
+            beta_biases = torch.full((heads,), -1.5)
+            self.Wab.bias.copy_(torch.cat([alpha_biases, beta_biases]))
+
+    def _project(self, hn):
+        # hn: [..., D]
+        lead = hn.shape[:-1]
+        q, k, v = self.Wqkv(hn).chunk(3, dim=-1)
+        q = F.normalize(q.view(*lead, self.heads, self.dh), p=2, dim=-1, eps=1e-6)
+        k = F.normalize(k.view(*lead, self.heads, self.dh), p=2, dim=-1, eps=1e-6)
+        v = v.view(*lead, self.heads, self.dh)
+        ab = self.Wab(hn)
+        a_log, b_log = ab.chunk(2, dim=-1)
+        alpha = torch.sigmoid(a_log)
+        beta = torch.sigmoid(b_log)
+        g = F.silu(self.Wg(hn))
+        return q, k, v, alpha, beta, g
+
+    def forward(self, hn, S0=None):
+        B, T, D = hn.shape
+        q, k, v, alpha, beta, g = self._project(hn)
+        q = q.transpose(1, 2)          # [B, H, T, dh]
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+        alpha = alpha.transpose(1, 2)  # [B, H, T]
+        beta = beta.transpose(1, 2)
+
+        Y, S_last = _gated_delta_chunk_wy(q, k, v, alpha, beta, S0=S0, chunk_size=32)
+        Y = self.head_norm(Y).transpose(1, 2).reshape(B, T, D)
+        return self.Wo(g * Y), S_last
+
+    def forward_step_inplace(self, hn, S):
+        """1 token [B, D], S [B, H, dh, dh] updated in place (CUDA-graph safe)."""
+        B, D = hn.shape
+        q, k, v, alpha, beta, g = self._project(hn)
+        # S <- alpha * S + beta * (v - alpha * (S @ k)) @ k^T
+        S.mul_(alpha[..., None, None])
+        v_hat = torch.matmul(S, k.unsqueeze(-1)).squeeze(-1)
+        delta = beta.unsqueeze(-1) * (v - v_hat)
+        S.add_(delta.unsqueeze(-1) * k.unsqueeze(-2))
+        y = torch.matmul(S, q.unsqueeze(-1)).squeeze(-1)
+        y = self.head_norm(y).reshape(B, D)
+        return self.Wo(g * y)
+
+    def forward_chunk_inplace(self, hn, S):
+        """Small chunk [B, K, D] (K=2..8 for verify graphs), S in-place."""
+        B, K, D = hn.shape
+        q, k, v, alpha, beta, g = self._project(hn)
+        ys = []
+        for t in range(K):
+            qt, kt, vt = q[:, t], k[:, t], v[:, t]
+            at, bt = alpha[:, t], beta[:, t]
+            S.mul_(at[..., None, None])
+            v_hat = torch.matmul(S, kt.unsqueeze(-1)).squeeze(-1)
+            delta = bt.unsqueeze(-1) * (vt - v_hat)
+            S.add_(delta.unsqueeze(-1) * kt.unsqueeze(-2))
+            yt = torch.matmul(S, qt.unsqueeze(-1)).squeeze(-1)
+            ys.append(self.head_norm(yt).reshape(B, D))
+        Y = torch.stack(ys, dim=1)
+        return self.Wo(g * Y)
+
+
 def model_from_ckpt(ckpt_path, map_location="cpu"):
     """Build the right model class from ckpt cfg and load weights.
 

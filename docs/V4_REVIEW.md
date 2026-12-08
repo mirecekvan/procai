@@ -112,3 +112,13 @@ to cosmetic.
   -0.36 / split -0.15 VAL, interference confirmed; code stays parked
   behind --mtp). The RFT second-token draft idea depends on a good
   head, which was never demonstrated.
+
+## Gate status (implementation log)
+
+- Gate 1 (WY chunk vs step): DONE 2026-12-08. `scripts/v4_mixer_check.py`
+  PASS (20 checks: chunk-vs-step 3.5e-08, chunk sizes 1-96 agree,
+  strong-dynamics vs independent loop <= 2.5e-06, mHC smoke green;
+  bar 1e-4 fp32). The gate caught one real bug: `k_scaled` used a
+  clamped division that corrupted the state carry under mild decay
+  (0.65^32 underflows 1e-6; measured 2e-1 errors); fixed via log-space
+  ratio, no clamp. Fix verified by the same script.
