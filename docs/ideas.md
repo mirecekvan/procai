@@ -605,3 +605,8 @@ gates perfect (AUC 1.00, neg <= 0.002, SNR >= 34), zero in-window
 drop. Co-trained supervised delta slot survives filler where frozen
 S3 died. Delta-rule core for v4 approved at tiny scale; full-scale
 gates in V4_REVIEW still apply. Details in ARCH_V4.md validation log.
+
+## Launch decision (2026-12-08): v3.1 launch CANCELLED, launch at v4
+Tuesday launch called off by author; v3.1 stays a released checkpoint
+lineage, public launch waits for v4. Mooted: launch drafts (attic),
+HF token/Space urgency. Freed: full focus on v4 gates + pretrain.
