@@ -591,3 +591,10 @@ from an fp32/fp16 misunderstanding; v4 uses v=80, a qualitative answer
 from v=32 suffices). B1 stays stopped. v4 implementation is post-launch
 (measurements: step time at T=1024/2048 + a tiny GatedDelta-vs-PGLR
 needle duel decide about pretraining, not enthusiasm).
+
+## Naming debt (logged 2026-12-08, do at v4 implementation, NOT before)
+`ProcLMv2` (torch_model.py:1225) is really the v3 arch; the name is a v2
+leftover used by ~15 files. When v4 lands: ADD `ProcLMv4` (new class per
+V4_PROPOSAL) and rename `ProcLMv2` -> `ProcLMv3` in one sweep (mechanically
+safe: class names are not stored in checkpoints, model_from_ckpt maps
+opts->class). Never label the current arch "v4".
