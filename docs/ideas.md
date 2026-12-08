@@ -598,3 +598,10 @@ leftover used by ~15 files. When v4 lands: ADD `ProcLMv4` (new class per
 V4_PROPOSAL) and rename `ProcLMv2` -> `ProcLMv3` in one sweep (mechanically
 safe: class names are not stored in checkpoints, model_from_ckpt maps
 opts->class). Never label the current arch "v4".
+
+## S3c verdict: PASS (2026-12-08)
+8/8 seeds, beyond gain +0.318 vs +0.10 bar, positive on all seeds,
+gates perfect (AUC 1.00, neg <= 0.002, SNR >= 34), zero in-window
+drop. Co-trained supervised delta slot survives filler where frozen
+S3 died. Delta-rule core for v4 approved at tiny scale; full-scale
+gates in V4_REVIEW still apply. Details in ARCH_V4.md validation log.

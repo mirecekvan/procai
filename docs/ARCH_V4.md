@@ -165,3 +165,16 @@ aux write-supervision is unproven as the fix.
   task does not support exact-OOD claims (same floor that left S1/A1 to
   TF reads). R1 keeps its TF-gain read; S3c (needle task, no trace
   floor) unaffected.
+- S3c-tiny PASS (2026-12-08, 8/8 seeds, d=128, 3000+2x2000 steps, v=32,
+  hoisted DeltaSlotC): beyond gain +0.318 (bars: >= +0.10; per-seed
+  +0.097/+0.421/+0.094/+0.738/+0.115/+0.196/+0.584/+0.297, positive 8/8,
+  needs 6/8); gates healthy (write AUC 1.00, read AUC 1.00, g_neg <=
+  0.002, needs <= 0.10); write SNR min 34 (needs >= 1.0); in-window
+  drop ~0.000 (needs <= 3pp); control in-window 0.996 (INVALID floor
+  0.50 cleared). The S3 failure (filler swamping at g_neg 0.03-0.12)
+  is gone under co-training + write/read supervision. Caveats: gain
+  variance is wide (+9 to +74pp) and control beyond-window swings
+  0.26-0.74 by seed; tiny needle scale only. V4 pillar-1 (GatedDelta
+  core) keeps its green light; V4_REVIEW gates (chunk-vs-step
+  agreement, 2k-step stability, tiny needle duel) still block
+  pretraining. Run: 9772s total (~1230s/seed) on locked clocks.
