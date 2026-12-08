@@ -132,7 +132,7 @@ def main():
           f"{args.steps} steps x {args.batch} x {args.seqlen}", flush=True)
 
     docs = doc_stream(args.data, seed=args.seed, weight_hard=args.weight_hard)
-    t0, run, n = time.time(), 0.0, 0
+    t0, run, n, gmax = time.time(), 0.0, 0, 0.0
     for step in range(args.steps):
         for g in opt.param_groups:
             g["lr"] = args.lr * min(1.0, (step + 1) / max(1, args.warmup))
@@ -160,13 +160,13 @@ def main():
                                ignore_index=-100)
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+        gmax = max(gmax, float(torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)))
         opt.step()
         run += loss.item()
         n += 1
         if step % args.log_every == 0:
-            print(f"sft {step}/{args.steps} loss={run/n:.3f} ({time.time()-t0:.0f}s)", flush=True)
-            run, n = 0.0, 0
+            print(f"sft {step}/{args.steps} loss={run/n:.3f} gnorm={gmax:.2f} ({time.time()-t0:.0f}s)", flush=True)
+            run, n, gmax = 0.0, 0, 0.0
         if args.save_every and (step + 1) % args.save_every == 0:
             snap = f"{args.out}.s{step + 1}"
             torch.save({"sd": {k: v.cpu() for k, v in raw_model.state_dict().items()},

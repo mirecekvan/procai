@@ -94,3 +94,21 @@ to cosmetic.
   so neither matches exactly - the question is qualitative: "does the
   delta rule survive training?", not a number).
 - B1 stays stopped (futility, INVALID trajectory).
+
+## Optimizer follow-up (2026-12-08, resolved without GPU)
+
+- Aspect-ratio lr scaling (sqrt(max(1, out/in)), upstream Muon recipe):
+  ACCEPTED behind flag. Our muon.py verifiably lacked it. Implemented as
+  `Muon(..., aspect_scale=False)` (default = legacy; flag-off is
+  bit-identical to the old code on square/tall/wide shapes, flag-on
+  scales exactly 1.0/2.0/1.0). A VAL/hour A/B on 10k+ steps decides the
+  default. ns_steps stays 3 until that A/B lands (isolated measurement).
+- MuonH (hyperspherical pinning): DEFERRED. Needs our own grad-norm
+  curves first (train_torch.py already logs pre-clip gnorm every 10
+  steps; sft.py now logs it too). No cure without observed disease.
+- Stream rms_norm in depth_merge: REJECTED (conflicts with the Sinkhorn
+  doubly-stochastic geometry it would overwrite). Pure sum stands.
+- MTP heads: REJECTED, prior kill stands (two negative pilots, tied
+  -0.36 / split -0.15 VAL, interference confirmed; code stays parked
+  behind --mtp). The RFT second-token draft idea depends on a good
+  head, which was never demonstrated.

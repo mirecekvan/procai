@@ -6,6 +6,8 @@ unembedding, norms and conv stay on AdamW (standard hybrid recipe).
 
 Usage in train_torch.py: --optim muon --muon_lr 0.02
 """
+import math
+
 import torch
 
 
@@ -33,9 +35,13 @@ def _ns_orthogonalize(g, steps=3, use_bf16=False):
 
 class Muon(torch.optim.Optimizer):
     def __init__(self, params, lr=0.02, momentum=0.95, ns_steps=3, weight_decay=0.0,
-                 ns_bf16=False):
+                 ns_bf16=False, aspect_scale=False):
+        """aspect_scale: scale the update lr by sqrt(max(1, out/in)) per the
+        upstream recipe (tall projections learn at full rate). Default False
+        = legacy behavior; a VAL/hour A/B decides the default."""
         defaults = dict(lr=lr, momentum=momentum, ns_steps=ns_steps,
-                        weight_decay=weight_decay, ns_bf16=ns_bf16)
+                        weight_decay=weight_decay, ns_bf16=ns_bf16,
+                        aspect_scale=aspect_scale)
         super().__init__(params, defaults)
 
     @torch.no_grad()
@@ -58,9 +64,13 @@ class Muon(torch.optim.Optimizer):
                 buf = st["buf"]
                 buf.mul_(mu).add_(g)
                 upd = _ns_orthogonalize(buf, ns, use_bf16=bf16) if p.dim() == 2 else buf
+                if group.get("aspect_scale", False) and p.dim() == 2:
+                    lr_eff = lr * math.sqrt(max(1.0, p.shape[0] / p.shape[1]))
+                else:
+                    lr_eff = lr
                 if wd:
                     p.mul_(1.0 - lr * wd)
-                p.add_(upd, alpha=-lr)
+                p.add_(upd, alpha=-lr_eff)
         return loss
 
 
