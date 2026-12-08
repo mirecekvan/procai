@@ -38,6 +38,12 @@ Usage:
   CPU smoke: .venv/bin/python scripts/s3c_tiny.py --steps 40 --ft_steps 40 \
                  --seeds 2 --batch 8 --eval_seqs 16 --eval_batch 8
   GPU run:   .venv/bin/python scripts/s3c_tiny.py  # 3000 + 2x2000 steps, 8 seeds
+  Resume:    same command + --resume  # skips seeds already in --out (exact)
+
+Checkpoints: --out is rewritten atomically after every seed; a restart
+loses at most the in-progress seed. Resume is exact: every seed's RNG is
+a pure function of its seed number and eval batches are fixed erng(4242),
+so skipped seeds would have produced bit-identical rows.
 """
 
 import argparse
@@ -152,6 +158,62 @@ def gate_stats(model, batches, dev):
 
 
 # --------------------------------------------------------------------------- #
+# crash-safe checkpointing (per-seed; resume is exact, see module docstring)
+# --------------------------------------------------------------------------- #
+_RESUME_KEYS = ("steps", "ft_steps", "batch", "lr", "ft_lr", "eval_seqs",
+                "eval_batch", "lam_aux", "lam_sparse", "pos_weight",
+                "tau_frac", "sparse_frac", "v")
+
+
+def _save_out(args, results, verdict_str, t0, complete):
+    os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+    tmp = args.out + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"args": vars(args), "results": results,
+                   "verdict": verdict_str, "elapsed_s": time.time() - t0,
+                   "complete": complete}, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, args.out)  # atomic: readers see old or new, never torn
+
+
+def _load_resume(args):
+    """Rows already done, or LOUD exit(2) on mismatch (never silent)."""
+    try:
+        with open(args.out) as f:
+            ckpt = json.load(f)
+    except FileNotFoundError:
+        print(f"RESUME: {args.out} not found, starting fresh", flush=True)
+        return []
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        print(f"RESUME REFUSED: {args.out} is corrupt ({e}); delete/rename it "
+              f"or drop --resume", flush=True)
+        sys.exit(2)
+    try:
+        rows = [(s, r) for s, r in ckpt["results"]]
+    except (KeyError, TypeError, ValueError):
+        print(f"RESUME REFUSED: {args.out} has no valid results list",
+              flush=True)
+        sys.exit(2)
+    saved, now = ckpt.get("args", {}), vars(args)
+    bad = [k for k in _RESUME_KEYS if saved.get(k) != now.get(k)]
+    if bad:
+        detail = ", ".join(f"{k} (saved {saved.get(k)} vs now {now.get(k)})"
+                           for k in bad)
+        print(f"RESUME REFUSED: training args differ: {detail}; delete "
+              f"{args.out} or rerun without --resume", flush=True)
+        sys.exit(2)
+    want = {3000 + si for si in range(args.seeds)}
+    kept = [(s, r) for s, r in rows if s in want]
+    if len(kept) < len(rows):
+        print(f"RESUME: ignoring {len(rows) - len(kept)} saved seeds outside "
+              f"--seeds {args.seeds}", flush=True)
+    print(f"RESUMED: {len(kept)} seeds loaded from {args.out}, "
+          f"{args.seeds - len(kept)} to run", flush=True)
+    return kept
+
+
+# --------------------------------------------------------------------------- #
 # pre-registered verdict
 # --------------------------------------------------------------------------- #
 def verdict(results):
@@ -239,6 +301,8 @@ def main():
     ap.add_argument("--sparse_frac", type=float, default=0.3)
     ap.add_argument("--v", type=int, default=32)
     ap.add_argument("--out", default="logs/s3c_tiny.json")
+    ap.add_argument("--resume", action="store_true",
+                    help="skip seeds already saved in --out (exact)")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--parity", action="store_true")
     args = ap.parse_args()
@@ -251,13 +315,21 @@ def main():
     t0 = time.time()
     print(f"s3c_tiny: device={args.device} steps={args.steps}+{args.ft_steps} "
           f"seeds={args.seeds} v={args.v} pos_w={args.pos_weight} "
-          f"lam_sparse={args.lam_sparse}")
+          f"lam_sparse={args.lam_sparse}", flush=True)
     erng = random.Random(4242)
     eval_batches = [gen_batch(args.eval_batch, erng)
                     for _ in range(max(1, args.eval_seqs // args.eval_batch))]
     results = []
+    if args.resume:
+        results = _load_resume(args)
+    elif os.path.exists(args.out):
+        print(f"NOTE: {args.out} exists and --resume not given; it will be "
+              f"overwritten seed by seed", flush=True)
+    done = {s for s, _ in results}
     for si in range(args.seeds):
         seed = 3000 + si
+        if seed in done:
+            continue
         torch.manual_seed(seed)
         base = ProcLMv2(VOCAB, d=128, layers=4, attn_at=(2,), heads=4, window=WIN).to(dev)
         run_base(base, torch.optim.AdamW(base.parameters(), lr=args.lr),
@@ -296,12 +368,12 @@ def main():
               f"(pos {gs['gpos']:.2f}/neg {gs['gneg']:.3f}) SNR {gs['snr']:.2f} "
               f"aucW {gs['auc_w']:.2f} aucR {gs['auc_r']:.2f} "
               f"({time.time() - t0:.0f}s)", flush=True)
+        _save_out(args, sorted(results), "INCOMPLETE", t0, False)
+    results = sorted(results)
     v, gain = verdict(results)
     tag = "" if args.seeds >= 8 else "  [SMOKE: n<8, verdict not read]"
     print(f"=== verdict: {v} (beyond gain {gain:+.3f}) ==={tag}")
-    os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
-    json.dump({"args": vars(args), "results": results, "verdict": v,
-               "elapsed_s": time.time() - t0}, open(args.out, "w"))
+    _save_out(args, results, v, t0, True)
     print(f"wrote {args.out} ({time.time() - t0:.0f}s total)")
 
 
